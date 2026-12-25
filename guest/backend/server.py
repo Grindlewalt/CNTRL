@@ -9,11 +9,13 @@ Run as: python3 -m backend.server
 """
 import asyncio
 import base64
+import errno
 import io
 import json
 import shutil
 import socket
 import tarfile
+from pathlib import Path
 
 from . import boxinfo
 from . import config as guest_config
@@ -36,14 +38,68 @@ _known: dict[str, set[str]] = {}
 DELETED_MEMBER = ".staging/deleted.json"
 
 
+def _copy_dir(slug) -> Path:
+    """The workspace copy's directory for a host-named slug (a project, or an
+    orchestrator item's work key). One plain name: never a path out of projects/."""
+    if not isinstance(slug, str) or slug in ("", ".", "..") or "/" in slug or "\0" in slug:
+        raise ValueError("not a workspace name")
+    return guest_config.settings.projects_dir / slug
+
+
 def _unpack_workspace(slug: str, tar_b64: str) -> None:
-    dest = guest_config.settings.projects_dir / slug
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(tar_b64)), mode="r:gz") as t:
-        t.extractall(dest, filter="data")
-        _known[slug] = {m.name for m in t.getmembers() if m.isfile()}
+    """Replace the workspace copy with the one the host sent, or raise and leave
+    none. The new copy is extracted beside the old one and swapped in whole. When
+    both do not fit (a docker box's copies live in a capped tmpfs) the old one goes
+    first: the host sends a new copy only when no turn is left on the old one, so it
+    holds nothing the project does not.
+
+    A failure also forgets which files the host sent. The list used to survive it, so
+    every file that had not made it into the new copy was reported as deleted, and the
+    host deleted it."""
+    dest = _copy_dir(slug)
+    data = base64.b64decode(tar_b64)
+    fresh = dest.parent / f".new-{slug}"
+    _known.pop(slug, None)
+
+    def extract() -> set[str]:
+        shutil.rmtree(fresh, ignore_errors=True)
+        fresh.mkdir(parents=True)
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+            t.extractall(fresh, filter="data")
+            return {m.name for m in t.getmembers() if m.isfile()}
+
+    try:
+        try:
+            files = extract()
+        except OSError as e:
+            if e.errno not in (errno.ENOSPC, errno.EDQUOT) or not dest.exists():
+                raise
+            shutil.rmtree(fresh, ignore_errors=True)
+            shutil.rmtree(dest)
+            files = extract()
+        if dest.exists():
+            shutil.rmtree(dest)
+        fresh.rename(dest)
+    except BaseException:
+        shutil.rmtree(fresh, ignore_errors=True)
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    _known[slug] = files
+
+
+def _drop_workspace(slug) -> dict:
+    """Delete a copy the host is done with (a finished plan item's): each one is
+    held in the box's memory until then."""
+    try:
+        shutil.rmtree(_copy_dir(slug), ignore_errors=True)
+    except ValueError as e:
+        return {"type": "dropped", "ok": False, "error": str(e)}
+    _known.pop(slug, None)
+    return {"type": "dropped", "ok": True}
+
+
+def _why(e: BaseException) -> str:
+    return f"{type(e).__name__}: {e}"[:300]
 
 
 def _put_files(slug, files) -> dict:
@@ -81,7 +137,7 @@ def _pack_staging(slug: str) -> str:
     staging_dir = root / ".staging"
     buf = io.BytesIO()
     staged: set[str] = set()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tar:
         if staging_dir.is_dir():
             for p in sorted(staging_dir.rglob("*")):
                 if p.is_file():
@@ -121,10 +177,18 @@ async def _handle(loop, conn) -> None:
         # instead of each racing a fresh unpack.
         mode = spec.get("mode")
         if mode == "prime":
+            # in a thread: a big project must not stall the other turns' streams
             slug = spec.get("active_slug")
-            if slug and spec.get("workspace_tar_b64"):
-                _unpack_workspace(slug, spec["workspace_tar_b64"])
-            await send({"type": "primed"})
+            try:
+                if slug and spec.get("workspace_tar_b64"):
+                    await asyncio.to_thread(_unpack_workspace, slug, spec["workspace_tar_b64"])
+            except Exception as e:  # noqa: BLE001 — the host has to hear it: a job without files
+                await send({"type": "primed", "ok": False, "error": _why(e)})
+                return
+            await send({"type": "primed", "ok": True})
+            return
+        if mode == "drop":
+            await send(await asyncio.to_thread(_drop_workspace, spec.get("active_slug")))
             return
         # approved persistence: the host has just hot-plugged (or is about to
         # unplug) the project's /persist disk; mount/unmount it here. Blocking
@@ -187,7 +251,14 @@ async def _handle(loop, conn) -> None:
         slug = spec.get("active_slug")
         owns_workspace = bool(slug and spec.get("workspace_tar_b64"))
         if owns_workspace:
-            _unpack_workspace(slug, spec["workspace_tar_b64"])
+            # said out loud either way: the host lets the other turns on this project
+            # start once the copy is in, and ends this one when it could not be
+            try:
+                await asyncio.to_thread(_unpack_workspace, slug, spec["workspace_tar_b64"])
+            except Exception as e:  # noqa: BLE001
+                await send({"type": "workspace", "ok": False, "error": _why(e)})
+                return
+            await send({"type": "workspace", "ok": True})
         tokens = turnctx.enter(spec, slug)
 
         try:
@@ -313,7 +384,7 @@ async def serve() -> None:
     _detect_egress_proxy()
     loop = asyncio.get_running_loop()
     # vsock ANY:5556, or a docker box's /run/jav3/5556.sock (box.json)
-    s = boxinfo.listen("runturn", PORT)
+    s = boxinfo.listen("runturn", PORT, backlog=128)     # a plan's items connect at once
     b = boxinfo.load()
     if b:
         print(f"GUEST-BOX: {b.get('id')} kind={b.get('kind')} "

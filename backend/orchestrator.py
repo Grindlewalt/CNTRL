@@ -261,43 +261,33 @@ async def _settle_rollup(cid: int, rollup: str) -> None:
         pass
 
 
+async def _write_rollup(cid: int, rollup: str) -> None:
+    db = await get_db()
+    try:
+        await db.execute("UPDATE conversations SET rollup = ? WHERE id = ?", (rollup, cid))
+        await db.commit()
+    finally:
+        await db.close()
+
+
 @contextlib.asynccontextmanager
 async def job_workspace(project: str | None, *, top_level: bool):
     """Hold the project's guest workspace for a whole job.
 
     The leaves of a job are NESTED turns (the job's Budget is in scope), so
     run_agent_turn never pushes a workspace for them — somebody has to. A
-    top-level job pins the guest, primes one copy every concurrent leaf reuses,
-    and reconciles the shared write buffer at the end; a nested job (under a
-    guest chat that already pushed and will pack) does neither. Best-effort: a
-    guest hiccup must not sink the job — the leaves surface guest errors
-    themselves. Shared by the funnel and the explicit plan runner (plan.py)."""
-    acquired = False
-    if top_level and project:
-        from .vm.guest_turn import acquire_workspace, prime_workspace
-        from .vm.lifecycle import vm as guest_vm
-        try:
-            await guest_vm.acquire()        # pin the guest for the whole job
-            acquired = True
-            # only prime when first in on this slug — a concurrent chat turn on
-            # the same project may already own the guest copy (re-priming would
-            # wipe its in-flight edits); we then reuse it like a nested turn.
-            if acquire_workspace(project):
-                await prime_workspace(project)
-        except Exception:  # noqa: BLE001 — fall through; leaves surface guest errors
-            pass
-    try:
+    top-level job pins the project's box, primes one copy every concurrent leaf
+    reuses, and reconciles the shared write buffer at the end; a nested job (under
+    a guest chat that already pushed and will pack) does neither. A box that will
+    not start, files that do not arrive and edits that cannot come back all fail
+    the job with the reason: a worker without its files reports "done" with
+    nothing done. Shared by the funnel and the explicit plan runner (plan.py)."""
+    if not (top_level and project):
         yield
-    finally:
-        if acquired:
-            from .vm.guest_turn import pull_writes, release_workspace
-            from .vm.lifecycle import vm as guest_vm
-            if release_workspace(project):     # last out sweeps the shared buffer
-                try:
-                    await pull_writes(project)
-                except Exception:  # noqa: BLE001 — reconcile is best-effort
-                    pass
-            guest_vm.release()
+        return
+    from .vm.guest_turn import hold_workspace
+    async with hold_workspace(project):
+        yield
 
 
 async def flush_workspace(project: str | None, cid: int | None = None, *,
@@ -397,12 +387,22 @@ async def run_job(job_id: str, brief: str, project: str, *,
     # guest workspace: a TOP-LEVEL job (we created the budget) owns the workspace
     # lifecycle; a NESTED job (under a guest chat that already pushed + will
     # pack) reuses its parent's copy.
+    result = None
     try:
         async with job_workspace(project, top_level=optok is not None):
             result = await run_node(job_id=job_id, cid=root_id, kind="head", brief=brief,
                                     project=project, depth=0, budget=ncap,
                                     leaf_tools=leaf_tools, max_rounds=max_rounds,
                                     spent=spent)
+    except Exception as e:  # noqa: BLE001 — the job must end with a rollup and an end event
+        # the workspace did not go in or come back: what the workers wrote (if they
+        # ran) is in their own nodes, the reason belongs at the top
+        msg = f"error: {e}"
+        bus.publish(job_id, {"type": "error", "node_id": root_id, "message": str(e)})
+        if result is not None:
+            msg = f"{msg}\n\n{result['rollup']}"
+        result = {"rollup": msg}
+        await _write_rollup(root_id, msg)
     finally:
         runtime.web_session.reset(wtoken)
         if optok is not None:
@@ -412,12 +412,7 @@ async def run_job(job_id: str, brief: str, project: str, *,
     rollup = result["rollup"]
     if spent:
         rollup += _spent_note(spent)
-        db = await get_db()
-        try:
-            await db.execute("UPDATE conversations SET rollup = ? WHERE id = ?", (rollup, root_id))
-            await db.commit()
-        finally:
-            await db.close()
+        await _write_rollup(root_id, rollup)
     bus.publish(job_id, {"type": "job_final", "job_id": job_id, "root_id": root_id,
                          "rollup": rollup, "usage": tbudget.summary()})
     bus.close_job(job_id)

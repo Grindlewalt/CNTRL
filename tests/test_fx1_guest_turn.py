@@ -550,8 +550,10 @@ async def test_a_corrupt_write_buffer_does_not_fail_the_turn(env, monkeypatch):
 
 
 async def test_a_nested_turn_answer_is_not_held(env, monkeypatch):
-    """Only the workspace owner receives `staged`, so only its answer waits."""
+    """Only the workspace owner receives `staged`, so only its answer waits. (The
+    parent holds the workspace here, as it does for as long as its children run.)"""
     guest_sock, ctl = _wire(monkeypatch)
+    assert gt.acquire_workspace("fx1")
     loop = asyncio.get_running_loop()
 
     async def guest():
