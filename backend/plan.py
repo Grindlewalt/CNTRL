@@ -1508,7 +1508,9 @@ def _progress(plan: dict) -> str:
 async def still_running_note(cid: int) -> str | None:
     """For an operator who just stopped the chat `cid`: a plan it launched runs on, being
     a job of its own. What it is, and how to stop it too. None when there is none."""
-    live = [(s, p) for s in list(_runs) if is_running(s) and (p := load(s)) and p.get("root_id")]
+    live = [(s, p) for s, t in list(_runs.items())
+            # one that is being stopped along with the chat needs no word
+            if is_running(s) and not t.cancelling() and (p := load(s)) and p.get("root_id")]
     if not live:
         return None
     db = await get_db()

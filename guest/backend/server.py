@@ -235,6 +235,7 @@ async def _handle(loop, conn) -> None:
                     rewrite_rules=spec.get("rewrite_rules", True),
                     inject_rules=spec.get("inject_rules", True),
                     max_iterations=spec.get("max_iterations"),
+                    evict_chars=spec.get("evict_chars"),
                     # WP5: drain messages other agents addressed to this turn
                     # between iterations. The drain brokers to the host, which
                     # resolves WHOSE inbox from the op_id envelope — the guest

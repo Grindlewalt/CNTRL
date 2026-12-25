@@ -49,10 +49,11 @@ export default function DevicesPanel() {
     return () => clearInterval(id)
   }, [login, load])
 
-  async function addComputer() {
+  // scope 'agent': whatever logs in with the code gets an agent token
+  async function addLogin(scope) {
     try {
       const r = await api('/api/devices/login-code',
-        { method: 'POST', body: JSON.stringify({ name: '' }) })
+        { method: 'POST', body: JSON.stringify({ name: '', scope }) })
       live.current = true
       setLogin({ ...r, deadline: performance.now() / 1000 + r.ttl_seconds })
     } catch (e) { notifyError(e) }
@@ -86,12 +87,16 @@ export default function DevicesPanel() {
         {' '}<code>cntrl-desk</code> computer-use client, in to this server. Each
         gets its own revocable token. A <code>cntrl</code> token can chat with the
         agent using the same tools you have; a <code>cntrl-desk</code> token can
-        only connect for computer use. Neither reaches secrets, the VM or other
+        only connect for computer use. An agent token is for a program or another
+        agent: it can start runs and read what a <code>cntrl</code> token can, but
+        it can only stop or message the runs it started and never answers a
+        permission request for you. None of them reaches secrets, the VM or other
         control panels.
       </p>
       {login ? (
         <div className="device-login">
-          <p className="small settings-note">On the other computer run
+          <p className="small settings-note">{login.scope === 'agent'
+            ? 'Where the program or agent runs, run' : 'On the other computer run'}
             {' '}<code>cntrl login</code> and paste this line. It works once, for
             the next {mmss(left)}.</p>
           <div className="device-login-line">
@@ -115,7 +120,8 @@ export default function DevicesPanel() {
         </div>
       ) : (
         <div className="settings-actions">
-          <Button onClick={addComputer}>Add computer</Button>
+          <Button onClick={() => addLogin('cli')}>Add computer</Button>
+          <Button variant="ghost" onClick={() => addLogin('agent')}>Add agent</Button>
         </div>
       )}
       {devices === null ? <EmptyState>loading…</EmptyState>
@@ -128,6 +134,7 @@ export default function DevicesPanel() {
                   <div className="device-name">
                     <strong className="ellipsis" title={d.name}>{d.name}</strong>
                     {d.scope === 'desk' && <Tag>computer use</Tag>}
+                    {d.scope === 'agent' && <Tag>agent</Tag>}
                     {/* the CLI names a computer after its hostname by default,
                         so the two are usually the same word printed twice */}
                     {d.hostname && d.hostname !== d.name && (

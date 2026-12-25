@@ -138,10 +138,34 @@ FULL_NEEDS_LOGIN = ("yolo needs your password login: a device token is chat only
                     "yolo approves everything on its own")
 
 
-def may_set(mode: str, actor: dict) -> bool:
+LOOSER_NEEDS_PERSON = ("an agent token can only make a permission mode stricter: leave the mode "
+                       "out to keep what the run has (a new run gets safe-yolo), or ask a person "
+                       "to change it, in the web chat or with cntrl under their own login")
+_STRICTNESS = (FULL, DEFAULT_MODE, "auto", "ask")          # loosest first
+
+
+def may_set(mode: str, actor: dict, current: str | None = None) -> bool:
     """A chat-only device token cannot approve anything, so it cannot turn on the
-    mode that approves everything either. Any other mode, any actor."""
-    return not (actor.get("is_device") and normalize_mode(mode) == FULL)
+    mode that approves everything either. An `agent` token never loosens the mode a
+    conversation has (`current`, None for a new one): from ask to safe-yolo would be
+    answering every permission ask to come. Any other mode, any actor."""
+    mode = normalize_mode(mode)
+    if not actor.get("is_device"):
+        return True
+    if mode == FULL:
+        return False
+    return (actor.get("scope") != "agent" or current is None
+            or _STRICTNESS.index(mode) >= _STRICTNESS.index(current))
+
+
+async def require_may_set(mode: str, actor: dict, cid: int | None = None) -> None:
+    """403, saying what to do instead, unless `actor` may put conversation `cid`
+    (None: the one it is about to open) in this mode."""
+    current = await get_mode(cid) if cid is not None else None
+    if not may_set(mode, actor, current):
+        from fastapi import HTTPException
+        raise HTTPException(status_code=403, detail=(
+            LOOSER_NEEDS_PERSON if actor.get("scope") == "agent" else FULL_NEEDS_LOGIN))
 
 
 async def never_asks(cid: int | None) -> bool:
@@ -331,13 +355,22 @@ async def judge(tool: str, args: dict, cid: int | None = None) -> tuple[str, str
 
 # --- the gate --------------------------------------------------------------------
 
+def _edits_text(args: dict) -> str:
+    """Every edit of an edit_file call: the further ones ride in `more`, and an
+    operator who is shown only the first would approve the rest unseen."""
+    more = args.get("more")
+    edits = [args, *(more if isinstance(more, list) else [more] if more else [])]
+    text = "\n".join(f"- {e.get('find', '')}\n+ {e.get('replace', '')}" if isinstance(e, dict)
+                     else str(e) for e in edits)
+    return f"{len(edits)} edits:\n{text}" if len(edits) > 1 else text
+
+
 def preview(tool: str, args: dict) -> str:
     """What the operator is shown: the command, or path + a head of the content."""
     if tool == "run_code":
         text = args.get("command") or args.get("code") or ""
     elif tool in ("write_file", "edit_file"):
-        body = args.get("content") if tool == "write_file" else (
-            f"- {args.get('find', '')}\n+ {args.get('replace', '')}")
+        body = args.get("content") if tool == "write_file" else _edits_text(args)
         text = f"{args.get('path', '?')}\n{body or ''}"
     else:
         text = json.dumps(args, ensure_ascii=False, indent=1)

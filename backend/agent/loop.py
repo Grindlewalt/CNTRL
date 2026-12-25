@@ -78,6 +78,12 @@ def _note_seen(conversation_id: int, path: str) -> None:
         _files_seen.popitem(last=False)
 
 
+# read_file found the file by its bare name and says which one it read, or says which
+# lines a slice really holds (it can hold fewer than were asked for)
+_READ_AS = re.compile(r"\(read '([^'\n]+)' — the only file matching")
+_READ_LINES = re.compile(r"(?:\(read '[^\n]*\n)?\(lines (\d+)-(\d+) of \d+ — [^\n]*\n")
+
+
 def _triage_note(tool_names: set[str]) -> str:
     """Round-1 triage: the orchestrate-or-not fork happens on the FIRST model
     call, so the steering has to already be in context — the mid-flight
@@ -222,10 +228,12 @@ def _guard_blind_edit(conversation_id: int, name: str, args: dict,
     seen = _files_seen.get(conversation_id, set())
     if path in seen or posixpath.normpath(path) in seen:
         return None
-    find = args.get("find")
-    if (messages and isinstance(find, str) and len(find.strip()) >= _MIN_FIND_SEEN
-            and any(m.get("role") == "tool" and isinstance(m.get("content"), str)
-                    and find in m["content"] for m in messages)):
+    # every edit of the call: the further ones ride in `more`
+    more = args.get("more") or []
+    finds = [args.get("find"), *(e.get("find") if isinstance(e, dict) else None for e in more)]
+    if messages and all(isinstance(find, str) and len(find.strip()) >= _MIN_FIND_SEEN
+                        and any(m.get("role") == "tool" and isinstance(m.get("content"), str)
+                                and find in m["content"] for m in messages) for find in finds):
         return None
     return (f"error: you haven't read '{path}' in this conversation. Call "
             "read_file on it first so 'find' matches the current text, then "
@@ -788,6 +796,7 @@ async def _run_turn(
     rewrite_rules: bool = True,
     inject_rules: bool = True,
     inbox: bool = False,
+    evict_chars: int | None = None,
     stats: dict | None = None,
 ) -> AsyncIterator[dict]:
     stats = stats if stats is not None else new_stats()
@@ -1111,6 +1120,8 @@ async def _run_turn(
             if (name in ("read_file", "write_file") and isinstance(path, str)
                     and not result.startswith("error:")):
                 _note_seen(conversation_id, path)
+                if name == "read_file" and (m := _READ_AS.match(result)):
+                    _note_seen(conversation_id, m[1])   # the name an edit has to use
             elif (name == "run_code" and isinstance(args.get("command"), str)
                     and result.startswith("exit 0")):
                 # `cat src/a.py`, `sed -n 1,80p src/a.py`: the text came back,
@@ -1210,7 +1221,7 @@ async def _run_turn(
             yield {"type": "final", "content": (final["content"] or "").strip()
                    or "(filed the plan report at the round limit)"}
             return
-        for t in _evict_stale_results(messages, tool_msgs, i, edited):
+        for t in _evict_stale_results(messages, tool_msgs, i, edited, evict_chars):
             stats["evictions"] += 1
             if t["name"] == "read_file" and "path" in t:
                 evicted_spans.append((t["path"], t["span"]))
@@ -1335,6 +1346,8 @@ def _stub(t: dict, content: str) -> str:
     carries an outline of them."""
     if t["name"] == "read_file" and "path" in t:
         lo, hi = t["span"]
+        if m := _READ_LINES.match(content):
+            lo, hi, content = int(m[1]), int(m[2]), content[m.end():]
         rng = (f"lines {lo}-{int(hi)}" if hi != float("inf") else
                "whole file" if lo == 1 else f"from line {lo}")
         outline = _outline(content, lo)
@@ -1366,7 +1379,8 @@ def _context_chars(messages: list[dict]) -> int:
 
 
 def _evict_stale_results(messages: list[dict], tool_msgs: list[dict],
-                         current_round: int, edited: dict | None = None) -> list[dict]:
+                         current_round: int, edited: dict | None = None,
+                         pressure: int | None = None) -> list[dict]:
     """Replace big tool results from older rounds with a stub (a read keeps an
     outline). Returns the tool_msgs entries it dropped.
 
@@ -1379,10 +1393,12 @@ def _evict_stale_results(messages: list[dict], tool_msgs: list[dict],
     rest by age, and last the reads of a file being edited that were taken after
     its last edit (the model is still working from them). With the setting at 0
     it is the old rule: every big result older than `tool_result_keep_recent`
-    rounds goes."""
+    rounds goes. `pressure` is the turn's own limit, sized by the host for the
+    model it runs on (compaction.eviction_chars); without one the setting holds."""
     horizon = current_round - settings.tool_result_keep_recent
     floor = settings.tool_result_evict_chars
-    pressure = getattr(settings, "tool_result_pressure_chars", 0)
+    if pressure is None:
+        pressure = getattr(settings, "tool_result_pressure_chars", 0)
     edited = edited or {}
     cands = []
     for t in tool_msgs:

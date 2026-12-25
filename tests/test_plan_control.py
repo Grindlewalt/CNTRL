@@ -294,6 +294,9 @@ async def test_a_plan_cut_off_by_a_restart_waits_and_one_step_resumes_it(client,
     assert rollup.startswith(f"error: {orchestrator.LOST}") and "Resume" in rollup
     assert bell["kind"] == "plan_interrupted" and "Resume" in bell["summary"]
     assert orchestrator.LOST in needs[root] and "Resume" in needs[root]
+    run = (await client.get(f"/api/chat/{root}/result")).json()
+    assert run["status"] == "failed" and run["error"].startswith(orchestrator.LOST)
+    assert "Resume" in run["needs"]
     from backend import sidebar_api
     assert sidebar_api._blocked_items(SLUG) == 1
     assert "plan_fix resume" in await plan_mod.status(SLUG)
@@ -353,25 +356,32 @@ async def test_a_stop_keeps_what_was_done_and_costs_no_attempt(client, monkeypat
     assert (i2["status"], i2["attempts"]) == ("todo", 0)
 
 
-async def test_stopping_the_chat_says_its_plan_runs_on(client, monkeypatch):
+@pytest.mark.parametrize("tree", [False, True])
+async def test_stopping_the_chat_says_its_plan_runs_on(client, monkeypatch, tree):
+    from backend import chat
+    from tests.test_background_chat import _start_blocked_turn
     await _put(client, [{"title": "a", "brief": "a"}])
     log: list[str] = []
     await _start(client, monkeypatch, log)
-    chat_cid = await _head()
+    head = plan_mod.load(SLUG)["root_id"]
+    post, cid, _ = await _start_blocked_turn(client, monkeypatch, "never")
     db = await get_db()
     try:
         await db.execute("UPDATE conversations SET parent_conversation_id = ? WHERE id = ?",
-                         (chat_cid, plan_mod.load(SLUG)["root_id"]))
+                         (cid, head))
         await db.commit()
     finally:
         await db.close()
-    from backend import chat
-    out = await chat.stop_chat_turn(chat_cid)
-    assert "still running" in out["note"] and SLUG in out["note"] and "Stop" in out["note"]
-    assert "note" not in await chat.stop_chat_turn(chat_cid + 1000)
-    plan_mod.stop_run(SLUG)
-    await _wait_run()
-    assert "note" not in await chat.stop_chat_turn(chat_cid)
+    out = (await client.post(f"/api/chat/{cid}/stop", json={"tree": tree})).json()
+    assert out == {"stopped": True, "still_running": [] if tree else [head]}
+    said = (await asyncio.wait_for(post, 5)).text
+    assert ("is still running" in said and "press Stop on the Plan panel" in said) != tree
+    # it is said to who watches; the transcript keeps the bare marker
+    kept = (await client.get(f"/api/conversations/{cid}/messages")).json()["messages"][-1]
+    assert kept["content"] == chat.INTERRUPTED_MARKER
+    if not tree:
+        assert plan_mod.is_running(SLUG) and plan_mod.stop_run(SLUG)
+    await _until(lambda: not plan_mod.is_running(SLUG))
 
 
 # --- the tools --------------------------------------------------------------------------
