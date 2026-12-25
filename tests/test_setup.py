@@ -49,6 +49,32 @@ def where(monkeypatch):
     return opts
 
 
+@pytest.fixture(autouse=True)
+def here(monkeypatch):
+    """The local model servers running on this machine: none, unless a test adds
+    one (no real look at localhost in tests)."""
+    found = []
+
+    async def fake():
+        return found
+    monkeypatch.setattr(setup_api, "local_servers", fake)
+    return found
+
+
+def _tester(monkeypatch, *answers):
+    """setup_api.test_provider scripted: each answer is a list of models or the
+    detail of a failure; the last one repeats. Returns the calls."""
+    left, calls = list(answers), []
+
+    async def fake(pid, api_key="", base_url=""):
+        calls.append((pid, api_key, base_url))
+        a = left.pop(0) if len(left) > 1 else left[0]
+        return {"ok": isinstance(a, list), "detail": "ok" if isinstance(a, list) else a,
+                "models_found": a if isinstance(a, list) else []}
+    monkeypatch.setattr(setup_api, "test_provider", fake)
+    return calls
+
+
 @pytest.fixture
 def no_providers(monkeypatch):
     """PR1 not merged: `from . import providers` fails."""
@@ -228,13 +254,16 @@ async def test_provider_step_with_pr1_sets_key_enables_and_defaults(client, fake
     assert not settings.secrets_path.exists()
 
 
-async def test_local_provider_needs_no_key_and_keeps_base_url(client, fake_providers):
+async def test_local_provider_needs_no_key_and_keeps_base_url(client, fake_providers,
+                                                              monkeypatch):
+    calls = _tester(monkeypatch, ["llama"])
     r = await client.post("/api/setup", json={**GOOD, "provider": "ollama",
                                               "base_url": "http://10.1.2.3:11434"})
     assert r.status_code == 200, r.text
     assert not any(c[0] == "set_key" for c in fake_providers)
     assert ("update_provider", "ollama",
             {"enabled": True, "base_url": "http://10.1.2.3:11434"}) in fake_providers
+    assert calls == [("ollama", "", "http://10.1.2.3:11434")]     # asked for its models
 
 
 async def test_catalogue_uses_pr1_or_falls_back(client, monkeypatch):
@@ -284,7 +313,11 @@ async def test_test_route_uses_the_probe(client, no_providers, monkeypatch):
         return {"ok": True, "detail": "ok", "models_found": ["a", "b"]}
     monkeypatch.setattr(setup_api, "_probe", probe)
     r = await client.post("/api/setup/test", json={"provider": "openai", "api_key": "k"})
-    assert r.json() == {"ok": True, "detail": "ok", "models_found": ["a", "b"]}
+    bare = {"ctx": None, "price_in": None, "price_out": None}
+    assert r.json() == {"ok": True, "detail": "ok", "models_found": ["a", "b"],
+                        "models": [{"id": "a", "label": "a", **bare},
+                                   {"id": "b", "label": "b", **bare}],
+                        "recommended": "a", "note": None}
     assert seen == {"id": "openai", "key": "k", "base": ""}
     r = await client.post("/api/setup/test", json={"provider": "nope"})
     assert r.status_code == 400
@@ -482,15 +515,20 @@ def test_cli_setup_add_user(tmp_env, monkeypatch, no_providers):
 
 
 def test_cli_setup_interactive_menu(tmp_env, monkeypatch, no_providers):
-    """The numbered menu over fed stdin: username, provider 6 (ollama, no
-    key), accept the default base URL, skip the test."""
+    """The whole first run over fed stdin is three answers: a user name, provider
+    6 (ollama, no key; it is asked for its models) and the model. (Anything else
+    it asked would hit the end of stdin and exit.)"""
     from backend import cli
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "password123")
-    monkeypatch.setattr(setup_api, "_probe", None)   # must not be reached
-    code, out = _run_cli(monkeypatch, ["setup"], "op\n6\n\nn\n\n\n\n", tty=True)
+    _tester(monkeypatch, ["qwen3:8b", "llama3:8b"])
+    code, out = _run_cli(monkeypatch, ["setup"], "op\n6\n2\n", tty=True)
     assert code == 0, out
     assert "1) DeepSeek" in out and "6) Ollama" in out
+    assert "1) qwen3:8b  (default)" in out and "2) llama3:8b" in out
     assert asyncio.run(_count_users()) == 1
+    # the rest is said in two lines, not asked
+    assert "default profile created: Default: network ask me about new sites" in out
+    assert "setup --profile-only" in out
 
 
 def test_cli_setup_interactive_skip_provider(tmp_env, monkeypatch, no_providers):
@@ -528,12 +566,14 @@ def test_cli_setup_interactive_model_menu(tmp_env, monkeypatch):
     cat = setup_api.catalogue()
     n = next(i for i, p in enumerate(cat, 1) if p["id"] == "anthropic")
     rec = providers.recommended_model("anthropic")
-    code, out = _run_cli(monkeypatch, ["setup"], f"op\n{n}\n\nn\n\n\n\n", tty=True)
+    # the provider lists all it has; the menu is what an agent can use of that
+    _tester(monkeypatch, [m["id"] for m in providers.get_provider("anthropic")["models"]])
+    code, out = _run_cli(monkeypatch, ["setup"], f"op\n{n}\n\n", tty=True)
     assert code == 0, out
     menu = [ln for ln in out.splitlines() if ln.startswith("   ") and ") " in ln
             and "per Mtok" in ln]
     assert 2 <= len(menu) <= cli.MODEL_MENU_MAX
-    assert menu[0].startswith("   1) ") and "(recommended)" in menu[0]
+    assert menu[0].startswith("   1) ") and "(default)" in menu[0]
     assert providers.default_model() == f"anthropic/{rec}"
 
 
@@ -611,9 +651,13 @@ def test_cli_setup_interactive_profile_answers(tmp_env, monkeypatch, no_provider
     from backend import cli
     where["v"] = {**ONLY_SHARED, "vm": {"available": True, "reason": None}}
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "password123")
-    # username, skip provider, network 2 (allow), placement 2 (own VM),
-    # services yes, packages no
-    code, out = _run_cli(monkeypatch, ["setup"], "op\n0\n2\n2\ny\nn\n", tty=True)
+    # the first run asks for a user name and a provider (skipped), nothing else
+    code, out = _run_cli(monkeypatch, ["setup"], "op\n0\n", tty=True)
+    assert code == 0, out
+    assert asyncio.run(_default()) == ({"name": "Default", **SAFE}, 1)
+    # --profile-only asks: network 2 (allow), placement 2 (own VM), services
+    # yes, packages no
+    code, out = _run_cli(monkeypatch, ["setup", "--profile-only"], "2\n2\ny\nn\n", tty=True)
     assert code == 0, out
     assert "own container" not in out                    # docker is not offered
     assert asyncio.run(_default()) == ({"name": "Default", "network": "allow",
@@ -679,3 +723,204 @@ async def test_own_vm_and_container_are_not_offered_while_boxes_are_off(monkeypa
     assert opts["shared"]["available"]
     for k in ("vm", "container"):
         assert not opts[k]["available"] and "boxes are off" in opts[k]["reason"]
+
+
+# ----------------------------------------------- one default, for everybody ---
+
+def _docker_only(monkeypatch):
+    """Docker boxes on, no KVM (the operator's server)."""
+    import os
+    from backend.vm import docker_runtime
+    real = os.path.exists
+    monkeypatch.setattr(os.path, "exists", lambda p: False if p == "/dev/kvm" else real(p))
+    monkeypatch.setattr(settings, "docker_enabled", True)
+    monkeypatch.setattr(settings, "vm_boxes_enabled", True)
+
+    async def down(*, refresh=False):
+        return {"available": False, "reason": "docker daemon unavailable: permission denied"}
+    monkeypatch.setattr(docker_runtime, "availability", down)
+    monkeypatch.setattr(setup_api, "where_options", _real_where_options)
+
+
+def test_docker_only_host_defaults_to_containers(tmp_env, monkeypatch, no_providers):
+    """It saved "shared", a KVM guest, on a host without KVM: nothing could run."""
+    _docker_only(monkeypatch)
+    code, out = _run_cli(monkeypatch, ["setup", "--username", "op", "--password-stdin",
+                                       "--provider", "none"], "password123\n")
+    assert code == 0, out
+    assert asyncio.run(_default()) == ({"name": "Default", **SAFE,
+                                        "placement": "container"}, 1)
+    code, out = _run_cli(monkeypatch, ["setup", "--profile-only", "--placement", "shared",
+                                       "--yes"], "")
+    assert code != 0
+
+
+async def test_docker_only_host_shows_the_shared_box_as_unavailable(client, monkeypatch,
+                                                                    no_providers):
+    _docker_only(monkeypatch)
+    body = (await client.get("/api/setup/profile")).json()
+    assert body["defaults"]["placement"] == "container"
+    assert body["options"]["container"]["available"] is True
+    assert body["options"]["shared"]["available"] is False
+    assert "/dev/kvm" in body["options"]["shared"]["reason"]
+    assert "its own container" in body["defaults_summary"]
+
+
+async def test_first_use_default_is_setups_default(tmp_env, monkeypatch):
+    """Setup skipped: the profile the first use creates is the same one."""
+    from backend import profiles
+    _docker_only(monkeypatch)
+    await init_db()
+    db = await get_db()
+    try:
+        p = await profiles.default(db)
+    finally:
+        await db.close()
+    assert profiles.setup_choices(p) == profiles.default_choices()
+    assert p["separate_box"] and p["box_runtime"] == "docker"
+
+
+def test_profile_only_keeps_the_other_answers(tmp_env, monkeypatch, no_providers):
+    """The doctor's one-command fix changes where projects run and nothing else."""
+    asyncio.run(init_db())
+    asyncio.run(setup_api.apply_profile({"network": "off", "services": False}))
+    _docker_only(monkeypatch)
+    code, out = _run_cli(monkeypatch, ["setup", "--profile-only", "--placement", "container",
+                                       "--yes"], "")
+    assert code == 0, out
+    assert asyncio.run(_default())[0] == {"name": "Default", "network": "off",
+                                          "placement": "container", "services": False,
+                                          "packages": True}
+
+
+def test_no_services_flag(tmp_env, monkeypatch, no_providers):
+    code, out = _run_cli(monkeypatch, ["setup", "--username", "op", "--password-stdin",
+                                       "--no-services"], "password123\n")
+    assert code == 0, out
+    assert asyncio.run(_default())[0] == {"name": "Default", **SAFE, "services": False}
+
+
+# --------------------------------------------- key first, then real models ---
+
+OLLAMA = {"id": "ollama", "label": "Ollama (local)", "base_url": "http://localhost:11434"}
+
+
+def _tty(monkeypatch, *keys):
+    """The hidden prompts: the password twice, then each key."""
+    from backend import cli
+    left = ["password123", "password123", *keys]
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": left.pop(0))
+
+
+def test_cli_local_server_is_offered_first_with_its_own_models(tmp_env, monkeypatch, here):
+    """No menu appeared and no default was stored: the catalogue lists no models
+    for Ollama, and the server's default stayed on deepseek without a key."""
+    from backend import providers
+    here.append({**OLLAMA, "models": ["qwen3:8b", "llama3:8b"]})
+    _tester(monkeypatch, ["nomic-embed-text:latest", "qwen3:8b", "llama3:8b"])
+    _tty(monkeypatch)
+    code, out = _run_cli(monkeypatch, ["setup"], "op\n1\n2\n", tty=True)
+    assert code == 0, out
+    assert "1) Ollama (local): running on this machine, 2 models" in out
+    assert "weak agents" in out and "embed" not in out
+    assert providers.default_model() == "ollama/llama3:8b"
+    assert out.count("Ollama (local)") == 1             # not listed twice
+
+
+def test_cli_local_server_without_models_says_how_to_get_one(tmp_env, monkeypatch, here):
+    from backend import providers
+    here.append({**OLLAMA, "models": []})
+    _tester(monkeypatch, [], ["qwen3:8b"])
+    _tty(monkeypatch)
+    # Enter = look again, after `ollama pull` in another terminal
+    code, out = _run_cli(monkeypatch, ["setup"], "op\n1\n\n", tty=True)
+    assert code == 0, out
+    assert "no model yet" in out and "ollama pull qwen3:8b" in out
+    assert providers.default_model() == "ollama/qwen3:8b"
+
+
+def test_cli_scripted_ollama_takes_its_first_model_or_stops(tmp_env, monkeypatch):
+    from backend import providers
+    argv = ["setup", "--username", "op", "--password-stdin", "--provider", "ollama"]
+    _tester(monkeypatch, [])
+    code, out = _run_cli(monkeypatch, argv, "password123\n")
+    assert code != 0 and asyncio.run(_count_users()) == 0
+    _tester(monkeypatch, ["llama3:8b"])
+    code, out = _run_cli(monkeypatch, argv, "password123\n")
+    assert code == 0, out
+    assert providers.default_model() == "ollama/llama3:8b"
+
+
+def test_cli_refused_key_is_asked_again(tmp_env, monkeypatch):
+    from backend import providers
+    calls = _tester(monkeypatch, "Key rejected (401)", ["deepseek-v4-pro"])
+    _tty(monkeypatch, "sk-wrong", "sk-right")
+    n = [p["id"] for p in setup_api.catalogue()].index("deepseek") + 1
+    code, out = _run_cli(monkeypatch, ["setup"], f"op\n{n}\n\n", tty=True)
+    assert code == 0, out
+    assert "Key rejected" in out
+    assert [c[1] for c in calls] == ["sk-wrong", "sk-right"]
+    # only one model really there: nothing to ask, and it beats the catalogue's pick
+    assert providers.default_model() == "deepseek/deepseek-v4-pro"
+    assert json.loads(settings.secrets_path.read_text())["PROVIDER_DEEPSEEK_API_KEY"] \
+        == "sk-right"
+
+
+def test_cli_back_from_a_failed_key_to_the_menu(tmp_env, monkeypatch):
+    _tester(monkeypatch, "Key rejected (401)")
+    _tty(monkeypatch, "sk-wrong")
+    code, out = _run_cli(monkeypatch, ["setup"], "op\nxai\nb\n0\n", tty=True)
+    assert code == 0, out
+    assert not settings.secrets_path.exists() and asyncio.run(_count_users()) == 1
+
+
+async def test_web_local_server_gets_its_own_model_as_default(client, monkeypatch):
+    from backend import providers
+    _tester(monkeypatch, [])
+    r = await client.post("/api/setup", json={**GOOD, "provider": "ollama"})
+    assert r.status_code == 400 and "ollama pull" in r.json()["detail"]
+    _tester(monkeypatch, "Can't reach localhost (ConnectError)")
+    r = await client.post("/api/setup", json={**GOOD, "provider": "ollama"})
+    assert r.status_code == 400 and "did not answer" in r.json()["detail"]
+    assert await _count_users() == 0
+    _tester(monkeypatch, ["bge-m3:latest", "llama3:8b"])
+    r = await client.post("/api/setup", json={**GOOD, "provider": "ollama"})
+    assert r.status_code == 200, r.text
+    assert r.json()["provider"]["default"] == "ollama/llama3:8b" == providers.default_model()
+
+
+async def test_web_test_lists_what_the_provider_really_has(client, monkeypatch):
+    """A cloud's listing is cut to the catalogue's usable models; the pick is one of them."""
+    from backend import providers
+    _default_elsewhere()
+    have = [m["id"] for m in providers.get_provider("deepseek")["models"]
+            if providers.pickable(m)][-1]
+    _tester(monkeypatch, ["text-embedding-9", have, "something-new"])
+    r = await client.post("/api/setup/test", json={"provider": "deepseek", "api_key": "k"})
+    assert [m["id"] for m in r.json()["models"]] == [have]
+    assert r.json()["recommended"] == have and r.json()["note"] is None
+    _tester(monkeypatch, ["llama3:8b"])
+    r = await client.post("/api/setup/test", json={"provider": "ollama"})
+    assert r.json()["recommended"] == "llama3:8b" and "weak agents" in r.json()["note"]
+
+
+async def test_web_local_servers_need_the_token(raw_client, here):
+    here.append({**OLLAMA, "models": ["llama3:8b"]})
+    assert (await raw_client.post("/api/setup/local", json={})).status_code == 403
+    r = await raw_client.post("/api/setup/local", json={"token": setup_api.setup_token()})
+    assert r.json()["local"] == here and "weak agents" in r.json()["note"]
+
+
+_real_local_servers = setup_api.local_servers      # the autouse `here` fixture fakes it
+
+
+async def test_local_servers_keeps_those_that_answer(tmp_env, monkeypatch):
+    async def tester(pid, api_key="", base_url=""):
+        if pid == "lmstudio":
+            await asyncio.sleep(30)                  # something slow on that port
+        return {"ok": pid == "ollama", "detail": "", "models_found": ["llama3:8b", "bge-m3"]}
+    monkeypatch.setattr(setup_api, "test_provider", tester)
+    monkeypatch.setattr(setup_api, "_LOCAL_PROBE_SECONDS", 0.05)
+    assert await _real_local_servers() == [
+        {"id": "ollama", "label": "Ollama (local)", "base_url": "http://localhost:11434",
+         "models": ["llama3:8b"]}]

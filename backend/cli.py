@@ -1,10 +1,13 @@
 """Admin CLI:
-  python -m backend.cli setup [--status | --add-user | --profile-only | --provider-only]
+  python -m backend.cli setup                        # first run: a login and a model provider
+                             [--status | --add-user | --profile-only | --provider-only]
                              [--username U --password-stdin]
-                             [--network ask|allow|off] [--placement shared|vm|container]
-                             [--services] [--packages] [--change-profile] [--yes]
                              [--provider ID [--api-key-stdin] [--base-url URL] [--model M]] [--no-test]
-                                                     # first-run setup (login, provider, default profile)
+                             # not asked, defaults printed; --profile-only asks:
+                             [--network ask|allow|off] [--placement shared|vm|container]
+                             [--[no-]services] [--[no-]packages] [--change-profile] [--yes]
+  python -m backend.cli link [--browser] [--user U] [--address HOST:PORT] [--json]
+                                   # sign in another computer (or a browser), once, for 10 minutes
   python -m backend.cli create-user <username> [password]  # omit it: hidden prompt
   python -m backend.cli guest-shell [project-slug]   # drop into the sandbox guest
   python -m backend.cli services-check               # probe the companion services
@@ -175,6 +178,9 @@ def main() -> None:
         asyncio.run(create_user(username, password))
     elif len(sys.argv) >= 2 and sys.argv[1] == "setup":
         setup_command(sys.argv[2:])
+    elif len(sys.argv) >= 2 and sys.argv[1] == "link":
+        from . import locallink
+        sys.exit(locallink.run(sys.argv[2:]))
     elif len(sys.argv) >= 2 and sys.argv[1] == "guest-shell":
         guest_shell(sys.argv[2] if len(sys.argv) > 2 else None)
     elif len(sys.argv) >= 2 and sys.argv[1] == "services-check":
@@ -256,26 +262,27 @@ def _price(m: dict) -> str:
     return f"{usd(pi or 0)} / {usd(po or 0)} per Mtok"
 
 
-def _pick_model(setup_api, pid: str) -> str:
-    """The numbered model menu: recommended first, Enter takes it. "" = let
-    store_provider use the recommended one (or the provider has no models)."""
-    try:
-        ch = setup_api.model_choices(pid)
-    except setup_api.SetupError:
-        return ""
-    rec = ch.get("recommended")
-    models = sorted(ch["models"], key=lambda m: m["id"] != rec)[:MODEL_MENU_MAX]
+def _pick_model(offer: dict) -> str:
+    """The numbered model menu: the default first, Enter takes it. A model that
+    is not on the (short) list can be typed by its id."""
+    rec, ids = offer["recommended"], {m["id"] for m in offer["models"]}
+    models = sorted(offer["models"], key=lambda m: m["id"] != rec)[:MODEL_MENU_MAX]
     if len(models) < 2:
-        return ""
-    print("   model (the default for new chats; change it any time in Settings)")
+        return rec or ""
+    print("   the model for new chats:")
     for i, m in enumerate(models, 1):
         price = _price(m)
-        tag = "  (recommended)" if m["id"] == rec else ""
+        tag = "  (default)" if m["id"] == rec else ""
         print(f"   {i}) {m['label']}" + (f"  · {price}" if price else "") + tag)
+    more = len(ids) - len(models)
+    if more > 0:
+        print(f"   …and {more} more: type a model's id")
     while True:
         pick = _ask("   choose a number [1]: ", "1")
         if pick.isdigit() and 1 <= int(pick) <= len(models):
             return models[int(pick) - 1]["id"]
+        if pick in ids:
+            return pick
         print("   not on the list")
 
 
@@ -292,42 +299,45 @@ def _pick(prompt: str, options: list[tuple[str, str]], default: str) -> str:
         print("   not on the list")
 
 
-def _profile_step(a, *, interactive: bool, change: bool) -> dict | None:
-    """Ask (or take from the flags) the default profile's four answers.
-    Returns {choices, change} for _apply_profile, or None to keep the
-    existing default untouched."""
+def _profile_step(a, *, ask: bool, change: bool) -> dict | None:
+    """The default profile's four answers: the flags, else (with `ask`, that is
+    --profile-only) the person, else what the profile has now or the defaults.
+    Returns {choices, change} for _apply_profile, or None to keep the existing
+    default untouched."""
     from . import setup_api
     state = asyncio.run(setup_api.profile_state())
     cur, opts = state["current"], state["options"]
-    print("\n3. Security profile for new projects")
     if cur is not None:
-        print(f"   default profile: {cur['summary']}")
-        if not change and not (interactive and _yes("   change it?", False)):
-            print("   kept")
+        print(f"\ndefault profile: {cur['summary']}")
+        if not change:
+            print("   kept (change it: python -m backend.cli setup --profile-only)")
             return None
-        change = True
-    flags = {"network": a.network, "placement": a.placement,
-             "services": a.services or None, "packages": a.packages or None}
-    choices = {**state["defaults"], **{k: v for k, v in flags.items() if v is not None}}
-    if interactive and not any(v is not None for v in flags.values()):
+    flags = {k: v for k in ("network", "placement", "services", "packages")
+             if (v := getattr(a, k)) is not None}
+    choices = {**state["defaults"], **(cur["choices"] if cur else {})}
+    if not opts[choices["placement"]]["available"]:
+        choices["placement"] = state["defaults"]["placement"]
+    choices.update(flags)
+    if ask and not flags:
         print("   network, when an agent reaches a new site:")
-        choices["network"] = _pick(prompt="", default="ask", options=[
+        choices["network"] = _pick(prompt="", default=choices["network"], options=[
             ("ask", "ask me (deny until I approve it)"),
             ("allow", "allow it"), ("off", "no network at all")])
-        where = [("shared", "the shared box")]
-        if opts["vm"]["available"]:
-            where.append(("vm", "each project in its own VM"))
-        if opts["container"]["available"]:
-            where.append(("container", "each project in its own container "
-                                       "(lighter, less isolated)"))
+        where = [(k, label) for k, label in (
+            ("shared", "the shared box"), ("vm", "each project in its own VM"),
+            ("container", "each project in its own container (lighter, less isolated)"))
+            if opts[k]["available"]]
         if len(where) > 1:
             print("   where projects run:")
-            choices["placement"] = _pick(prompt="", options=where, default="shared")
+            choices["placement"] = _pick(prompt="", options=where,
+                                         default=choices["placement"])
         else:
-            print("   projects run in the shared box (no KVM or Docker for "
-                  "their own)")
-        choices["services"] = _yes("   may agents request services?", False)
-        choices["packages"] = _yes("   may agents request packages?", False)
+            choices["placement"] = where[0][0]
+            print(f"   where projects run: {where[0][1]}, the only choice on this host")
+        if not opts["shared"]["available"]:
+            print(f"      the shared box is not available: {opts['shared']['reason']}")
+        choices["services"] = _yes("   may agents request services?", choices["services"])
+        choices["packages"] = _yes("   may agents request packages?", choices["packages"])
     try:
         choices = asyncio.run(setup_api.check_profile_choices(choices))
     except setup_api.SetupError as e:
@@ -335,7 +345,7 @@ def _profile_step(a, *, interactive: bool, change: bool) -> dict | None:
     return {"choices": choices, "change": change}
 
 
-def _apply_profile(prof: dict | None) -> None:
+def _apply_profile(prof: dict | None, asked: bool = False) -> None:
     from . import setup_api
     if prof is None:
         return
@@ -345,75 +355,174 @@ def _apply_profile(prof: dict | None) -> None:
         print(f"profile not saved: {e.detail} (set it on the Profiles page)")
         return
     print(f"default profile {r['action']}: {r['summary']}")
+    if not asked:
+        print("   not asked; change it under Security > Profiles in the web app, or with: "
+              "python -m backend.cli setup --profile-only")
+
+
+def _choose_provider(setup_api) -> str:
+    """The provider menu: a local server that answers here first, then the usual
+    ones; the whole catalogue (some 180) only when asked for. "" = skip."""
+    from .providers import ALIASES
+    cat = setup_api.catalogue()
+    here = asyncio.run(setup_api.local_servers())
+    print("\n2. Connect a model provider")
+    if here:
+        print(f"   note: {setup_api.WEAK_LOCAL}.")
+    ids = [s["id"] for s in here]
+    menu = [(s["id"], f"{s['label']}: running on this machine, " + (
+        f"{len(s['models'])} model{'' if len(s['models']) == 1 else 's'}"
+        if s["models"] else "no model yet")) for s in here]
+    menu += [(p["id"], p["label"]) for p in cat
+             if p["id"] in setup_api.POPULAR and p["id"] not in ids]
+    if not menu:                    # a catalogue of the operator's own
+        menu = [(p["id"], p["label"]) for p in cat]
+    for i, (_, label) in enumerate(menu, 1):
+        print(f"   {i}) {label}")
+    known = {p["id"] for p in cat}
+    if len(known) > len(menu):
+        print(f"   …or type the id of any of the {len(known)} providers (? lists them)")
+    print("   0) skip for now (add one later in Settings)")
+    while True:
+        pick = _ask("   choose a number [0]: ", "0").lower()
+        if pick == "0":
+            return ""
+        if pick.isdigit() and 1 <= int(pick) <= len(menu):
+            return menu[int(pick) - 1][0]
+        if pick == "?":
+            for p in cat:
+                print(f"      {p['id']:<28} {p['label']}")
+        elif ALIASES.get(pick, pick) in known:
+            return ALIASES.get(pick, pick)
+        else:
+            print("   not on the list")
+
+
+NO_LOCAL_MODEL = ("note: its models are unknown, so no default model is set and chats cannot "
+                  "run on it yet. Later: python -m backend.cli setup --provider-only")
+
+
+def _ask_provider(a, setup_api, pid: str) -> tuple[str, str, str] | None:
+    """(key, base URL, model) for a provider someone chose at the terminal: the
+    key is tested first, then the models it really has are offered. None = go
+    back to the provider menu."""
+    entry = setup_api._entry(pid)
+    base, saved_anyway = a.base_url or "", False
+    if entry["needs_key"]:
+        print("   the key is stored on this server, never in the sandbox")
+    while True:
+        if not base and entry["needs_base_url"]:
+            base = _ask(f"   its address (like {entry['base_url']}): ")
+        key = (getpass.getpass("   API key (paste; hidden): ").strip()
+               if entry["needs_key"] else "")
+        try:
+            setup_api.check_provider(pid, key, base, a.model or "")
+        except setup_api.SetupError as e:
+            print(f"   {e.detail}")
+            if not _yes("   try again?", True):
+                return None
+            base = a.base_url or ""
+            continue
+        if a.no_test:
+            offer = setup_api.offered_models(pid, [])
+            break
+        print("   checking… ", end="", flush=True)
+        res = asyncio.run(setup_api.test_provider(pid, key, base))
+        offer = setup_api.offered_models(pid, res["models_found"])
+        if res["ok"] and (offer["models"] or entry["needs_key"]):
+            print(f"ok, {len(res['models_found'])} models")
+            break
+        if res["ok"]:
+            print(f"it answers, but {setup_api.no_models_message(pid)}")
+        elif entry["needs_key"]:
+            print(f"it did not work: {res['detail']}")
+        else:
+            print(setup_api.no_answer_message(pid, res["detail"]))
+        pick = _ask("   Enter = try again, s = save it anyway, b = back"
+                    + ("" if entry["needs_key"] else ", or type its address") + ": ")
+        if pick.lower().startswith(("http://", "https://")):
+            base = pick
+        elif pick.lower().startswith("b"):
+            return None
+        elif pick.lower().startswith("s"):
+            saved_anyway = True
+            break
+    model = (a.model or "").strip()
+    if not model and not a.yes and not saved_anyway:
+        model = _pick_model(offer)
+    model = model or offer["recommended"] or ""
+    if not model and not entry["needs_key"]:
+        print("   " + NO_LOCAL_MODEL)
+    return key, base, model
 
 
 def _provider_step(a, tty: bool, scripted: bool,
                    offer_menu: bool) -> tuple[str, str, str, str]:
     """(provider id, key, base URL, model) from the flags or the terminal;
     ("", "", "", "") = none; model "" = the recommended one. Checks the entry
-    and runs the test call; exits on a refusal."""
+    and runs the test call; a script exits on a refusal, a person tries again."""
     from . import setup_api
     from .setup_api import SetupError
-    pid = key = base = model = ""
-    if a.provider:
-        pid = "" if a.provider.lower() == "none" else a.provider.strip().lower()
-    elif tty and not scripted and offer_menu:
-        cat = setup_api.catalogue()
-        print("\n2. Connect a model provider")
-        for i, p in enumerate(cat, 1):
-            print(f"   {i}) {p['label']}")
-        print("   0) skip for now (add one later in Settings)")
+    named = "" if (a.provider or "none").lower() == "none" else a.provider.strip().lower()
+    if tty and not scripted and (named or (offer_menu and not a.provider)):
         while True:
-            pick = _ask("   choose a number: ", "0")
-            if pick.isdigit() and 0 <= int(pick) <= len(cat):
-                break
-            print("   not on the list")
-        pid = cat[int(pick) - 1]["id"] if int(pick) else ""
-    if pid:
-        try:
-            entry = setup_api._entry(pid)
-        except SetupError as e:
-            sys.exit(f"setup: {e.detail}")
-        if a.api_key_stdin:
-            key = _stdin_line("API key").strip()
-        elif entry["needs_key"] and tty:
-            key = getpass.getpass("   API key (paste; hidden): ").strip()
-        base = a.base_url or ""
-        if not base and entry["needs_base_url"] and tty and not scripted:
-            # a {VAR} in the catalogue URL: there is no usable default
-            base = _ask(f"   base URL (like {entry['base_url']}): ")
-        elif not base and not entry["needs_key"] and tty and not scripted:
-            base = _ask(f"   base URL [{entry['base_url']}]: ")
-        model = (a.model or "").strip()
-        if not model and tty and not scripted and not a.yes:
-            model = _pick_model(setup_api, pid)
-        try:
-            setup_api.check_provider(pid, key, base, model)
-        except SetupError as e:
-            sys.exit(f"setup: {e.detail}")
-        print("   the key is stored on this server, never in the sandbox VM")
-        run_test = (not a.no_test) and (not tty or scripted
-                                       or _yes("   test it now?", True))
-        if run_test:
-            res = asyncio.run(setup_api.test_provider(pid, key, base))
-            if res["ok"]:
-                print(f"   ok, {len(res['models_found'])} models")
-                if model and res["models_found"] and model not in res["models_found"]:
-                    print(f"   note: the server does not list '{model}'; it is used as "
-                          "you typed it")
-            else:
-                print(f"   test failed: {res['detail']}")
-                if not tty or scripted or not _yes("   save it anyway?", False):
-                    sys.exit("setup: provider test failed (nothing was created; "
-                             "--no-test skips the check)")
+            pid = named or _choose_provider(setup_api)
+            if not pid:
+                return "", "", "", ""
+            try:
+                got = _ask_provider(a, setup_api, pid)
+            except SetupError as e:
+                sys.exit(f"setup: {e.detail}")
+            if got is not None:
+                return (pid, *got)
+            named = ""
+    if not named:
+        return "", "", "", ""
+    key = _stdin_line("API key").strip() if a.api_key_stdin else ""
+    base, model = a.base_url or "", (a.model or "").strip()
+    try:
+        entry = setup_api._entry(named)
+        setup_api.check_provider(named, key, base, model)
+    except SetupError as e:
+        sys.exit(f"setup: {e.detail}")
+    if a.no_test:
+        if not entry["needs_key"] and not model:
+            print(NO_LOCAL_MODEL)
+        return named, key, base, model
+    res = asyncio.run(setup_api.test_provider(named, key, base))
+    if not res["ok"]:
+        sys.exit(f"setup: provider test failed: {res['detail']} (nothing was created; "
+                 "--no-test skips the check)")
+    found = res["models_found"]
+    print(f"   ok, {len(found)} models")
+    if model and found and model not in found:
+        print(f"   note: the server does not list '{model}'; it is used as you typed it")
+    elif not model and not entry["needs_key"]:
+        model = setup_api.offered_models(named, found)["recommended"] or ""
+        if not model:
+            sys.exit(f"setup: {setup_api.no_models_message(named)} (nothing was created)")
+    return named, key, base, model
 
-    return pid, key, base, model
+
+def _new_password(setup_api) -> str:
+    """The hidden prompt, twice, until it is a password setup takes."""
+    while True:
+        pw = getpass.getpass(f"   password (at least {setup_api.MIN_PASSWORD} characters): ")
+        if len(pw) < setup_api.MIN_PASSWORD:
+            print(f"   at least {setup_api.MIN_PASSWORD} characters; a few unrelated "
+                  "words beat one clever one")
+        elif getpass.getpass("   again: ") != pw:
+            print("   they did not match")
+        else:
+            return pw
 
 
 def setup_command(args: list[str]) -> None:
-    """The TUI twin of the web /setup page: login, model provider, finish.
-    Interactive on a terminal; scriptable with the flags (secrets on stdin,
-    one per line, password first — never in argv, where `ps` can read them)."""
+    """The terminal twin of the web /setup page. It asks for a user name, a
+    password and a model provider with its key; the rest gets the defaults,
+    printed with where to change them. Scriptable with the flags (secrets on
+    stdin, one per line, password first — never in argv, where `ps` can read
+    them)."""
     import argparse
     from . import setup_api
     from .setup_api import SetupError
@@ -435,21 +544,23 @@ def setup_command(args: list[str]) -> None:
     ap.add_argument("--network", choices=("ask", "allow", "off"),
                     help="new sites: ask me (default), allow, or no network")
     ap.add_argument("--placement", choices=("shared", "vm", "container"),
-                    help="where projects run (default: the shared box)")
-    ap.add_argument("--services", action="store_true",
-                    help="agents may request services")
-    ap.add_argument("--packages", action="store_true",
-                    help="agents may request packages")
+                    help="where projects run (default: the shared box, or a "
+                    "container per project where only Docker can run them)")
+    ap.add_argument("--services", action=argparse.BooleanOptionalAction, default=None,
+                    help="agents may request services (default: yes, each one waits for you)")
+    ap.add_argument("--packages", action=argparse.BooleanOptionalAction, default=None,
+                    help="agents may request packages (default: yes, each one waits for you)")
     ap.add_argument("--change-profile", action="store_true",
                     help="re-apply the answers to an existing default profile")
     ap.add_argument("--profile-only", action="store_true",
-                    help="only the profile step (works after setup is done)")
+                    help="only the default profile, asked question by question "
+                    "(works after setup is done)")
     ap.add_argument("--list-providers", action="store_true",
                     help="print the provider ids --provider accepts, and exit")
     ap.add_argument("--provider-only", action="store_true",
                     help="only the provider step (works after setup is done)")
     ap.add_argument("--yes", action="store_true",
-                    help="no questions: flags, else the safe defaults")
+                    help="no questions: flags, else the defaults")
     a = ap.parse_args(args)
     tty = sys.stdin.isatty()
     scripted = a.password_stdin or a.api_key_stdin
@@ -464,8 +575,8 @@ def setup_command(args: list[str]) -> None:
             print(url if exists else setup_api.setup_link(url))
         sys.exit(1 if exists else 0)
     if a.profile_only:
-        prof = _profile_step(a, interactive=tty and not a.yes, change=True)
-        _apply_profile(prof)
+        prof = _profile_step(a, ask=tty and not a.yes, change=True)
+        _apply_profile(prof, asked=True)
         return
     if a.list_providers:
         for p in setup_api.catalogue():
@@ -496,13 +607,10 @@ def setup_command(args: list[str]) -> None:
 
     # 1. the login
     print("\n1. Create your login")
-    username = a.username or _ask("   username: ")
-    if a.password_stdin:
-        password = _stdin_line("password")
-    else:
-        print(f"   (at least {setup_api.MIN_PASSWORD} characters; a few "
-              "unrelated words beat one clever one)")
-        password = _prompt_password()
+    you = getpass.getuser()
+    you = you if setup_api.USERNAME_RE.match(you) and you != "root" else ""
+    username = a.username or _ask("   user name" + (f" [{you}]" if you else "") + ": ", you)
+    password = _stdin_line("password") if a.password_stdin else _new_password(setup_api)
     try:
         username = setup_api.validate_credentials(username, password)
     except SetupError as e:
@@ -512,9 +620,8 @@ def setup_command(args: list[str]) -> None:
     pid, key, base, model = _provider_step(a, tty, scripted,
                                            offer_menu=not a.add_user)
 
-    # 3. the default security profile (skipped by --add-user)
-    prof = None if a.add_user else _profile_step(
-        a, interactive=tty and not scripted and not a.yes, change=a.change_profile)
+    # 3. the default security profile (skipped by --add-user): never asked here
+    prof = None if a.add_user else _profile_step(a, ask=False, change=a.change_profile)
 
     # 4. finish
     try:
@@ -533,11 +640,16 @@ def setup_command(args: list[str]) -> None:
                                              if r.get("default") else ""))
         except SetupError as e:
             print(f"provider not saved: {e.detail} (add it in Settings)")
+    elif not a.add_user:
+        print("no model provider yet, so agents cannot answer. Add one: "
+              "python -m backend.cli setup --provider-only")
     if prof is not None:
         _apply_profile(prof)
     urls = server_urls()
     print("\nopen " + urls[0] + ("   (or " + ", ".join(urls[1:]) + ")"
                                   if len(urls) > 1 else ""))
+    print("check it: python -m backend.cli doctor   ·   sign in a terminal: "
+          "python -m backend.cli link")
 
 
 async def add_user(username: str, password: str) -> None:

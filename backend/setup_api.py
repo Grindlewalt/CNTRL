@@ -2,13 +2,17 @@
 provider, and configure the default security profile (the one new projects
 use) — the web `/setup` page and `backend.cli setup` both land here.
 
-The profile step asks four things: network for new sites (ask me / allow /
-off), where projects run (the shared box; their own VM only when this host
-has KVM; their own container only when the Docker runtime is available), and
-whether agents may request services and packages. Left out, it creates the
-safe default (ask me, shared box, services and packages may be requested, each waiting for approval). When a default
-profile already exists it is shown and kept unless the caller asks to change
-it.
+The profile step has four answers: network for new sites (ask me / allow /
+off), where projects run (the shared box, on a host with KVM; their own VM only
+when this host has KVM; their own container only when the Docker runtime is
+available), and whether agents may request services and packages. Nobody is
+asked: left out, they take profiles.default_choices(), and the caller says what
+that was and where to change it. When a default profile already exists it is
+shown and kept unless the caller asks to change it.
+
+A local model server (Ollama, LM Studio, llama.cpp) serves whatever was put in
+it, so the public catalogue cannot name its models: it is asked for them, and a
+server that has none is refused with the command that gets one.
 
 Every route in this module is unauthenticated and exists only while the users
 table is empty. The moment a user exists, all of them refuse (409), so this is
@@ -231,6 +235,88 @@ def _entry(pid: str) -> dict:
     raise SetupError(400, f"unknown provider '{pid}'")
 
 
+# The keyless servers people run beside CNTRL: how each one is started, and how
+# it gets a model. Shown as is, so every one is a command to paste.
+LOCAL_SERVERS = {
+    "ollama": {"start": "sudo systemctl enable --now ollama",
+               "get": "ollama pull qwen3:8b"},
+    "lmstudio": {"start": "lms server start", "get": "lms get qwen/qwen3-8b"},
+    "llamacpp": {"start": "llama-server --port 8080 --jinja -m MODEL.gguf",
+                 "get": "llama-server --port 8080 --jinja -m MODEL.gguf"},
+}
+WEAK_LOCAL = ("small local models are weak agents: they lose the thread and misuse "
+              "tools. A hosted model does far better work")
+_LOCAL_PROBE_SECONDS = 2.0
+_NOT_A_CHAT_MODEL = re.compile(r"embed|rerank|whisper|(?:^|[/_-])bge|minilm", re.I)
+
+
+async def local_servers() -> list[dict]:
+    """The local model servers that answer on their usual port on this machine,
+    with at least a model list: [{id, label, base_url, models}]."""
+    async def ask(pid: str) -> dict | None:
+        try:
+            entry = _entry(pid)
+            res = await asyncio.wait_for(test_provider(pid), _LOCAL_PROBE_SECONDS)
+        except (SetupError, asyncio.TimeoutError):
+            return None
+        if not res["ok"]:
+            return None
+        return {"id": pid, "label": entry["label"], "base_url": entry["base_url"],
+                "models": _chat_models(res["models_found"])}
+    return [r for r in await asyncio.gather(*map(ask, LOCAL_SERVERS)) if r]
+
+
+def _chat_models(found: list[str]) -> list[str]:
+    """A server's listing without the models that cannot chat (embeddings, speech)."""
+    return [m for m in found if not _NOT_A_CHAT_MODEL.search(m)]
+
+
+def offered_models(pid: str, found: list[str]) -> dict:
+    """{models, recommended} to choose from once the provider has answered with
+    what it really serves (`found`). A cloud provider's list is cut down to the
+    catalogue's current, tool-capable models; one that lists nothing we know (or
+    a local server) is offered as it answered."""
+    found = _chat_models(found)
+    entry = _entry(pid)
+    ch = model_choices(pid)
+    if entry["needs_key"] and not found:
+        return {"models": ch["models"], "recommended": ch["recommended"]}
+    known = {m["id"]: m for m in ch["models"]}
+    ids = [i for i in known if i in set(found)] if entry["needs_key"] else []
+    models = [known.get(i) or {"id": i, "label": i, "ctx": None, "price_in": None,
+                               "price_out": None} for i in ids or found]
+    rec = ch["recommended"]
+    if all(m["id"] != rec for m in models):
+        rec = models[0]["id"] if models else None
+    return {"models": models, "recommended": rec}
+
+
+def no_models_message(pid: str) -> str:
+    get = LOCAL_SERVERS.get(pid, {}).get("get")
+    return (f"{_entry(pid)['label']} has no chat model yet"
+            + (f". Get one with: {get}" if get else ""))
+
+
+def no_answer_message(pid: str, detail: str) -> str:
+    start = LOCAL_SERVERS.get(pid, {}).get("start")
+    return (f"{_entry(pid)['label']} did not answer: {detail}"
+            + (f". Start it with: {start}" if start else ""))
+
+
+async def local_default(pid: str, base_url: str = "") -> str:
+    """The model to make the default when a local server is set up and nobody
+    named one: the first it lists. SetupError(400) says what to do when it does
+    not answer or has none; saving it anyway would leave the server on a default
+    model it has no key for."""
+    res = await test_provider(pid, "", base_url)
+    if not res["ok"]:
+        raise SetupError(400, no_answer_message(pid, res["detail"]))
+    offer = offered_models(pid, res["models_found"])
+    if not offer["recommended"]:
+        raise SetupError(400, no_models_message(pid))
+    return offer["recommended"]
+
+
 def _catalogue_models(mod, pid: str) -> list[dict]:
     """The provider's models as get_provider lists them (bare ids)."""
     get = getattr(mod, "get_provider", None) if mod is not None else None
@@ -295,8 +381,9 @@ def check_provider(pid: str, api_key: str = "", base_url: str = "",
     model = (model or "").strip()
     mod = _providers_mod()
     # a cloud provider's catalogue says what it serves; a keyless local server
-    # (Ollama, LM Studio, llama.cpp…) serves whatever was loaded into it
-    if model and mod is not None and entry["needs_key"] and \
+    # (Ollama, LM Studio, llama.cpp…) serves whatever was loaded into it, and an
+    # address of your own whatever is behind it
+    if model and mod is not None and entry["needs_key"] and not base_url and \
             all(m["id"] != model for m in _catalogue_models(mod, pid)):
         raise SetupError(400, f"unknown model '{model}' for {entry['label']}")
     return pid, api_key, base_url
@@ -305,7 +392,7 @@ def check_provider(pid: str, api_key: str = "", base_url: str = "",
 def store_provider(pid: str, api_key: str = "", base_url: str = "",
                    model: str = "") -> dict:
     """Store the key (and base URL), enable the provider and make `model` (or
-    the recommended one) the default. Returns {stored_as, default}. With
+    a cloud provider's recommended one) the default. Returns {stored_as, default}. With
     backend.providers absent, only the key is stored (PROVIDER_<ID>_API_KEY in
     secrets.json)."""
     pid, api_key, base_url = check_provider(pid, api_key, base_url, model)
@@ -325,13 +412,17 @@ def store_provider(pid: str, api_key: str = "", base_url: str = "",
             # set_key enables on its own; a keyless local provider needs it said
             update(pid, base_url=base_url or None, enabled=True)
         default = None
-        model = (model or "").strip() or _recommended(mod, pid)
+        # no guess for a local server: the catalogue cannot know what it has
+        # (its caller asked it: local_default, offered_models)
+        model = (model or "").strip() or \
+            (_recommended(mod, pid) if _entry(pid)["needs_key"] else None)
         set_model = getattr(mod, "update_model", None)
         remember = getattr(mod, "record_discovered", None)
-        if model and callable(remember) and not _entry(pid)["needs_key"] and \
+        if model and callable(remember) and \
+                (base_url or not _entry(pid)["needs_key"]) and \
                 all(m["id"] != model for m in _catalogue_models(mod, pid)):
-            # a local server's own model, named by the operator: known from now
-            # on (a provider test in Settings lists everything it serves)
+            # a server's own model, not in the catalogue: known from now on (a
+            # provider test in Settings lists everything it serves)
             remember(pid, [model])
         if model and callable(set_model):
             # models are off by default: without enabled=True the default
@@ -433,18 +524,18 @@ def _refuse_cross_site(request: Request) -> None:
 
 # ---------------------------------------------------------- profile step ---
 
-SAFE_CHOICES = {"network": "ask", "placement": "shared", "services": True,
-                "packages": True}
-
-
 async def where_options() -> dict:
     """Where projects can run on this host: {shared|vm|container: {available,
-    reason}}. The shared box is always offered. A project's own VM or container
-    needs boxes on (vm_boxes_enabled; with them off every project runs in the
-    shared box whatever it asks for); the VM also needs /dev/kvm, the container
-    the Docker runtime (enabled and reachable: docker_runtime.availability)."""
-    import os
-    from .vm import boxes
+    reason}}. A project's own VM or container needs boxes on (vm_boxes_enabled;
+    with them off every project runs in the shared box whatever it asks for);
+    the VM also needs /dev/kvm, the container the Docker runtime (enabled and
+    reachable: docker_runtime.availability).
+
+    On a host with Docker boxes and no KVM the shared box, a KVM guest, is not
+    offered: nothing would run there. The container is, even while Docker does
+    not answer from here (`reason` then says so): it is the only place turns can
+    run, and this may be a shell without the docker group the service has."""
+    from .vm import boxes, lifecycle
     off = {"available": False, "reason": "boxes are off on this host "
            "(CNTRL_VM_BOXES_ENABLED): every project runs in the shared box"}
     if not boxes.enabled():
@@ -459,16 +550,20 @@ async def where_options() -> dict:
         except Exception as e:             # noqa: BLE001 - an option, never a failure
             container = {"available": False,
                          "reason": f"docker probe failed ({type(e).__name__})"}
-    return {"shared": {"available": True, "reason": None}, "vm": vm,
-            "container": container}
+    shared = {"available": True, "reason": None}
+    if lifecycle.docker_only_host():
+        shared = {"available": False, "reason": "it is a KVM virtual machine, and this "
+                  "host has no KVM (/dev/kvm)"}
+        container["available"] = True
+    return {"shared": shared, "vm": vm, "container": container}
 
 
 async def check_profile_choices(choices: dict | None) -> dict:
-    """Normalise the profile answers (missing ones take the safe value) and
+    """Normalise the profile answers (missing ones take the default) and
     refuse a placement this host cannot run. Raises SetupError(400)."""
     from . import profiles
-    c = {**SAFE_CHOICES, **{k: v for k, v in (choices or {}).items()
-                            if k in SAFE_CHOICES and v is not None}}
+    c = profiles.default_choices()
+    c.update({k: v for k, v in (choices or {}).items() if k in c and v is not None})
     c["services"], c["packages"] = bool(c["services"]), bool(c["packages"])
     try:
         profiles.setup_fields(**c)
@@ -482,7 +577,8 @@ async def check_profile_choices(choices: dict | None) -> dict:
 
 
 async def profile_state() -> dict:
-    """{current: {id, name, choices, summary} | None, options, defaults}."""
+    """{current: {id, name, choices, summary} | None, options, defaults,
+    defaults_summary}."""
     from . import profiles
     db = await get_db()
     try:
@@ -493,7 +589,9 @@ async def profile_state() -> dict:
                 "id": cur["id"], "name": cur["name"],
                 "choices": profiles.setup_choices(cur),
                 "summary": profiles.describe(cur)},
-            "options": await where_options(), "defaults": dict(SAFE_CHOICES)}
+            "options": await where_options(), "defaults": profiles.default_choices(),
+            "defaults_summary": profiles.describe(profiles.default_body())}
+
 
 
 async def apply_profile(choices: dict | None = None, *, change: bool = False,
@@ -545,6 +643,10 @@ class SetupRequest(BaseModel):
     token: str | None = None
 
 
+class LocalRequest(BaseModel):
+    token: str | None = None
+
+
 class TestRequest(BaseModel):
     provider: str
     api_key: str | None = None
@@ -591,7 +693,26 @@ async def test(body: TestRequest, request: Request):
         raise HTTPException(status_code=e.status, detail=e.detail)
     if not res["ok"]:
         await _charge(_KEY_TEST, request)
-    return res
+        return res
+    # what the page offers next: the models this provider really has
+    pid = body.provider.strip().lower()
+    offer = offered_models(pid, res["models_found"])
+    local = not _entry(pid)["needs_key"]
+    return {**res, **offer, "note": (no_models_message(pid) if not offer["models"] else
+                                     WEAK_LOCAL) if local else None}
+
+
+@router.post("/local")
+async def local(body: LocalRequest, request: Request):
+    """The local model servers running on this machine, offered first. Behind the
+    token like /test: what listens on the host is nobody else's business."""
+    _refuse_cross_site(request)
+    if await users_exist():
+        raise HTTPException(status_code=409, detail="setup is already done")
+    if not token_ok(body.token):
+        await _charge(_KEY_SETUP, request)
+        raise HTTPException(status_code=403, detail=NO_TOKEN)
+    return {"local": await local_servers(), "note": WEAK_LOCAL}
 
 
 @router.post("")
@@ -605,9 +726,12 @@ async def setup(body: SetupRequest, request: Request, response: Response):
         # validate everything BEFORE the user row exists, so a bad provider
         # choice never leaves a half-done setup the page can no longer retry
         username = validate_credentials(body.username, body.password)
+        model = body.model or ""
         if body.provider:
-            check_provider(body.provider, body.api_key or "", body.base_url or "",
-                           body.model or "")
+            pid, _, base = check_provider(body.provider, body.api_key or "",
+                                          body.base_url or "", model)
+            if not model.strip() and not _entry(pid)["needs_key"]:
+                model = await local_default(pid, base)
         elif body.model:
             raise SetupError(400, "a model needs a provider")
         choices = await check_profile_choices(
@@ -625,7 +749,7 @@ async def setup(body: SetupRequest, request: Request, response: Response):
     if body.provider:
         try:
             provider = store_provider(body.provider, body.api_key or "",
-                                      body.base_url or "", body.model or "")
+                                      body.base_url or "", model)
         except SetupError as e:
             # the login exists now; the key can be added from Settings
             provider = {"error": e.detail}
