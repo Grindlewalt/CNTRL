@@ -2,14 +2,17 @@
 
 Idempotent — every step checks before it acts, so a re-run is safe:
 
+  0. settle the port: 3000, or the next free one when another program has it
   1. download the pinned static binary for this arch (never a package
      manager: see the pacman partial-upgrade incident) and verify its sha256
   2. write app.ini once (INSTALL_LOCK, no registration, sign-in to view,
-     offline, SQLite, HTTP only, SSH off) under <state_dir>/gitea
+     offline, SQLite, HTTP only, SSH off) under <state_dir>/gitea; only its port
+     follows a later change
   3. `gitea migrate`, then the operator's admin account (same username as
      CNTRL) and the `jav3-agent` bot, with the binary's own admin CLI
   4. an API token for each, 0600 in CNTRL's config dir (kept when still valid)
-  5. a systemd --user unit, enabled and started; wait for it to answer
+  5. a systemd --user unit, enabled and started; wait for it to answer (a new one
+     that never does is switched off again)
   6. the operator's password set through the API (never in argv)
   7. CNTRL_GITEA_* written to the env file; a repo for every project
   8. every enabled account (not the owner, the bot or a site admin) a read
@@ -25,6 +28,7 @@ import os
 import platform
 import re
 import secrets as pysecrets
+import socket
 import subprocess
 import sys
 import time
@@ -146,6 +150,8 @@ def unit_text(p: dict[str, Path]) -> str:
     return f"""[Unit]
 Description=Gitea {GITEA_VERSION} for CNTRL (port {settings.gitea_port})
 After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 WorkingDirectory={p['root']}
@@ -214,9 +220,28 @@ def _gitea(p: dict[str, Path], *args: str) -> subprocess.CompletedProcess:
                           env={**os.environ, "GITEA_WORK_DIR": str(p["root"])})
 
 
+def _move_port(plan: Plan, p: dict[str, Path]) -> None:
+    """An app.ini written for another port (a first try that found it taken, or
+    --port now) follows the port, and the old port's unit goes: two of them
+    would run on one database."""
+    text = p["ini"].read_text()
+    m = re.search(r"^HTTP_PORT\s*=\s*(\d+)\s*$", text, re.M)
+    old, new = m and int(m[1]), settings.gitea_port
+    if not old or old == new:
+        return
+    plan.say(f"change the port in {p['ini']} from {old} to {new}")
+    if plan.dry:
+        return
+    text = re.sub(r"^HTTP_PORT\s*=.*$", f"HTTP_PORT = {new}", text, flags=re.M)
+    text = re.sub(rf"^(ROOT_URL\s*=.*):{old}(/|$)", rf"\g<1>:{new}\g<2>", text, flags=re.M)
+    _write_secret(p["ini"], text.rstrip("\n"))
+    _retire(plan, p["unit"].with_name(f"cntrl-gitea-{old}.service"))
+
+
 def ensure_ini(plan: Plan, p: dict[str, Path], root_url: str) -> None:
     if p["ini"].exists():
         print(f"  ok    {p['ini']} exists (kept)")
+        _move_port(plan, p)
         return
     plan.say(f"write {p['ini']} (port {settings.gitea_port}, {root_url})")
     if plan.dry:
@@ -315,17 +340,69 @@ def _healthy() -> bool:
         return False
 
 
+def _listening() -> bool:
+    """Our own unit is what listens on the port: not another program, nor another
+    Gitea. `is-active` cannot tell: a unit that dies on a taken port and is started
+    again counts as active for a moment each time."""
+    try:
+        out = subprocess.run(["ss", "-Hltnp", f"sport = :{settings.gitea_port}"],
+                             capture_output=True, text=True).stdout
+        for unit in (unit_name(), old_unit_name()):
+            pid = subprocess.run(["systemctl", "--user", "show", unit, "-p", "MainPID", "--value"],
+                                 capture_output=True, text=True).stdout.strip()
+            if pid not in ("", "0") and f"pid={pid}," in out:
+                return True
+    except OSError:                     # no systemd or no ss here
+        pass
+    return False
+
+
+def _port_free(port: int) -> bool:
+    """The bind Gitea is going to make works."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("0.0.0.0", port))
+        except OSError:
+            return False
+    return True
+
+
+def choose_port(asked: int | None = None) -> None:
+    """Settle settings.gitea_port before anything is downloaded. A port another
+    program has is swapped for the next free one, unless it was asked for
+    (--port) or people already use this Gitea there: then say so and stop."""
+    port = settings.gitea_port = asked or settings.gitea_port
+    if _port_free(port) or _listening():
+        return
+    if asked or settings.gitea_enabled:
+        raise SystemExit(f"gitea-setup: port {port} is taken by another program "
+                         "(ss -ltnp shows which). Pick a free one with --port N")
+    # not running yet, so nothing listens there to be found
+    ours = {settings.lan_port, settings.pages_port}
+    for new in range(port + 1, port + 200):
+        if new not in ours and _port_free(new):
+            print(f"  ok    port {port} is taken by another program: Gitea will use {new}")
+            settings.gitea_port = new
+            return
+    raise SystemExit(f"gitea-setup: no free port from {port} up. Pick one with --port N")
+
+
+def _retire(plan: Plan, unit: Path) -> None:
+    if not unit.exists():
+        return
+    plan.say(f"stop and remove {unit.name} (now {unit_name()}; data and config stay)")
+    if not plan.dry:
+        _systemctl("disable", "--now", unit.name)
+        unit.unlink()
+        _systemctl("daemon-reload")
+
+
 def ensure_service(plan: Plan, p) -> None:
     # A Gitea set up before the rename runs as jav3-gitea-<port>: stopped, disabled
     # and removed here, so the new unit can take the port. Its data and app.ini
     # (gitea_dir) are not touched; the new unit runs the same Gitea on them.
-    old = p["unit"].with_name(old_unit_name())
-    if old.exists():
-        plan.say(f"stop and remove {old.name} (now {unit_name()}; data and config stay)")
-        if not plan.dry:
-            _systemctl("disable", "--now", old.name)
-            old.unlink()
-            _systemctl("daemon-reload")
+    _retire(plan, p["unit"].with_name(old_unit_name()))
     text = unit_text(p)
     changed = not (p["unit"].exists() and p["unit"].read_text() == text)
     if not changed:
@@ -340,13 +417,21 @@ def ensure_service(plan: Plan, p) -> None:
     if plan.dry:
         return
     _systemctl("enable", unit_name())
+    _systemctl("reset-failed", unit_name())     # an earlier try may have used up its starts
     _systemctl("restart" if changed or not _healthy() else "start", unit_name())
     for _ in range(60):
         if _healthy():
             print(f"  ok    Gitea answers on 127.0.0.1:{settings.gitea_port}")
             return
+        if _systemctl("is-failed", "--quiet", unit_name()) == 0:
+            break                       # systemd has given up on it
         time.sleep(1)
-    raise SystemExit(f"gitea-setup: Gitea did not come up — journalctl --user -u {unit_name()}")
+    left = "it stays enabled: systemd tries it again at the next boot"
+    if not settings.gitea_enabled:      # never worked here: do not leave it trying
+        _systemctl("disable", "--now", unit_name())
+        left = "it is stopped and switched off again"
+    raise SystemExit(f"gitea-setup: Gitea did not come up ({left}). Why: "
+                     f"journalctl --user -u {unit_name()} -n 50")
 
 
 def set_env(plan: Plan, values: dict[str, str], what: str = "Gitea") -> None:
@@ -470,8 +555,7 @@ def run(args: list[str]) -> None:
         return run_access(dry)
     plan = Plan(dry)
     user_arg = args[args.index("--user") + 1] if "--user" in args else None
-    if "--port" in args:
-        settings.gitea_port = int(args[args.index("--port") + 1])
+    choose_port(int(args[args.index("--port") + 1]) if "--port" in args else None)
     interactive = sys.stdin.isatty() and "--yes" not in args
     arch = gitea_arch()
     p = paths()

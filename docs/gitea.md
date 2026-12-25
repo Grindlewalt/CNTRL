@@ -5,8 +5,9 @@ propose work as pull requests and the operator reviews and merges them.
 
 ## Setting it up
 
-The installer does it by default (`scripts/install.sh`; skip it with
-`--no-gitea`, preview it with `--gitea-dry-run`). On an existing install:
+It is off unless you ask for it: `scripts/install.sh --gitea` (preview it with
+`--gitea-dry-run`). Once it is set up, later runs of the installer keep it up to
+date without the flag, and `--no-gitea` leaves it alone. Or directly:
 
     .venv/bin/python -m backend.cli gitea-setup [--dry-run] [--user NAME] [--port N]
     systemctl --user restart cntrl
@@ -18,7 +19,7 @@ What it does, each step skipped when already done (a re-run is safe):
    are pinned in one place: `backend/gitea_setup.py` (`GITEA_VERSION`,
    `GITEA_SHA256`). It never uses a package manager.
 2. Writes `<state_dir>/gitea/custom/conf/app.ini` once: SQLite, HTTP on
-   `0.0.0.0:<port>` (default 3000), SSH off, `INSTALL_LOCK`,
+   `0.0.0.0:<port>` (default 3000, or the next free port when that is taken), SSH off, `INSTALL_LOCK`,
    `DISABLE_REGISTRATION`, `REQUIRE_SIGNIN_VIEW`, `OFFLINE_MODE`.
 3. Creates the operator's admin account (the same username as the first CNTRL
    login) and the `jav3-agent` bot. The password is prompted (type your CNTRL
