@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""cntrl — a terminal client for a CNTRL server: an interactive agent TUI.
+"""cntrl — the command line of a CNTRL server: an interactive agent TUI, and plain
+commands for scripts and other agents.
 
     cntrl                       the interactive TUI (/help inside it)
     cntrl fix the flaky test    the TUI, starting with that message
     cntrl -c | -r ID            resume the latest chat | chat ID
-    cntrl -p "message"          one turn, plain output (also: cmd | cntrl -p)
+    cntrl run "message"         run an agent, wait, print its answer (-d: only its id)
+    cntrl ps | wait | show | send | stop | inbox     the runs, from a shell
     cntrl login                 paste the line from Settings -> Add computer (chat only)
     cntrl login --password      server address, username, password (full access)
                                (or /login inside the TUI: either of the two)
-    cntrl chat [message]        one turn, or the TUI with no message
-    cntrl whoami
-    cntrl logout
-    cntrl update                replace this cntrl with the server's newer one (also /update)
+    cntrl server VERB           on the server's own machine: doctor, restart, logs, ...
+
+`cntrl --help` has the whole list (HELP below), and `cntrl COMMAND --help` one command.
 
 Credentials live in $XDG_CONFIG_HOME/cntrl/credentials.json (default
 ~/.config/cntrl), file 0600 in a 0700 directory: {"address", "token"} for a
 device token (chat only), or {"address", "session", "username"} for an
-operator password session (full access, like the web app).
+operator password session (full access, like the web app). CNTRL_SERVER and
+CNTRL_TOKEN in the environment win over that file.
 Needs Python 3.11+ and httpx; the TUI also needs textual (the installer
 provides it; without it `cntrl` falls back to a plain REPL).
 """
@@ -49,10 +51,14 @@ PROMPT = "Paste the line from Settings → Add computer: "
 RELOGIN = ("not logged in (token missing, revoked or expired) — run: cntrl login --password "
            "(full access) or cntrl login (chat only)")
 RELOGIN_SESSION = "your login expired or was revoked — run: cntrl login --password"
+RELOGIN_ENV = ("the server refused CNTRL_TOKEN (revoked or expired) — set a new one, or unset it "
+               "to use the saved login")
 
 
 def relogin() -> str:
     """What to run next: a password session that lapsed is renewed with the password."""
+    if _env("CNTRL_TOKEN"):
+        return RELOGIN_ENV
     creds = load_credentials()
     return RELOGIN_SESSION if creds and creds.get("session") else RELOGIN
 COOKIE_NAME = "jarvis_token"       # backend/auth.py: the operator session cookie
@@ -60,11 +66,23 @@ SESSION_PREFIX = "session:"        # a credential string that is a session, not 
 
 
 class CliError(Exception):
-    """A message for the user; main() prints it and exits 1."""
+    """A message for the user; main() prints it and exits with `code` (EXIT_CODES)."""
+    code = 1
+
+    def __init__(self, message: str = "", code: int | None = None) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
 
 
 class NotLoggedIn(CliError):
     """A 401, or no credential at all: the TUI's /login state."""
+    code = 6
+
+
+class UsageError(CliError):
+    """The command line itself is wrong: nothing was sent."""
+    code = 2
 
 
 # --- credentials --------------------------------------------------------------------
@@ -179,6 +197,23 @@ def load_credentials() -> dict | None:
             data.get("token") or data.get("session")):
         return None
     return data
+
+
+def _env(name: str) -> str | None:
+    return (os.environ.get(name) or "").strip() or None
+
+
+def current_login() -> dict | None:
+    """The login to use: CNTRL_SERVER and CNTRL_TOKEN, each on its own, win over the
+    saved one (a script or another agent gets its own token without touching the
+    file). "address" is None when only a token is known."""
+    saved = load_credentials()
+    server, token = _env("CNTRL_SERVER"), _env("CNTRL_TOKEN")
+    if token:
+        return {"address": server or (saved or {}).get("address"), "token": token}
+    if server and saved:
+        return {**saved, "address": server}
+    return saved
 
 
 def cred_of(creds: dict) -> str:
@@ -334,17 +369,23 @@ def _check(r: httpx.Response) -> httpx.Response:
         raise CliError(redirect_hint(f"{u.scheme}://{u.netloc.decode()}",
                                      r.headers.get("location", "")))
     if r.status_code == 401:
-        raise CliError(relogin())
+        raise NotLoggedIn(relogin())
     if r.status_code >= 400:
-        raise CliError(f"server said {r.status_code}: {_detail(r)}")
+        # a 403 is a login that may not do this: a token that is chat only, or an agent's
+        raise CliError(f"server said {r.status_code}: {_detail(r)}",
+                       code=6 if r.status_code == 403 else 1)
     return r
 
 
 def _session(args) -> tuple[str, str]:
-    creds = load_credentials()
+    creds = current_login()
     if not creds:
-        raise CliError(RELOGIN)
-    return base_url(args.server or creds["address"]), cred_of(creds)
+        raise NotLoggedIn(RELOGIN)
+    address = getattr(args, "server", None) or creds["address"]
+    if not address:
+        raise NotLoggedIn("CNTRL_TOKEN is set but no server is: set CNTRL_SERVER (host:port) "
+                          "or pass --server")
+    return base_url(address), cred_of(creds)
 
 
 # --- commands ---------------------------------------------------------------------------
@@ -390,7 +431,7 @@ def cmd_login_password(args, out=sys.stdout, ask=input, secret=getpass.getpass) 
     """`cntrl login --password`: the web app's own login, from the terminal (full
     access). Address, username, then the password without echo."""
     creds = load_credentials() or {}
-    default = args.server or creds.get("address") or ""
+    default = args.server or _env("CNTRL_SERVER") or creds.get("address") or ""
     addr = (ask(f"Server address [{default}]: " if default else
                 "Server address (host:port or URL, like 10.0.0.82:8000): ")
             or default).strip()
@@ -409,8 +450,12 @@ def cmd_login_password(args, out=sys.stdout, ask=input, secret=getpass.getpass) 
     return 0
 
 
-def cmd_login(args, out=sys.stdout, read=_read_login_line) -> int:
+def cmd_login(args, out=None, read=_read_login_line) -> int:
+    out = out or sys.stdout
+    token_only = getattr(args, "print_token", False)
     if getattr(args, "password", False):
+        if token_only:
+            raise UsageError("--print-token is for a login line: a password gives no token")
         return cmd_login_password(args, out)
     line = read()
     address, code = parse_login_line(line)
@@ -440,6 +485,10 @@ def cmd_login(args, out=sys.stdout, read=_read_login_line) -> int:
         except (ValueError, KeyError, TypeError):
             raise CliError(f"{base} did not answer like a CNTRL server "
                            f"(HTTP {r.status_code}, {r.headers.get('content-type', '?')})")
+    if token_only:                      # for a program: this computer's own login stays
+        print(token, file=out)
+        print(f"use it as CNTRL_TOKEN, with CNTRL_SERVER={address}", file=sys.stderr)
+        return 0
     try:
         path = save_credentials(address, token)
     except (OSError, CliError) as e:
@@ -748,17 +797,59 @@ def _short(v, n: int = 80) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
-class Renderer:
-    """Turn events into terminal text: answer text as it streams, each tool
-    call as one line. If the final reply differs from what streamed (the
-    server's rules pass can rewrite it), the final version is printed too."""
+def ask_lines(ask: dict) -> list[str]:
+    """What a run asks, for a terminal: an `ask_user` event, or an item of GET
+    /api/chat/asks. With the command that answers it."""
+    who = clean_line(ask.get("label") or ask.get("agent") or "")
+    perm = (ask.get("kind") or "question") != "question"
+    out = [f"run {ask.get('conversation_id')}" + (f" ({who})" if who else "")
+           + (" asks for your permission:" if perm else " asks:")]
+    questions = [q for q in ask.get("questions") or [] if isinstance(q, dict)]
+    # all of a command that needs a yes, line by line: the question only has its start
+    for ln in str(ask.get("detail") or "").expandtabs(4).splitlines():
+        out.append("    " + "".join(ch if ch.isprintable() else "\ufffd" for ch in ln))
+    for q in questions:
+        out.append(f"  {clean_line(q.get('question'))}"
+                   + ("  (pick any number of them: 1,3)" if q.get("multi_select") else ""))
+        out += [f"    {i}  {clean_line(o)}" for i, o in enumerate(q.get("options") or [], 1)]
+    many = " 1" * max(1, len(questions))
+    out.append(f"  answer: cntrl inbox answer {ask.get('id')}{many}   "
+               + ("(a person's login only, not an agent's token)" if perm
+                  else "(a number, or your own words in quotes)"))
+    return out
 
-    def __init__(self, out=sys.stdout):
+
+def clean_line(text) -> str:
+    """One line of someone else's text, with nothing in it a terminal would obey."""
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in str(text or "")).split())
+
+
+class Renderer:
+    """Turn events into terminal text: the answer goes to `out`, each tool call is one
+    line on `err` (the same place unless told otherwise).
+
+    `live` writes the text as it streams, for someone at a terminal. If the final reply
+    then differs from what streamed (the server's rules pass can rewrite it, and a slow
+    reader loses tokens), the final version is printed too. Not `live`, text is held until
+    it counts, since a `retry` voids what the model said since its last tool call: the
+    caller prints the answer once it is known, and what was said between two tools goes to
+    `said` (default `err`: it is progress, like the tools). `quiet` keeps the progress
+    back, but not why the model is asked again: that can take minutes. `label` starts
+    those lines, where several runs share them."""
+
+    def __init__(self, out=sys.stdout, err=None, live: bool = True, quiet: bool = False,
+                 said=None, label: str = ""):
         self.out = out
-        self.text = ""
+        self.err = out if err is None else err
+        self.said = self.err if said is None else said
+        self.live, self.quiet, self.label = live, quiet, label
+        self.text = ""                      # all that counts so far
+        self.seg = ""                       # the end of it: since the last tool call
+        self.why = ""                       # the reason a retry gave last
         self.at_line_start = True
         self.conversation_id: int | None = None
         self.error: str | None = None
+        self.ended = False                  # the server said the turn is over
 
     def _w(self, s: str) -> None:
         if s:
@@ -766,10 +857,47 @@ class Renderer:
             self.out.flush()
             self.at_line_start = s.endswith("\n")
 
-    def _line(self, s: str) -> None:
+    def _line(self, s: str, always: bool = False) -> None:
         if not self.at_line_start:
             self._w("\n")
-        self._w(s + "\n")
+        if self.err is self.out:
+            self._w(s + "\n")
+        elif always or not self.quiet:
+            self.err.write(s + "\n")
+            self.err.flush()
+
+    def _close_seg(self) -> None:
+        """A tool follows, or the end: the words before it count, and were not the answer."""
+        text, self.seg = self.seg.strip(), ""
+        if text and not self.live:
+            if self.said is self.out:
+                self._w(text + "\n")
+            else:
+                self._line(text)
+
+    def _retry(self, ev: dict) -> None:
+        shown = self.live and bool(self.seg.strip())
+        self.text = self.text[:len(self.text) - len(self.seg)]
+        self.seg = ""
+        why = clean_line(ev.get("reason")) or "the model's answer broke off: asking again"
+        note = [] if why == self.why else [why]     # a busy one repeats while it lasts
+        self.why = why
+        if shown:
+            note.append("the text above does not count")
+        if note:
+            text = "; ".join(note)
+            self._line(f"  · {self.label}{text}" if self.label else f"  · ({text})", always=True)
+
+    def broke_off(self) -> None:
+        """The run ended with no answer: what it was saying is all there is of it."""
+        self._close_seg()
+        if not self.at_line_start:
+            self._w("\n")
+
+    def watch(self, ev: dict) -> None:
+        """feed(), for a command that prints the end itself, from the run's /result."""
+        if ev.get("type") not in ("final", "ask_user"):
+            self.feed(ev)
 
     def feed(self, ev: dict) -> bool:
         """Render one event; True when the turn is over."""
@@ -778,41 +906,57 @@ class Renderer:
             self.conversation_id = ev["conversation_id"]
         elif t == "token":
             self.text += ev.get("text", "")
-            self._w(ev.get("text", ""))
+            self.seg += ev.get("text", "")
+            if self.live:
+                self._w(ev.get("text", ""))
         elif t == "retry":
-            self._line("  · (model stream dropped, retrying)")
+            self._retry(ev)
         elif t == "tool":
+            self._close_seg()
+            self.why = ""                   # a new round: the same reason is news again
             self._line(f"  · {ev.get('name', '?')}({_short(ev.get('args') or {})})")
         elif t == "tool_result":
             if ev.get("ok") is False:
                 self._line(f"  ! {ev.get('name', '?')} failed: {_short(ev.get('result', ''))}")
         elif t == "job":
             self._line(f"  · job: {ev.get('title', '')}")
+        elif t == "node_spawned" and ev.get("depth"):       # depth 0 is the plan itself
+            self._line(f"  · agent started: {clean_line(ev.get('title'))}")
+        elif t == "ask_user":
+            for ln in ask_lines(ev):
+                self._line(ln)
         elif t == "final":
             if ev.get("conversation_id") is not None:
                 self.conversation_id = ev["conversation_id"]
-            final = ev.get("content") or ""
-            # the final carries the reply after the last tool call, so narration
-            # streamed before a tool is no reason to print it again
-            if not self.text.strip().endswith(final.strip()):
-                if self.text.strip():
-                    self._line("--- revised ---")
-                self._w(final)
-            if not self.at_line_start:
-                self._w("\n")
+            self.finish(ev.get("content") or "")
+            self.ended = True
             return True
         elif t == "error":
             self.error = ev.get("message") or "error"
             # not printed here: run_turn raises it and main prints it once, on stderr
             return True
         elif t == "idle":
+            self.ended = True
             return True
         return False
+
+    def finish(self, final: str) -> None:
+        """The answer as the server has it, after whatever streamed. The final carries
+        the reply after the last tool call, so narration streamed before a tool is no
+        reason to print it again."""
+        if not self.live:
+            self._w(final)
+        elif not self.text.strip().endswith(final.strip()):
+            if self.text.strip():
+                self._line("--- revised ---")
+            self._w(final)
+        if not self.at_line_start:
+            self._w("\n")
 
 
 def run_turn(c: httpx.Client, message: str, conversation_id: int | None,
              project: str | None, out=sys.stdout) -> int | None:
-    """POST one chat turn and render it. Returns the conversation id."""
+    """The plain REPL's turn: POST it and render it. Returns the conversation id."""
     body: dict = {"message": message, "conversation_id": conversation_id}
     if project and conversation_id is None:
         body["project"] = project
@@ -832,7 +976,11 @@ def run_turn(c: httpx.Client, message: str, conversation_id: int | None,
                 break
         if rend.error:
             raise CliError(rend.error)
-        return rend.conversation_id or conversation_id
+        cid = rend.conversation_id or conversation_id
+        if not rend.ended:
+            raise CliError("the connection ended before the reply did"
+                           + (f": cntrl show {cid} has it once it is done" if cid else ""))
+        return cid
 
 
 EXIT_WORDS = ("exit", "quit", "/exit", "/quit")
@@ -844,22 +992,25 @@ def is_exit(text: str) -> bool:
     return (text or "").strip().lower() in EXIT_WORDS
 
 
-def cmd_chat(args, out=sys.stdout, read=input) -> int:
-    """One turn with a message; with none, the interactive TUI (or, when its
-    libraries are missing or stdin is not a terminal, the plain REPL)."""
-    if not args.message and sys.stdin.isatty() and tui_available():
+def cmd_chat(args, out=None, read=input) -> int:
+    """One turn with a message, like -p; with none, the interactive TUI (or, when its
+    libraries are missing or stdin is not a terminal, the plain REPL, which `args.first`
+    can start with a message)."""
+    if not args.message and _tty(sys.stdin) and tui_available():
         return cmd_tui(args)
+    if args.message:
+        args.prompt = list(args.message)
+        return cmd_print(args, out)
+    out = out or sys.stdout
+    first = getattr(args, "first", None)
     base, token = _session(args)
     # no read timeout: a turn can think for minutes between events
     with _client(base, token, timeout=httpx.Timeout(30.0, read=None)) as c:
         try:
-            if args.message:
-                run_turn(c, " ".join(args.message), None, args.project, out)
-                return 0
             cid = None
             while True:
                 try:
-                    msg = read("› ")
+                    msg, first = first or read("› "), None
                 except EOFError:
                     print(file=out)
                     return 0
@@ -16437,12 +16588,12 @@ def cmd_tui(args) -> int:
                        "for one-shot output")
     if not tui_available():
         print(f"cntrl: {TUI_HINT}; using the plain REPL", file=sys.stderr)
-        args.message = []
+        args.message, args.first = [], " ".join(getattr(args, "prompt", None) or [])
         return cmd_chat(args)
     # no login prompt before the TUI: with no (or a dead) credential it starts
     # in its not-logged-in state and /login inside it fixes that
-    creds = load_credentials()
-    if creds:
+    creds = current_login()
+    if creds and (args.server or creds["address"]):
         base, token = base_url(args.server or creds["address"]), cred_of(creds)
     else:
         base, token = (base_url(args.server) if args.server else ""), None
@@ -16460,23 +16611,6 @@ def cmd_tui(args) -> int:
             print(f"the turn keeps running on the server — `cntrl -r {chat.cid}` re-attaches")
     if getattr(app, "return_code", 0):
         return app.return_code
-    return 0
-
-
-def cmd_print(args, out=sys.stdout) -> int:
-    """`cntrl -p message` (or a pipe): one turn, plain text, for scripts."""
-    msg = " ".join(args.prompt or [])
-    if not sys.stdin.isatty():
-        piped = sys.stdin.read()
-        msg = f"{msg}\n\n{piped}".strip() if msg else piped.strip()
-    if not msg:
-        raise CliError("nothing to send")
-    base, token = _session(args)
-    with _client(base, token, timeout=httpx.Timeout(30.0, read=None)) as c:
-        try:
-            run_turn(c, msg, getattr(args, "resume", None), args.project, out)
-        except httpx.HTTPError as e:
-            raise CliError(f"connection to {base} failed: {e}")
     return 0
 
 
@@ -16726,78 +16860,1393 @@ def restart_client(server: str | None, path: Path | None = None, execv=None) -> 
 
 def cmd_update(args, out=sys.stdout, transport=None) -> int:
     """`cntrl update`: replace this client with the one the server serves."""
-    creds = load_credentials()
-    address = args.server or (creds or {}).get("address")
+    address = (args.server or _env("CNTRL_SERVER")
+               or (load_credentials() or {}).get("address"))
     if not address:
         raise CliError("no server to update from: log in first, or cntrl --server host:port update")
     print(update_client(base_url(address), transport=transport), file=out)
     return 0
 
 
+# --- the headless commands ----------------------------------------------------------------
+#
+# `cntrl run`, `ps`, `wait`, `show`, `send`, `stop` and `inbox`: CNTRL from a script, or from
+# another agent that runs many of these. The rules they share (docs/simple-contract.md):
+# stdout holds only the answer (with --json, only JSON), everything else goes to stderr, and
+# the exit code says how the run ended. A run's stream only says WHEN something happened (it
+# has no replay, and a slow reader loses events); what happened is read from /result.
+
+EXIT_CODES = {"done": 0, "failed": 3, "stopped": 4, "needs_you": 5, "running": 0}
+EXIT_TIMEOUT = 124
+RUN_KEYS = ("id", "parent_id", "kind", "status", "title", "agent", "project", "model",
+            "started_at", "ended_at", "final", "error", "needs", "cost_usd")
+ENDED = ("done", "failed", "stopped")
+
+STDIN_GRACE_S = 3.0        # -p "text": how long an open stdin may stay silent
+RECHECK_S = 20.0           # an open stream lost an event? ask /result this often
+RECONNECT_S = 300.0        # a server that answered before gets this long to come back
+ROOM_FIRST_S = 2.0         # the server has no room: first wait, doubled up to ...
+ROOM_MAX_S = 30.0
+ROOM_GIVE_UP_S = 900.0     # ... and for how long, while no run of ours holds the room
+SETTLE_FIRST_S = 0.2       # /result still says running after the stream ended: ask again
+SETTLE_MAX_S = 5.0
+LAST_WORD_S = 5.0          # ctrl+c: how long stopping the run may take
+FAN_OUT = 8                # --each: runs at a time
+
+
+def _tty(f) -> bool:
+    try:
+        return f is not None and f.isatty()
+    except ValueError:                  # closed
+        return False
+
+
+def _say(text: str) -> None:
+    """One line for the person watching (or a log): stderr, never stdout."""
+    print(text, file=sys.stderr, flush=True)
+
+
+def _put(text: str) -> None:
+    sys.stdout.write(text if text.endswith("\n") else text + "\n")
+    sys.stdout.flush()
+
+
+def _json_out(obj) -> None:
+    _put(json.dumps(obj, ensure_ascii=False))
+
+
+def run_object(d: dict, **more) -> dict:
+    """The contract's run object from a /result answer or an /api/chat/agents node:
+    every key there, null when it has no value. What else the server says stays."""
+    out = {k: d.get(k) for k in RUN_KEYS}
+    out["agent"] = d.get("agent") or d.get("agent_slug") or None
+    out["status"] = node_status(d)
+    return {**out, **{k: v for k, v in d.items() if k not in out}, **more}
+
+
+def _run_id(word: str) -> int:
+    if not word.isascii() or not word.isdigit():
+        raise UsageError(f"{word!r} is not a run's id (a number, from cntrl ps)")
+    return int(word)
+
+
+def read_stdin(grace: float | None = None) -> str | None:
+    """Everything on stdin. With `grace`, None when nothing at all (no byte, no end)
+    comes within that many seconds: the open pipe a program has that another one
+    started, which nobody will ever write to or close."""
+    f = sys.stdin
+    if f is None:
+        return ""
+    if grace is not None:
+        import select
+        try:
+            if not select.select([f.fileno()], [], [], grace)[0]:
+                return None
+        except (OSError, ValueError):
+            pass                        # no descriptor to ask about: just read it
+    data = f.buffer.read() if hasattr(f, "buffer") else f.read()
+    return data.decode("utf-8", "replace") if isinstance(data, bytes) else data
+
+
+def _with_stdin(words: list[str]) -> str:
+    """A prompt from its words; a - as the last one adds what is on stdin after them."""
+    if words[-1:] != ["-"]:
+        return " ".join(words).strip()
+    return f"{' '.join(words[:-1]).strip()}\n\n{(read_stdin() or '').strip()}".strip()
+
+
+def _no_room(code: int, text: str) -> bool:
+    return code == 429 or bool(re.search(r"\bno room\b", text or "", re.I))
+
+
+class Busy(CliError):
+    """A turn is running in that chat already."""
+
+
+def beneath(nodes: list[dict], rid: int) -> set[int]:
+    """The ids of what `rid` started, at any depth, of a list of the runs there are."""
+    up = {n["id"]: n["parent_id"] for n in nodes}
+
+    def under(cid) -> bool:
+        seen = set()
+        while (cid := up.get(cid)) is not None and cid != rid and cid not in seen:
+            seen.add(cid)
+        return cid == rid
+    return {i for i in up if under(i)}
+
+
+class RunApi:
+    """The server, for these commands: one async client, and errors as CliErrors. A
+    server that has answered once and then goes away is restarting: it gets RECONNECT_S
+    to come back. One that never answered fails at once."""
+
+    def __init__(self, args) -> None:
+        self.base, cred = _session(args)
+        self.http = httpx.AsyncClient(
+            base_url=self.base, headers={"User-Agent": "cntrl-cli", **auth_headers(cred)},
+            timeout=httpx.Timeout(30.0, read=STREAM_READ_S), follow_redirects=False,
+            limits=httpx.Limits(max_connections=None, max_keepalive_connections=20))
+        self.reached = False
+        self.live: set[int] = set()     # the runs this command started that still go on
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        await self.http.aclose()
+
+    async def send(self, method: str, path: str, *, stream: bool = False, **kw) -> httpx.Response:
+        """One request, repeated while the server is away. A POST is only repeated when it
+        never reached the server: the run it asked for may have started."""
+        since, pause = time.monotonic(), 0.5
+        while True:
+            try:
+                r = await self.http.send(self.http.build_request(method, path, **kw),
+                                         stream=stream)
+                if r.status_code not in (502, 503, 504) or method != "GET":
+                    self.reached = True
+                    return r
+                await r.aclose()
+                why = classify_status(r.status_code)[1]
+            except httpx.HTTPError as e:
+                why = net_error_text(e, self.base)
+                if method != "GET" and not isinstance(e, (httpx.ConnectError,
+                                                          httpx.ConnectTimeout)):
+                    raise CliError(f"{why}. The request may have gone through: cntrl ps")
+            if not self.reached or time.monotonic() - since > RECONNECT_S:
+                raise CliError(why)
+            if pause == 0.5:
+                _say(f"{why}: trying again")
+            await asyncio.sleep(pause)
+            pause = min(pause * 2, 10.0)
+
+    async def call(self, method: str, path: str, **kw) -> dict:
+        r = _check(await self.send(method, path, **kw))
+        try:
+            data = r.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise CliError(f"{self.base} did not answer like a CNTRL server ({path})")
+        return data
+
+    async def run(self, rid: int) -> dict:
+        r = await self.send("GET", f"/api/chat/{rid}/result")
+        if r.status_code == 404:
+            raise CliError("this server is older than this cntrl and has no runs to ask for: "
+                           "update the server" if _detail(r) == "Not Found"
+                           else f"no run {rid} (cntrl ps -a lists them)")
+        try:
+            return run_object(_check(r).json())
+        except (ValueError, AttributeError):
+            raise CliError(f"{self.base} did not answer like a CNTRL server")
+
+    async def nodes(self, query: str) -> list[dict]:
+        got = (await self.call("GET", f"/api/chat/agents?{query}&chats=1")).get("nodes")
+        return [{k: v for k, v in run_object(n).items() if k in RUN_KEYS}
+                for n in got or [] if isinstance(n, dict)]
+
+    async def asks(self, rid: int | None = None) -> list[dict]:
+        """What waits for an answer; with `rid`, only from that run and the agents under it."""
+        r = await self.send("GET", "/api/chat/asks")
+        items = [] if r.status_code == 404 else _check(r).json().get("items") or []
+        items = [a for a in items if isinstance(a, dict)]
+        if rid is None or all(a.get("conversation_id") == rid for a in items):
+            return items
+        tree = {rid} | beneath(await self.nodes("scope=active"), rid)
+        return [a for a in items if a.get("conversation_id") in tree]
+
+    async def stream(self, rid: int) -> "EventStream":
+        r = await self.send("GET", f"/api/chat/{rid}/stream", stream=True)
+        if r.status_code >= 300:
+            await r.aread()
+            _check(r)
+        return EventStream(r)
+
+    async def start(self, body: dict) -> tuple[int, "EventStream"]:
+        """POST /api/chat: (the run's id, its open stream). A server with no room for one
+        more run is asked again, for as long as runs of ours hold that room. So is one that
+        is still putting away the turn before this one: its answer is out a moment earlier."""
+        room, old, pause = RoomWait(self), body.get("conversation_id"), SETTLE_FIRST_S
+        while True:
+            r = await self._post_chat(body)
+            if r.status_code < 300:
+                break
+            await r.aread()
+            if r.status_code == 409 and old is not None and _detail(r) == "turn_in_progress":
+                if pause > SETTLE_MAX_S or (await self.run(old))["status"] not in ENDED:
+                    raise Busy(f"run {old} is busy: cntrl send {old} \"...\" says it into the "
+                               "turn that runs")
+                await asyncio.sleep(pause)
+                pause *= 2
+                continue
+            if not _no_room(r.status_code, _detail(r)):
+                _check(r)
+            await room.wait(_detail(r), r.headers.get("retry-after"))
+        events = EventStream(r)
+        rid = self._id_of(r)
+        if rid is None:                 # an older server only says it in the first event
+            async for ev in events:
+                if ev and ev.get("conversation_id") is not None:
+                    rid = ev["conversation_id"]
+                    break
+        if rid is None:
+            raise CliError("the server did not say which run it started: see cntrl ps")
+        return rid, events
+
+    @staticmethod
+    def _id_of(r: httpx.Response) -> int | None:
+        head = r.headers.get("x-conversation-id") or ""
+        return int(head) if head.isdigit() else None
+
+    async def _post_chat(self, body: dict) -> httpx.Response:
+        """The POST itself. Told to leave (ctrl+c, --timeout) while it is on its way, it
+        still learns which run it started, and stops it: nobody else knows about it."""
+        post = asyncio.ensure_future(self.send("POST", "/api/chat", json=body, stream=True))
+        try:
+            return await asyncio.shield(post)
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                r = await asyncio.wait_for(post, LAST_WORD_S)
+                rid = self._id_of(r)
+                if rid is not None and r.status_code < 300:
+                    await self.give_up(rid)
+            raise
+
+    async def stop(self, rid: int) -> bool:
+        """Stop a run and all it started: with "tree" also a plan, which else goes on."""
+        got = await asyncio.wait_for(self.call("POST", f"/api/chat/{rid}/stop",
+                                               json={"tree": True}), LAST_WORD_S)
+        return bool(got.get("stopped"))
+
+    async def give_up(self, rid: int) -> None:
+        """Stop a run on the way out."""
+        try:
+            await self.stop(rid)
+        except (CliError, TimeoutError):
+            _say(f"cntrl: could not stop run {rid}, it may go on: cntrl stop {rid}")
+
+    async def settled(self, rid: int) -> dict:
+        """The run just after a stop: its turn takes a moment to write down that it ended."""
+        end = time.monotonic() + LAST_WORD_S
+        while (run := await self.run(rid))["status"] not in ENDED and time.monotonic() < end:
+            await asyncio.sleep(SETTLE_FIRST_S)
+        return run
+
+
+class RoomWait:
+    """Waiting for room on the server, longer each time. It gives up once there was none
+    for ROOM_GIVE_UP_S with no run of this command holding it."""
+
+    def __init__(self, api: RunApi) -> None:
+        self.api, self.pause, self.since = api, ROOM_FIRST_S, None
+
+    async def wait(self, why: str, retry_after: str | None = None) -> None:
+        now = time.monotonic()
+        if self.since is None or self.api.live:
+            self.since = now
+        elif now - self.since > ROOM_GIVE_UP_S:
+            raise CliError(f"the server still has no room for this run: {clean_line(why)}")
+        pause, self.pause = self.pause, min(self.pause * 2, ROOM_MAX_S)
+        if retry_after and retry_after.isdigit():
+            pause = max(pause, min(int(retry_after), 300))
+        _say(f"no room on the server ({clean_line(why)}): trying again in {pause:.0f} s")
+        await asyncio.sleep(pause)
+
+
+class EventStream:
+    """An open event stream: `async for` gives each event, and None for a keepalive. It can
+    be read in parts (a break, then another loop)."""
+
+    def __init__(self, r: httpx.Response) -> None:
+        self.r = r
+        self._events = self._read()
+
+    def __aiter__(self):
+        return self._events
+
+    async def _read(self):
+        async for line in self.r.aiter_lines():
+            if line.startswith("data:"):
+                try:
+                    ev = json.loads(line[5:])
+                except ValueError:
+                    continue
+                if isinstance(ev, dict):
+                    yield ev
+            elif line:
+                yield None
+
+    async def close(self) -> None:
+        with contextlib.suppress(httpx.HTTPError, RuntimeError):
+            await self.r.aclose()
+
+
+async def follow(api: RunApi, rid: int, events: EventStream | None = None, show=None) -> dict:
+    """Wait until run `rid` ended or asks something; its run object. `show` gets each event.
+
+    Every way a stream can end (the reply, an error, idle, a lost connection, a restarted
+    server) leads back to /result, and from there to a new stream while the run goes on."""
+    pause, last = SETTLE_FIRST_S, None
+    idle = over = mute = False      # no turn there; the turn said it ended; a stream said nothing
+    while True:
+        if events is None:
+            run = await api.run(rid)
+            if run["status"] in ENDED or (
+                    # over, but something it left waits for a yes (a commit, a host)
+                    run["status"] == "needs_you" and (run["ended_at"] or idle)):
+                if last and run["status"] == "failed" and not run["error"]:
+                    run["error"] = last.get("message")
+                elif last and run["status"] in ("done", "needs_you") and run["final"] is None:
+                    run["final"] = last.get("content") or None
+                return run
+            if over or mute:
+                await asyncio.sleep(pause)
+                early, pause = pause < SETTLE_MAX_S, min(pause * 2, SETTLE_MAX_S)
+                if over and early:
+                    # it ended and /result does not know yet: ask that again, for a new
+                    # stream of a turn that has said its last word only stays silent
+                    continue
+            events = await api.stream(rid)
+        idle, over, mute, checked = False, False, True, time.monotonic()
+        try:
+            async for ev in events:
+                if ev is not None:
+                    t = ev.get("type")
+                    if show is not None:
+                        show(ev)
+                    if t == "ask_user":
+                        run = await api.run(rid)
+                        if run["status"] in ENDED:
+                            break
+                        q = (ev.get("questions") or [{}])[0].get("question")
+                        return {**run, "status": "needs_you", "needs":
+                                run["needs"] or f"waiting on your answer: {clean_line(q)}"}
+                    if t in ("final", "error"):
+                        last, over = ev, True
+                        break
+                    if t == "idle":
+                        idle = over = True
+                        break
+                    pause, mute = SETTLE_FIRST_S, False
+                if time.monotonic() - checked > RECHECK_S:
+                    checked = time.monotonic()
+                    run = await api.run(rid)
+                    if run["status"] in ENDED:
+                        break                       # its final event got lost
+                    if run["status"] == "needs_you" and await api.asks(rid):
+                        return run                  # ... or the question did
+        except httpx.HTTPError:
+            pass                                    # dropped: /result says how it stands
+        finally:
+            await events.close()
+        events = None
+
+
+async def with_plan(api: RunApi, run: dict, rend: "Renderer") -> dict:
+    """`run`, once the plan it launched is over too. An orchestrator's turn can end with its
+    plan still at work: the plan is a run of its own then, and how that ends is what counts."""
+    if run["status"] != "done" or run["kind"] != "chat" or not run["project"]:
+        return run
+    nodes = await api.nodes("scope=active")
+    for n in nodes:
+        # needs_you may also be an old plan with something left to approve: not at work
+        if n["parent_id"] == run["id"] and n["kind"] == "head" and (
+                n["status"] == "running" or n["status"] == "needs_you" and await api.asks(n["id"])):
+            _say(f"run {run['id']} is done, its plan goes on as run {n['id']}")
+            rend.seg = run["final"] or rend.seg     # its last words were not the answer
+            rend.broke_off()
+            rend.text = ""
+            plan = await follow(api, n["id"], show=rend.watch)
+            return {**run, **{k: plan[k] for k in ("status", "final", "error", "needs",
+                                                   "ended_at")}}
+    return run
+
+
+# --- what they print
+
+def _head(run: dict) -> str:
+    """'12 done: Fix the login'"""
+    word = "needs you" if run["status"] == "needs_you" else run["status"]
+    title = clean_line(run.get("prompt") or run["title"])
+    return f"{run['id'] or '-'} {word}" + (f": {_short(title, 70)}" if title else "")
+
+
+async def print_result(api: RunApi, run: dict, many: bool = False,
+                       rend: Renderer | None = None) -> None:
+    """A run for a person: its answer on stdout, anything else on stderr. One of `many`
+    gets a header line, like tail's, and says what went wrong right under it."""
+    st, rid = run["status"], run["id"]
+    if rend is not None and not run["final"]:
+        rend.broke_off()
+    if many:
+        _put(f"==> {_head(run)} <==")
+    if run["final"]:
+        if rend is not None:
+            rend.finish(run["final"])
+        else:
+            _put(run["final"])
+    elif st == "done":
+        _say(f"run {rid} finished without an answer")
+    if st == "done" and run["needs"]:
+        _say(f"run {rid} left something for you: {clean_line(run['needs'])}")
+    if st == "failed":
+        why = str(run["error"] or "it did not say why").strip()
+        _put(f"error: {why}") if many else _say(f"cntrl: run {rid} failed: {why}")
+    elif st == "stopped":
+        if not many:
+            _say(f"cntrl: run {rid} was stopped")
+    elif st == "needs_you":
+        try:
+            asks = await api.asks(rid)
+        except CliError:                    # what it asks is an extra: that it does is known
+            asks = []
+        for ask in asks:
+            _say("\n".join(ask_lines(ask)))
+        if not asks:
+            _say(f"run {rid} needs you: {clean_line(run['needs']) or 'see cntrl inbox'}")
+        elif not run["ended_at"]:
+            _say(f"  then:   cntrl wait {rid}")
+    if many:
+        _put("")
+
+
+def worst(codes) -> int:
+    """One exit code for several runs: a failure first, then a question, then a stop."""
+    codes = [3 if c in (1, 3, EXIT_TIMEOUT) else c for c in codes]
+    return next((c for c in (3, 5, 4) if c in codes), 0)
+
+
+def ps_table(runs: list[dict], width: int | None = None) -> list[str]:
+    """The runs as aligned lines, an agent under what started it. `width`: cut there."""
+    depth: dict = {}
+    rows = [("ID", "STATUS", "AGE", "AGENT", "PROJECT", "TITLE")]
+    for r in runs:
+        depth[r["id"]] = depth[r["parent_id"]] + 1 if r["parent_id"] in depth else 0
+        title = "  " * depth[r["id"]] + (clean_line(r["title"]) or "untitled")
+        if r["status"] == "needs_you" and r["needs"]:
+            title += f" ({clean_line(r['needs'])})"
+        rows.append((str(r["id"]), "needs you" if r["status"] == "needs_you" else r["status"],
+                     _age(r["started_at"]), f"@{r['agent']}" if r["agent"] else str(r["kind"]),
+                     clean_line(r["project"]) or "-", title))
+    wide = [max(len(row[i]) for row in rows) for i in range(5)]
+    lines = ["  ".join([*(c.ljust(w) for c, w in zip(row, wide)), row[5]]).rstrip()
+             for row in rows]
+    return [ln if not width or len(ln) <= width else ln[:width - 1] + "…" for ln in lines]
+
+
+# --- the commands
+
+def _go(coro) -> int:
+    """Run one command's coroutine. The first ctrl+c cancels it (it may still stop its run),
+    a second one leaves at once: that is asyncio.run's own rule. A DNS lookup that hangs
+    does not hold the exit (_daemon_executor)."""
+    async def main() -> int:
+        asyncio.get_running_loop().set_default_executor(_daemon_executor())
+        return await coro
+    return asyncio.run(main())
+
+
+async def run_and_wait(api: RunApi, body: dict, rend: Renderer, *, limit: float | None = None,
+                       label: str = "") -> tuple[dict, bool]:
+    """Start a run and wait for it: (its run object, whether `limit` seconds were too few).
+    Leaving early (ctrl+c, the limit) stops the run on the server: nobody waits for it."""
+    rid, room = None, RoomWait(api)
+
+    def seen(ev: dict) -> None:
+        nonlocal worked
+        worked = worked or ev.get("type") in ("token", "tool")
+        rend.watch(ev)
+    try:
+        async with asyncio.timeout(limit):
+            while True:
+                rid, events = await api.start(body)
+                api.live.add(rid)
+                _say(f"run {rid} started{label}")
+                if label:
+                    rend.label = f"run {rid}: "
+                worked = False
+                run = await follow(api, rid, events, seen)
+                if worked or run["status"] != "failed" or not _no_room(0, run["error"] or ""):
+                    return await with_plan(api, run, rend), False
+                # let in, and then there was no room to work in: say it again in that chat
+                api.live.discard(rid)
+                try:
+                    await room.wait(run["error"])
+                except CliError:
+                    return run, False
+                body = {"conversation_id": rid, "message": body["message"]}
+    except TimeoutError:
+        if rid is None:
+            raise CliError(f"no run started within {limit:g} s", code=EXIT_TIMEOUT)
+        await api.give_up(rid)
+        run = await api.settled(rid)
+        if run["status"] == "done":
+            return run, False               # it got there first
+        _say(f"cntrl: run {rid} took longer than {limit:g} s: "
+             + ("still running" if run["status"] == "running" else "stopped"))
+        return run, True
+    except asyncio.CancelledError:
+        if rid is not None:
+            _say(f"stopping run {rid} (ctrl+c again leaves it running)")
+            await api.give_up(rid)
+        raise
+    finally:
+        api.live.discard(rid)
+
+
+def _new_run(args, prompt: str) -> dict:
+    """The POST /api/chat body of a new run. It always says which project, or none, so
+    runs side by side never follow whatever project the server has open."""
+    body: dict = {"message": prompt}
+    if args.project:
+        body.update(project=args.project, project_mode="pin")
+    else:
+        body["project_mode"] = "none"
+    for key in ("agent", "model"):
+        if getattr(args, key, None):
+            body[key] = getattr(args, key)
+    if getattr(args, "plan", False):
+        body["mode"] = "orchestrate"
+    return body
+
+
+async def _one(args, body: dict, limit: float | None = None, quiet: bool = False,
+               cont: bool = False) -> int:
+    """Start one run, wait, print it: `run PROMPT` and `-p`."""
+    # someone at a terminal reads along; anything else gets the answer, once it is one
+    rend = Renderer(sys.stdout, sys.stderr, live=_tty(sys.stdout) and not args.json,
+                    quiet=quiet or args.json)
+    async with RunApi(args) as api:
+        if cont:
+            convs = (await api.call("GET", "/api/conversations")).get("conversations") or []
+            if not convs:
+                raise CliError("there is no chat to continue yet")
+            body["conversation_id"] = convs[0]["id"]
+        run, late = await run_and_wait(api, body, rend, limit=limit)
+        if args.json:
+            _json_out(run)
+        elif not late:
+            await print_result(api, run, rend=rend)
+        return EXIT_TIMEOUT if late else EXIT_CODES[run["status"]]
+
+
+async def _each(args, prompts: list[str]) -> int:
+    """`run --each`: every prompt its own run, `-j` at a time, each printed as it ends. One
+    that fails, or never starts, does not hold up the others."""
+    todo = iter(enumerate(prompts, 1))
+    codes: list[int] = []
+    async with RunApi(args) as api:
+        async def worker() -> None:
+            for n, prompt in todo:
+                late = False
+                try:
+                    run, late = await run_and_wait(
+                        api, _new_run(args, prompt), _watcher(), limit=args.timeout,
+                        label=f" ({n} of {len(prompts)}: {_short(clean_line(prompt), 60)})")
+                except NotLoggedIn:
+                    raise                   # nor will any other start
+                except CliError as e:
+                    run = run_object({"status": "failed", "error": str(e)})
+                run.update(n=n, prompt=prompt)
+                codes.append(EXIT_TIMEOUT if late else EXIT_CODES[run["status"]])
+                if args.json:
+                    _json_out(run)
+                else:
+                    await print_result(api, run, many=True)
+        await _all(worker() for _ in range(min(args.jobs or FAN_OUT, len(prompts))))
+    bad = sum(1 for c in codes if c)
+    _say(f"{len(codes)} runs: {len(codes) - bad} done" + (f", {bad} not" if bad else ""))
+    return worst(codes)
+
+
+def _watcher(label: str = "") -> Renderer:
+    """For a run nobody reads along with: only why its model is asked again."""
+    return Renderer(sys.stdout, sys.stderr, live=False, quiet=True, label=label)
+
+
+async def _all(coros) -> list:
+    """gather() that leaves nothing running: the first error cancels the others, and so
+    does ctrl+c, and each has ended (stopped its run) before this returns."""
+    tasks = [asyncio.ensure_future(c) for c in coros]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for t in tasks:
+            if not t.cancelling():          # one that is told already is stopping its run
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _start_only(args, prompts: list[str]) -> int:
+    """`run -d`: start, print the ids, leave. The server carries on by itself."""
+    async with RunApi(args) as api:
+        for n, prompt in enumerate(prompts, 1):
+            rid, events = await api.start(_new_run(args, prompt))
+            await events.close()
+            if args.json:
+                run = await api.run(rid)
+                _json_out({**run, "n": n, "prompt": prompt} if args.each else run)
+            else:
+                _put(str(rid))
+    return 0
+
+
+def cmd_run(args) -> int:
+    if args.plan and not args.project:
+        raise UsageError("--plan needs --project: its agents all work in one project")
+    if args.plan and args.agent:
+        raise UsageError("--plan has its own orchestrator: leave --agent out")
+    if args.jobs is not None and not args.each:
+        raise UsageError("-j goes with --each")
+    if args.jobs is not None and args.jobs < 1:
+        raise UsageError("-j takes a number from 1")
+    if args.timeout and args.detach:
+        raise UsageError("with -d nothing waits, so --timeout has nothing to stop: "
+                         "cntrl wait --timeout SEC ID")
+    if args.each:
+        if args.words:
+            raise UsageError("--each takes its prompts from the file, one per line: leave the "
+                             "other prompt out")
+        try:
+            text = read_stdin() or "" if args.each == "-" else \
+                Path(os.path.expanduser(args.each)).read_text("utf-8", "replace")
+        except OSError as e:
+            raise UsageError(f"could not read {args.each}: {e.strerror or e}")
+        prompts = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if not prompts:
+            raise UsageError(f"no prompts in {args.each}")
+        jobs = args.jobs or FAN_OUT
+        if args.detach and len(prompts) > jobs:
+            raise UsageError(f"with -d all {len(prompts)} runs start at once, and that is more "
+                             f"than {jobs}: leave -d out, or say -j {len(prompts)}")
+        return _go(_start_only(args, prompts) if args.detach else _each(args, prompts))
+    words = [w for w in args.words if w != "-"]
+    if len(words) > 1:
+        raise UsageError("run takes its prompt in quotes: cntrl run " + _quoted(" ".join(words)))
+    prompt = _with_stdin(args.words)
+    if not prompt:
+        raise UsageError("run what? cntrl run \"...\", or cntrl run - to read it from stdin")
+    if args.detach:
+        return _go(_start_only(args, [prompt]))
+    return _go(_one(args, _new_run(args, prompt), limit=args.timeout, quiet=args.quiet))
+
+
+def _quoted(text: str) -> str:
+    """`text` as one shell argument, in double quotes when that is enough."""
+    return shlex.quote(text) if re.search(r'["$`\\!]', text) else f'"{text}"'
+
+
+def cmd_print(args, out=None) -> int:
+    """`cntrl -p message`, or a message where there is no terminal: a run like `cntrl run`,
+    in a new chat or (-c, -r) an old one. What is piped in goes along with the message."""
+    words = list(args.prompt or [])
+    piped = ""
+    if words[-1:] != ["-"] and args.cmd != "chat" and not _tty(sys.stdin):
+        # with a message, and with nothing asked for at all, a silent stdin is one nobody
+        # writes to. `cmd | cntrl -p` has nothing else to send, so it waits.
+        piped = read_stdin(STDIN_GRACE_S)
+        if piped is None and args.print_mode and not words:
+            _say("reading the message from stdin (ctrl+c leaves)")
+            piped = read_stdin()
+        elif piped is None and words:
+            _say(f"nothing on stdin for {STDIN_GRACE_S:g} s: sending without it "
+                 "(end the message with - to wait for it)")
+    msg = f"{_with_stdin(words)}\n\n{(piped or '').strip()}".strip()
+    if not msg:
+        raise UsageError("nothing to send, and no terminal to open: cntrl --help")
+    old = args.cont or args.resume is not None
+    if old and (args.agent or args.project):
+        raise UsageError(("--agent" if args.agent else "--project")
+                         + " is for a new chat: an old one keeps its own")
+    if old:
+        body = {"message": msg, "conversation_id": args.resume}
+        if args.model:
+            body["model"] = args.model
+    else:
+        body = _new_run(args, msg)
+    with contextlib.redirect_stdout(out or sys.stdout):
+        return _go(_one(args, body, cont=args.cont and args.resume is None))
+
+
+def cmd_ps(args) -> int:
+    _no_words(args)
+
+    async def go() -> int:
+        async with RunApi(args) as api:
+            runs = await api.nodes("scope=active")
+            if args.all:
+                have = {r["id"] for r in runs}
+                runs += [r for r in await api.nodes(
+                    f"scope=finished&limit={500 if args.project else 100}")
+                    if r["id"] not in have]
+        if args.project:
+            runs = [r for r in runs if r["project"] == args.project]
+        if args.json:
+            _json_out(runs)
+        elif not runs:
+            _say("no runs" if args.all else "nothing is running or waiting (-a: finished runs)")
+        else:
+            import shutil
+            width = shutil.get_terminal_size().columns if _tty(sys.stdout) else None
+            _put("\n".join(ps_table(runs, width)))
+        return 0
+    return _go(go())
+
+
+def cmd_wait(args) -> int:
+    ids = list(dict.fromkeys(_run_id(w) for w in args.words))
+    if not ids:
+        raise UsageError("wait for which runs? cntrl wait ID...")
+    many = len(ids) > 1
+
+    async def go() -> int:
+        got: dict[int, dict] = {}
+        late = False
+        async with RunApi(args) as api:
+            async def one(i: int) -> dict:
+                rend = _watcher(f"run {i}: " if many else "")
+                return await with_plan(api, await follow(api, i, show=rend.watch), rend)
+            tasks = {asyncio.ensure_future(one(i)): i for i in ids}
+            left = set(tasks)
+            end = None if args.timeout is None else time.monotonic() + args.timeout
+            try:
+                while left and not (args.any and got):
+                    done, left = await asyncio.wait(
+                        left, return_when=asyncio.FIRST_COMPLETED,
+                        timeout=None if end is None else max(0, end - time.monotonic()))
+                    if not done:
+                        late = True
+                        break
+                    for t in sorted(done, key=lambda t: ids.index(tasks[t])):
+                        got[tasks[t]] = run = t.result()
+                        if not args.json:
+                            await print_result(api, run, many=many)
+            finally:
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            if late:
+                over = [i for i in ids if i not in got]
+                _say(f"cntrl: still going after {args.timeout:g} s: "
+                     + ", ".join(map(str, over)))
+                if args.json:
+                    for i in over:
+                        got[i] = await api.run(i)
+        if args.json:
+            _json_out([got[i] for i in ids if i in got])
+        codes = [EXIT_CODES[r["status"]] for r in got.values()]
+        return EXIT_TIMEOUT if late else worst(codes)
+    return _go(go())
+
+
+def cmd_show(args) -> int:
+    if len(args.words) != 1:
+        raise UsageError("show takes one run: cntrl show ID")
+    rid = _run_id(args.words[0])
+
+    async def go() -> int:
+        async with RunApi(args) as api:
+            run = await api.run(rid)
+            rend = Renderer(sys.stdout, sys.stderr, live=_tty(sys.stdout), said=sys.stdout)
+            if args.follow and run["status"] not in ENDED:
+                run = await follow(api, rid, show=_json_out if args.json else rend.watch)
+            if args.json:
+                _json_out({"type": "run", **run} if args.follow else run)
+                return EXIT_CODES[run["status"]]
+            when = _age(run["started_at"])
+            _say(f"run {_head(run)}" + (f" ({when} ago)" if when else ""))
+            await print_result(api, run, rend=rend)
+            return EXIT_CODES[run["status"]]
+    return _go(go())
+
+
+def cmd_send(args) -> int:
+    if len(args.words) < 2:
+        raise UsageError('send what, to which run? cntrl send ID "message"')
+    rid, text = _run_id(args.words[0]), _with_stdin(args.words[1:])
+    if not text:
+        raise UsageError("nothing to send")
+
+    async def go() -> int:
+        async with RunApi(args) as api:
+            code = await _deliver(api, rid, text)
+            if args.json:
+                _json_out(await api.run(rid))
+            return code
+    return _go(go())
+
+
+async def _deliver(api: RunApi, rid: int, text: str) -> int:
+    """Say `text` to a run: into its turn, or as a new turn when none runs. A turn that ends
+    without reading it hands it back to whoever watches (`undelivered`), so this stays
+    until it is read, and sends it on as a new turn when it was not."""
+    pause = SETTLE_FIRST_S
+    while True:
+        events = await api.stream(rid)          # first: that it was read is not repeated
+        try:
+            r = await api.send("POST", f"/api/chat/{rid}/message", json={"text": text})
+            if r.status_code != 409:
+                _check(r)
+                _say(f"queued: run {rid} reads it after its current step (ctrl+c leaves it "
+                     "queued)")
+                got = await _was_read(api, rid, events, text)
+                if got == "asks":
+                    _say(f"run {rid} waits for an answer first: cntrl inbox")
+                    return EXIT_CODES["needs_you"]
+                if got == "read":
+                    _say(f"run {rid} read it: cntrl wait {rid}")
+                    return 0
+        finally:
+            await events.close()
+        run = await api.run(rid)
+        if run["kind"] == "head" and run["status"] not in ENDED:
+            # no loop of its own, so nothing reads this; a turn would run beside the plan
+            raise CliError(f"run {rid} is a plan and takes no messages: send it to one of its "
+                           "agents (cntrl ps)")
+        try:
+            _, new = await api.start({"conversation_id": rid, "message": text})
+            await new.close()
+            _say(f"run {rid} works on it: cntrl wait {rid}")
+            return 0
+        except Busy:                        # a turn that ends, or one that has just begun
+            if pause > SETTLE_MAX_S:
+                raise CliError(f"run {rid} is busy and takes no messages now")
+            await asyncio.sleep(pause)
+            pause *= 2
+
+
+async def _was_read(api: RunApi, rid: int, events: EventStream, text: str) -> str:
+    """read | unread | asks: what became of a queued message."""
+    pause = SETTLE_FIRST_S
+    while True:
+        try:
+            async for ev in events:
+                t = (ev or {}).get("type")
+                if t == "operator_message" and (ev.get("text") or "").strip() == text:
+                    return "read"
+                if t in ("final", "error"):
+                    back = [str(u).strip() for u in ev.get("undelivered") or []]
+                    return "unread" if text in back else "read"
+                if t == "ask_user":
+                    return "asks"
+                if t == "idle":
+                    break
+        except httpx.HTTPError:
+            pass
+        # the stream broke. The words are the last thing said in the chat once they are read
+        await events.close()
+        run = await api.run(rid)
+        said = [m for m in (await api.call("GET", f"/api/conversations/{rid}/messages")).get(
+            "messages") or [] if m.get("role") == "user"]
+        if said and (said[-1].get("content") or "").strip() == text:
+            return "read"
+        if run["status"] in ENDED:
+            return "unread"
+        await asyncio.sleep(pause)
+        pause = min(pause * 2, SETTLE_MAX_S)
+        events = await api.stream(rid)
+
+
+async def _going(api: RunApi, rid: int) -> dict[int, str] | None:
+    """What `rid` started that is not over: {id: status}. None when the server does not say,
+    which is no reason not to stop it."""
+    try:
+        nodes = await api.nodes("scope=active")
+    except CliError:
+        return None
+    tree = beneath(nodes, rid)
+    return {n["id"]: n["status"] for n in nodes if n["id"] in tree and n["status"] not in ENDED}
+
+
+def cmd_stop(args) -> int:
+    ids = list(dict.fromkeys(_run_id(w) for w in args.words))
+    if bool(ids) == args.all:
+        raise UsageError("stop which runs? cntrl stop ID... or cntrl stop --all")
+
+    async def go() -> int:
+        runs, code = [], 0
+        async with RunApi(args) as api:
+            if args.all:
+                got = await api.call("POST", "/api/chat/stop-all", json={"dry_run": False})
+                hit = [i for i in got.get("conversations") or [] if isinstance(i, int)]
+                plans = [str(p) for p in got.get("plans") or []]
+                what = [", ".join(map(str, hit))] if hit else []
+                what += ["the plan of " + ", ".join(plans)] if plans else []
+                _say("stopped " + " and ".join(what) if what else "nothing was running")
+                runs = [await api.settled(i) for i in hit] if args.json else []
+            for i in ids:
+                try:
+                    was = await _going(api, i) or {}
+                    stopped = await api.stop(i)
+                    run = await (api.settled(i) if stopped else api.run(i))
+                    end = time.monotonic() + LAST_WORD_S
+                    now = was
+                    while stopped and "running" in now.values() and time.monotonic() < end:
+                        now = await _going(api, i)
+                        if now is None:             # then none of it is said to have stopped
+                            now = was
+                            break
+                        await asyncio.sleep(SETTLE_FIRST_S)
+                except NotLoggedIn:
+                    raise
+                except (CliError, TimeoutError) as e:
+                    _say(f"cntrl: could not stop {i}: {e or 'the server did not answer'}")
+                    code = code or getattr(e, "code", 1)
+                    continue
+                runs.append(run)
+                also = ", ".join(str(n) for n in sorted(was) if stopped and n not in now)
+                if not stopped:
+                    _say(f"{i} was not running ({run['status']})")
+                elif run["status"] == "stopped" or not also:
+                    _say(f"stopped {i}" + (f", and {also} under it" if also else ""))
+                else:
+                    _say(f"{i} was over ({run['status']}); stopped {also} under it")
+                if slow := [n for n, st in now.items() if st == "running"]:
+                    _say(f"still ending: {', '.join(map(str, slow))} (cntrl ps)")
+        if args.json:
+            _json_out(runs)
+        return code
+    return _go(go())
+
+
+def pick_answer(question: dict, said: str) -> dict:
+    """What someone typed at one question, as the server takes it: an option by its number
+    or its words, or else free text. A question that takes several takes "1,3"."""
+    options = [str(o) for o in question.get("options") or []]
+    said = said.strip()
+
+    def one(word: str) -> str | None:
+        for o in options:
+            if o.lower() == word.lower():
+                return o
+        if word.isascii() and word.isdigit():
+            if not 1 <= int(word) <= len(options):
+                raise UsageError(f"there is no option {word}: 1 to {len(options)}, or your own "
+                                 "words")
+            return options[int(word) - 1]
+        return None
+    picked = one(said) if said else None
+    if picked is None and question.get("multi_select") and "," in said:
+        several = [one(w.strip()) for w in said.split(",") if w.strip()]
+        if several and None not in several:
+            return {"selected": list(dict.fromkeys(several)), "text": None}
+    if picked is not None:
+        return {"selected": [picked], "text": None}
+    if not said:
+        raise UsageError("an answer is a number, or your own words")
+    return {"selected": [], "text": said}
+
+
+def cmd_inbox(args) -> int:
+    words = args.words
+    if words and (words[0] != "answer" or len(words) < (2 if args.skip else 3)):
+        raise UsageError("cntrl inbox lists what waits for you; cntrl inbox answer ID CHOICE "
+                         "answers one (a number, or your own words)")
+    if args.skip and len(words) != 2:
+        raise UsageError("cntrl inbox answer ID --skip")
+
+    async def show() -> int:
+        async with RunApi(args) as api:
+            asks = await api.asks()
+            asking = {a.get("conversation_id") for a in asks}
+            other = [r for r in await api.nodes("scope=active")
+                     if r["status"] == "needs_you" and r["id"] not in asking]
+        if args.json:
+            _json_out(asks + [{"id": None, "conversation_id": r["id"], "kind": "needs_you",
+                               "label": r["title"], "questions": [], "needs": r["needs"]}
+                              for r in other])
+            return 0
+        for a in asks:
+            _put("\n".join(ask_lines(a)))
+        for r in other:
+            _put(f"run {r['id']} ({clean_line(r['title'])}): {clean_line(r['needs'])}")
+        if not asks and not other:
+            _say("nothing waits for you")
+        return 0
+
+    async def answer() -> int:
+        async with RunApi(args) as api:
+            asks = await api.asks()
+            hit = [a for a in asks if words[1] in (str(a.get("id")),
+                                                   str(a.get("conversation_id")))]
+            if len(hit) != 1:
+                raise CliError(f"nothing waits for an answer as {words[1]}: see cntrl inbox"
+                               if not hit else f"run {words[1]} asks {len(hit)} things: answer "
+                               "each by its own id (cntrl inbox)")
+            ask, said = hit[0], words[2:]
+            questions = ask.get("questions") or []
+            if args.skip:
+                body = {"id": ask["id"], "skipped": True}
+            else:
+                if len(questions) == 1:
+                    said = [" ".join(said)]
+                if len(said) != len(questions):
+                    raise UsageError(f"{ask['id']} has {len(questions)} questions: one answer "
+                                     "for each, in order, each in quotes")
+                body = {"id": ask["id"],
+                        "answers": [pick_answer(q, s) for q, s in zip(questions, said)]}
+            rid = ask["conversation_id"]
+            r = await api.send("POST", f"/api/chat/{rid}/answer", json=body)
+            if r.status_code == 403 and (ask.get("kind") or "question") != "question":
+                raise CliError(f"a person has to answer {ask['id']}, with their own login: an "
+                               "agent's token cannot allow anything",
+                               code=EXIT_CODES["needs_you"])
+            _check(r)
+            _say(f"skipped: run {rid} goes on by itself" if args.skip else "answered: " + "; ".join(
+                clean_line(", ".join(a["selected"]) or a["text"]) for a in body["answers"])
+                + f" (cntrl wait {rid})")
+            if args.json:
+                _json_out(await api.run(rid))
+        return 0
+    return _go(answer() if words else show())
+
+
+# not repeated, and no "as a message": the words may be the line with the code in it
+LOGIN_WORDS = ("login takes no line here, where the shell keeps it: run it and paste the line, or "
+               "pipe it in (a message that starts with \"login\" goes in quotes)")
+
+
+def _no_words(args) -> None:
+    if args.words and args.cmd == "login":
+        raise UsageError(LOGIN_WORDS)
+    if args.words:
+        raise UsageError(f"{args.cmd} takes no {_quoted(' '.join(args.words))}")
+
+
+# --- cntrl server: the server's own machine
+
+SERVER_VERBS = ("doctor", "setup", "restart", "logs", "upgrade", "link")
+SERVER_HELP = """\
+Usage: cntrl server VERB [options]      on the machine that runs the CNTRL server
+
+  doctor     check the install, and say how to fix what is wrong
+  setup      go through the setup again (login, model provider, ...)
+  link       a line that logs another computer in (--browser: a link for a browser)
+  restart    restart the server
+  logs       its last 100 log lines (-f: follow them, -n 500: more)
+  upgrade    get the newest version and install it
+
+doctor, setup, link and upgrade hand their options on: cntrl server doctor --json"""
+
+
+def server_install() -> dict:
+    """What the server's installer wrote down about this machine (server.json)."""
+    path = config_dir() / "server.json"
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        data = None
+    except (OSError, ValueError) as e:
+        raise CliError(f"could not read {path}: {e}")
+    if not isinstance(data, dict) or not data.get("checkout"):
+        raise CliError("this machine is not the CNTRL server (its installer writes "
+                       f"{path}). Run this on the server itself; cntrl whoami says which "
+                       "server this client talks to")
+    if not Path(data["checkout"]).is_dir():
+        raise CliError(f"the server's folder {data['checkout']} is gone ({path} names it)")
+    return data
+
+
+def _become(cmd: list[str], cwd: str) -> int:
+    """Run `cmd` in place of this process, in the server's folder."""
+    for f in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):
+            f.flush()
+    try:
+        os.chdir(cwd)
+        os.execvp(cmd[0], cmd)
+    except OSError as e:
+        raise CliError(f"could not run {cmd[0]}: {e.strerror or e}")
+    return 0
+
+
+def _call(cmd: list[str], cwd: str) -> int:
+    import subprocess
+    try:
+        return subprocess.run(cmd, cwd=cwd).returncode
+    except OSError as e:
+        raise CliError(f"could not run {cmd[0]}: {e.strerror or e}")
+
+
+def cmd_server(args) -> int:
+    verb, more = (args.words or [None])[0], args.words[1:]
+    if verb in (None, "-h", "--help", "help"):
+        print(SERVER_HELP)
+        return 0
+    if verb not in SERVER_VERBS:
+        raise UsageError(f"there is no cntrl server {_plain(verb)}: "
+                         + ", ".join(SERVER_VERBS))
+    at = server_install()
+    top, unit = str(at["checkout"]), str(at.get("unit") or "cntrl.service")
+    if at.get("config_dir"):
+        os.environ.setdefault("CNTRL_CONFIG_DIR", str(at["config_dir"]))
+    if verb in ("doctor", "setup", "link"):
+        return _become([str(Path(top) / ".venv" / "bin" / "python"), "-m", "backend.cli",
+                        verb, *more], top)
+    if verb == "logs":
+        return _become(["journalctl", "--user", "-u", unit, "--no-pager", "-n", "100", *more],
+                       top)
+    if verb == "restart":
+        code = _call(["systemctl", "--user", "restart", unit], top)
+        if code == 0:
+            _say(f"{unit} restarted (cntrl server logs shows it start)")
+        return code
+    code = _call(["git", "pull", "--ff-only"], top)
+    if code:
+        _say("cntrl: git pull did not work, so nothing was installed")
+        return code
+    return _become(["bash", "scripts/install.sh", *more], top)
+
+
 # --- arguments ---------------------------------------------------------------------------
 
-SUBCOMMANDS = ("login", "chat", "whoami", "logout", "update")
+HELP = """\
+cntrl: run AI agents on your CNTRL server
 
+Usage: cntrl [MESSAGE]           open the client (and say MESSAGE)
+       cntrl COMMAND ...         run one command (cntrl COMMAND --help)
+
+Agents
+  run PROMPT            run an agent, wait, print its answer (-d: only its id)
+  ps                    what runs or waits for you (-a: finished ones too)
+  wait ID...            wait for runs, print their answers (--any: the first)
+  show ID               a run's answer (-f: follow it live)
+  send ID MESSAGE       say something to a run
+  stop ID... | --all    stop runs
+  inbox                 what waits for you (inbox answer ID CHOICE)
+
+Setup
+  login, logout         this computer's login (login --password: full access)
+  whoami, update        who you are here; get the server's newer cntrl
+  server VERB           on the server: doctor, setup, link, logs, restart, ...
+
+Examples
+  cntrl fix the flaky test                  open the client and get going
+  cntrl -c                                  back to the latest chat
+  git diff | cntrl run "review this" -      one answer, with a pipe as input
+  cntrl run --each prompts.txt -j 8         an agent for each line, 8 at a time
+  id=$(cntrl run -d "audit auth.py"); cntrl wait $id --json      for an agent
+
+Options
+  -c, -r ID             go on with the latest chat, or with chat ID
+  -p                    print the answer, no client (as without a terminal)
+  --project, --agent, --model S         what a new chat works in, as and with
+  --server HOST:PORT, --json, --version
+
+A message that starts with a command's name needs quotes: cntrl "run the tests"
+CNTRL_SERVER and CNTRL_TOKEN win over the saved login; a program gets its own
+token with cntrl login --print-token. Exit codes: 0 done, 1 error, 2 usage,
+3 run failed, 4 stopped, 5 needs an answer, 6 login needed, 124 timed out,
+130 ctrl+c.
+"""
+
+# the commands: how --help shows each one's arguments, and what it does
+COMMANDS = {
+    "run": ("[options] PROMPT", "Run an agent and print its answer. PROMPT is one argument: "
+            "quote it. A - reads stdin, after PROMPT if there is one."),
+    "ps": ("[-a] [--project S]", "What is running or waiting for you, as a table. With --json "
+           "an array of runs; their `final` is null here, cntrl show ID has it."),
+    "wait": ("[options] ID...", "Wait until the runs are done, or ask something, and print "
+             "their answers. The runs go on when you leave."),
+    "show": ("[-f] ID", "A run's answer, or how it stands. The exit code is the run's, and 0 "
+             "while it runs. With -f --json: its events, one per line, and the run last."),
+    "send": ("ID MESSAGE", "Say something to a run: into its turn when one runs (this returns "
+             "once it was read), else as a new turn. MESSAGE - reads stdin."),
+    "stop": ("ID... | --all", "Stop runs, with the agents and the plan under them."),
+    "inbox": ("[answer ID CHOICE]", "What waits for you. CHOICE is an option's number or words, "
+              "or your own words; one per question."),
+    "server": ("VERB", "On the server's own machine."),
+    "login": ("[--password | --print-token]", "Log this computer in with the line from Settings "
+              "→ Add computer (chat only), or with --password for full access. The line is "
+              "asked for, or read from stdin."),
+    "logout": ("", "Revoke this computer's token and forget it."),
+    "whoami": ("", "Who the login in use is, and on which server."),
+    "update": ("", "Replace this cntrl with the newer one on the server."),
+    "chat": ("[MESSAGE]", "Send a message and print the answer, or start the client with none."),
+}
+
+
+class _Parser(argparse.ArgumentParser):
+    """argparse, but a mistake is one line (still exit 2), and the top --help is ours. Only
+    options go through it: parse_args takes the plain words out first."""
+    top = False
+
+    def error(self, message: str):
+        if self.prog == "cntrl login" and message.startswith("unrecognized"):
+            message = LOGIN_WORDS
+        self.exit(2, f"cntrl: {message} (see {self.prog} --help)\n")
+
+    def format_help(self) -> str:
+        return HELP if self.top else super().format_help()
+
+
+def _seconds(text: str) -> float:
+    s = float(text)
+    if not 0 < s < 1e9:
+        raise ValueError
+    return s
+
+
+_seconds.__name__ = "number of seconds"        # argparse says "invalid ... value"
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        prog="cntrl", description="Terminal client for a CNTRL server. With no command, "
-        "starts the interactive TUI (optionally with a first message).",
-        usage="cntrl [options] [message ...]\n       cntrl {login,chat,whoami,logout,update} ...")
+    p = _Parser(prog="cntrl", allow_abbrev=False,
+                usage="cntrl [options] [MESSAGE]\n       cntrl {" + ",".join(COMMANDS) + "} ...")
+    p.top = True
     p.add_argument("--version", action="version", version=f"cntrl {CLIENT_VERSION}")
-    p.add_argument("--server", help="server address (host:port or URL), overriding the saved one")
-    p.add_argument("-p", "--print", dest="print_mode", action="store_true",
-                   help="send the message (or stdin), print the reply, exit")
-    p.add_argument("-c", "--continue", dest="cont", action="store_true",
-                   help="resume the most recent chat")
-    p.add_argument("-r", "--resume", type=int, metavar="ID", help="resume chat ID")
-    p.add_argument("--model", help="provider/model for this session's chats")
-    p.add_argument("--agent", help="start the new chat as this agent")
-    p.add_argument("--project", help="pin a new conversation to this project slug")
+    p.add_argument("-p", "--print", dest="print_mode", action="store_true")
+    p.add_argument("-c", "--continue", dest="cont", action="store_true")
+    p.add_argument("-r", "--resume", type=int, metavar="ID")
     # a restart's: put back what the client before it kept (restart.json)
     p.add_argument("--restored", action="store_true", help=argparse.SUPPRESS)
-    sub = p.add_subparsers(dest="cmd")
+
+    def common(q, *names, default=None) -> None:
+        """The options that may stand before a command as well as after it."""
+        for name, text in (("server", "server address (host:port or URL), instead of the saved "
+                                      "one"),
+                           ("project", "work in this project (its slug); without it, in none"),
+                           ("agent", "run as this agent"),
+                           ("model", "provider/model instead of the default")):
+            if name in names:
+                q.add_argument(f"--{name}", help=text, metavar="S", default=default)
+        if "json" in names:
+            q.add_argument("--json", action="store_true", help="print JSON (run objects)",
+                           default=default or False)
+    common(p, "server", "project", "agent", "model", "json")
+    sub = p.add_subparsers(dest="cmd", parser_class=_Parser)
+    p.commands = {}
+    # what a command does not say itself, the options before it have already set
+    unset = argparse.SUPPRESS
+    for name, (usage, text) in COMMANDS.items():
+        q = p.commands[name] = sub.add_parser(
+            name, prog=f"cntrl {name}", help=text, description=text, allow_abbrev=False,
+            usage=f"cntrl {name} {usage}".rstrip())
+        common(q, "server", default=unset)
+        if name in ("run", "ps", "wait", "show", "send", "stop", "inbox"):
+            common(q, "json", default=unset)
+    c = p.commands
     # the line is read from the terminal (or a pipe), never argv: argv lands in
     # shell history and is visible to every user via ps
-    lg = sub.add_parser("login", help="log in with the line from Settings → Add computer "
-                                      "(chat only), or --password for full access")
-    lg.add_argument("--password", action="store_true",
-                    help="ask for the server address, username and password instead "
-                         "(full access: /security, /vms, providers)")
-    ch = sub.add_parser("chat", help="send a message, or start the TUI with none")
-    ch.add_argument("message", nargs="*")
-    ch.add_argument("--project", help="pin a new conversation to this project slug")
-    sub.add_parser("whoami", help="show who the saved token authenticates as")
-    sub.add_parser("logout", help="revoke this computer's token and forget it")
-    sub.add_parser("update", help="replace this cntrl with the newer one on the server")
+    c["login"].add_argument("--password", action="store_true",
+                            help="ask for the server address, username and password instead "
+                                 "(full access: /security, /vms, providers)")
+    c["login"].add_argument("--print-token", action="store_true",
+                            help="print the token instead of saving it, for a program's "
+                                 "CNTRL_TOKEN; this computer's own login stays")
+    common(c["chat"], "project", "agent", "model", "json", default=unset)
+    r = c["run"]
+    common(r, "project", "agent", "model", default=unset)
+    r.add_argument("-d", "--detach", action="store_true",
+                   help="print the run's id and leave; it goes on")
+    r.add_argument("--plan", action="store_true",
+                   help="hand it to the orchestrator: it plans, and runs a team of agents "
+                        "(needs --project)")
+    r.add_argument("--each", metavar="FILE",
+                   help="run every line of FILE (- for stdin) as its own prompt; each result "
+                        "is printed as it is done, and the exit code is 3 if any failed")
+    r.add_argument("-j", "--jobs", type=int, metavar="N",
+                   help=f"with --each: at most N at a time (default {FAN_OUT})")
+    r.add_argument("--timeout", type=_seconds, metavar="SEC",
+                   help="stop the run if it is not done by then (exit 124)")
+    r.add_argument("-q", "--quiet", action="store_true",
+                   help="no tool lines on stderr (--json has none either)")
+    c["ps"].add_argument("-a", "--all", action="store_true", help="finished runs too")
+    common(c["ps"], "project", default=unset)
+    c["wait"].add_argument("--any", action="store_true", help="only until the first is done")
+    c["wait"].add_argument("--timeout", type=_seconds, metavar="SEC",
+                           help="stop waiting then (exit 124); the runs go on")
+    c["show"].add_argument("-f", "--follow", action="store_true", help="follow it live")
+    c["stop"].add_argument("--all", action="store_true",
+                           help="everything this login may stop")
+    c["inbox"].add_argument("--skip", action="store_true",
+                            help="with answer ID: let the run decide by itself")
     return p
 
 
-def parse_args(argv: list[str]) -> argparse.Namespace:
-    """Subcommands as before; anything else is the TUI, and free words are its
-    first message (`cntrl fix the tests`)."""
-    parser = build_parser()
-    takes_value = {"--server", "-r", "--resume", "--model", "--agent", "--project"}
-    i = 0
+def _is_word(a: str) -> bool:
+    """A plain word, not an option: also "-", and a quoted message that starts with a dash
+    ("-v prints nothing, fix it")."""
+    return a == "-" or not a.startswith("-") or bool(re.search(r"\s", a.partition("=")[0]))
+
+
+def _span(a: str, parser: argparse.ArgumentParser) -> int:
+    """How many arguments option `a` takes up: 2 when its value is the next one."""
+    valued = {s for act in parser._actions for s in act.option_strings if act.nargs != 0}
+    if a.startswith("--"):
+        return 2 if a in valued else 1
+    for i, ch in enumerate(a[1:], 1):               # -dj 4 and -dj4
+        if "-" + ch in valued:
+            return 2 if i == len(a) - 1 else 1
+    return 1
+
+
+def split_words(argv: list[str], parser: argparse.ArgumentParser) -> tuple[list[str], list[str]]:
+    """(options with their values, plain words), whatever their order; after -- all are
+    words."""
+    opts, words, i = [], [], 0
     while i < len(argv):
-        a = argv[i]
-        if a == "--":
+        if argv[i] == "--":
+            return opts, words + argv[i + 1:]
+        if _is_word(argv[i]):
+            words.append(argv[i])
             i += 1
-            break
-        if a.startswith("-"):
-            i += 1 if ("=" in a or a not in takes_value) else 2
-            continue
-        break
-    if i < len(argv) and argv[i] in SUBCOMMANDS:
-        args = parser.parse_args(argv)
-        args.prompt = []
-        return args
-    words = [w for w in argv[i:] if w != "--"] if i < len(argv) else []
-    head = [w for w in argv[:i] if w != "--"]
-    args = parser.parse_args(head)
+        else:
+            n = _span(argv[i], parser)
+            opts += argv[i:i + n]
+            i += n
+    return opts, words
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    """The first plain word decides: a command's name is that command, and anything else
+    is a message (`cntrl fix the tests`), for the TUI or, with no terminal or -p, to print
+    the answer to. A message that starts with a command's name is quoted, or follows --,
+    -p, -c or -r. A command says so when it gets words it has no use for: `cntrl update the
+    docs` must neither update nor guess."""
+    parser = build_parser()
+    i = 0
+    while i < len(argv) and argv[i] != "--" and not _is_word(argv[i]):
+        i += _span(argv[i], parser)
+    word = argv[i] if i < len(argv) and argv[i] != "--" else None
+    rest = argv[i + 1:]
+    if word == "help" and (not rest or rest[0] in COMMANDS):
+        return parse_args([*rest[:1], "--help"])
+    if word in COMMANDS:
+        args = parser.parse_args(argv[:i])
+        if not (args.print_mode or args.cont or args.resume is not None):
+            return _parse_command(parser, args, word, rest)
+    opts, words = split_words(argv, parser)
+    args = parser.parse_args(opts)
     args.prompt = words
     return args
+
+
+def _parse_command(parser, args, name: str, rest: list[str]) -> argparse.Namespace:
+    args.cmd, args.prompt = name, []
+    if name == "server":                            # its options belong to what it runs
+        args.words = rest
+        return args
+    p = parser.commands[name]
+    opts, words = split_words(rest, p)
+    args = p.parse_args(opts, args)
+    args.words = words
+    if name == "chat":
+        args.message = words
+    elif name in ("login", "logout", "whoami", "update"):
+        _no_words(args)
+    return args
+
+
+def _meant_as_message(argv: list[str]) -> str:
+    """The rest of a usage error when the line may have been a message whose first word
+    happens to be a command: several plain words and not one option."""
+    if len(argv) < 2 or argv[0] not in COMMANDS or argv[0] == "login" \
+            or not all(map(_is_word, argv)) \
+            or argv[:2] == ["inbox", "answer"] or not "".join(argv[1:]).strip():
+        return ""
+    return f". As a message: cntrl {_quoted(' '.join(argv))}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -16806,17 +18255,27 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = parse_args(argv)
         cmds = {"login": cmd_login, "chat": cmd_chat, "whoami": cmd_whoami,
-                "logout": cmd_logout, "update": cmd_update}
+                "logout": cmd_logout, "update": cmd_update, "run": cmd_run, "ps": cmd_ps,
+                "wait": cmd_wait, "show": cmd_show, "send": cmd_send, "stop": cmd_stop,
+                "inbox": cmd_inbox, "server": cmd_server}
+        if args.cmd in ("login", "logout") and _env("CNTRL_TOKEN") \
+                and not getattr(args, "print_token", False):
+            _say(f"note: CNTRL_TOKEN is set, and wins over whatever {args.cmd} changes")
         if args.cmd:
             return cmds[args.cmd](args)
-        if args.print_mode or not sys.stdin.isatty():
+        if args.print_mode or args.json or not (_tty(sys.stdin) and _tty(sys.stdout)):
             return cmd_print(args)
         return cmd_tui(args)
     except CliError as e:
-        print(f"cntrl: {e}", file=sys.stderr)
-        return 1
+        more = _meant_as_message(argv) if isinstance(e, UsageError) else ""
+        print(f"cntrl: {e}{more}", file=sys.stderr)
+        return e.code
     except KeyboardInterrupt:
         return 130
+    except BrokenPipeError:             # cntrl ps | head: whoever read us has left
+        with contextlib.suppress(OSError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
 
 
 if __name__ == "__main__":
