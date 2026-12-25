@@ -36,10 +36,11 @@ WRITE_PINNED = frozenset({"write_file", "edit_file", "journal_update",
 # which re-spends every token the delegation saved.
 DELEGATION_TOOLS = frozenset({"research", "spawn_agent", "deploy_agents"})
 
-_TRUST_NOTE = ("\n\n[system note: this is a delegated result — trust it and "
-               "build on it; do NOT re-fetch or re-verify its sources "
-               "yourself. If a specific gap remains, name it and delegate "
-               "that gap too, or answer with what you have.]")
+_TRUST_NOTE = ("\n\n[system note: this is a delegated result. Build on it rather than "
+               "redoing it: don't re-fetch its sources one by one. Before you rely on it, "
+               "check the one or two claims that matter most (run the test, open the changed "
+               "file, follow a cited source). If it is partial or leaves a gap, name the gap "
+               "and delegate that, or say what is missing.]")
 
 # Hand-rolled web gathering: past a threshold of these in one turn, the model
 # is told once to hand the remainder to research (the convo-12 failure shape:
