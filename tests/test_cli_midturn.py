@@ -130,6 +130,7 @@ async def test_new_right_after_enter_waits_for_the_message_to_arrive():
         await send(pilot, app, "/new")
         await pilot.pause(0.2)
         assert app.busy
+        srv.running = [4]                                     # it goes on at the server
         srv.feed.put({"type": "start", "conversation_id": 4})
         assert await wait_for(lambda: not app.busy and app.cid is None)
         assert len(app.ptabs) == 1 and app.left[4]
@@ -472,6 +473,7 @@ async def test_a_temporary_chat_mid_turn_leaves_the_running_one_as_it_was():
     async with app.run_test(size=(100, 30)) as pilot:
         await open_chat(pilot, app, srv)
         assert await wait_for(lambda: app.cid == 4)
+        srv.running = [4]                                     # it goes on at the server
         await send(pilot, app, "/new temp")
         assert await wait_for(lambda: app.ephemeral and app.cid is None and not app.busy)
         assert len(app.ptabs) == 1 and app.left[4] and srv.stops == []
