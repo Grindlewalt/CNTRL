@@ -917,7 +917,7 @@ NEW_PROJECT = "+new"               # the /project picker's "+ New project" row
 DIALOG_GRACE = 0.6                 # seconds a dialog that opens by itself takes no keys,
                                    # and how long the operator must pause typing after
 DIALOG_MAX_INERT = 3.0             # ... but never longer than this in all
-LEADER_TIMEOUT = 2.0               # seconds ctrl+x waits for the key that follows it
+LEADER_TIMEOUT = 6.0               # seconds ctrl+x's menu waits for a key: time to read it
 COUNT_EVERY_S = 15.0               # how often the status row counts what runs and what waits
 COUNT_AGAIN_S = 1.5                # ... and how soon again once something ended or was answered
 LEAVE_WAIT_S = 1.5                 # /new right after enter: how long the message gets to arrive
@@ -1073,6 +1073,14 @@ def _cmd_line(cmd) -> str:
     return lines[0] if lines else ""
 
 
+def _edit_pairs(a: dict) -> list[tuple[list[str], list[str]]]:
+    """(old lines, new lines) of every edit in an edit_file call: its own, then the
+    ones in `more`. The arguments are the model's, so any of it may be odd."""
+    more = a.get("more")
+    return [(str(e.get("find", "")).splitlines(), str(e.get("replace", "")).splitlines())
+            for e in [a, *(more if isinstance(more, list) else [])] if isinstance(e, dict)]
+
+
 def result_hint(name: str, args, ok, result) -> str:
     """The few words after a finished call's title: what came back ("lines
     1-230 of 656", "20 matches in 3 files", "exit 0 · 40 lines", "+3 −1"),
@@ -1105,14 +1113,13 @@ def result_hint(name: str, args, ok, result) -> str:
         if n:
             return f"summary of {_plural(n, 'source')}"
     if name in ("edit_file", "local_edit_file") and ("find" in a or "replace" in a):
-        old = str(a.get("find", "")).splitlines()
-        new = str(a.get("replace", "")).splitlines()
         add = rem = 0
-        for ln in difflib.unified_diff(old, new, lineterm="", n=0):
-            if ln.startswith("+") and not ln.startswith("+++"):
-                add += 1
-            elif ln.startswith("-") and not ln.startswith("---"):
-                rem += 1
+        for old, new in _edit_pairs(a):
+            for ln in difflib.unified_diff(old, new, lineterm="", n=0):
+                if ln.startswith("+") and not ln.startswith("+++"):
+                    add += 1
+                elif ln.startswith("-") and not ln.startswith("---"):
+                    rem += 1
         return f"+{add} −{rem}"
     if name in ("write_file", "local_write_file"):
         return ""                      # the title already says how many lines
@@ -1832,9 +1839,8 @@ def tool_body(name: str, args, ok: bool | None, result: str | None,
         return "\n".join(f"[$error]{_esc(ln)}[/]" for ln in lines), more
     if name == "edit_file" and ("find" in a or "replace" in a):
         out = []
-        for ln in difflib.unified_diff(str(a.get("find", "")).splitlines(),
-                                       str(a.get("replace", "")).splitlines(),
-                                       lineterm="", n=2):
+        for ln in (ln for old, new in _edit_pairs(a)
+                   for ln in difflib.unified_diff(old, new, lineterm="", n=2)):
             if ln.startswith(("---", "+++")):
                 continue
             if ln.startswith("@@"):
@@ -2178,7 +2184,7 @@ class ChatState:
         self.reconnecting = False             # the stream broke and the client is trying to get it back
         self.queue: list[str] = []
         self.pending: list = []               # QueuedMsg posted mid-turn, not yet delivered
-        self.orchestrator = False             # this chat is an orchestrator (/orchestration)
+        self.orchestrator = False             # this chat is an orchestrator (/plan)
         self.helper_next = False              # /helper: the next turn carries the manual
         self.child_of: int | None = None      # this view is an agent: esc goes back to that chat
         self.trail: list[int] = []            # ... and from there, the chats before it
@@ -2304,23 +2310,60 @@ class Command:
         self.fn, self.help, self.usage = fn, help, usage
         self.busy_ok, self.takes_arg, self.leader = busy_ok, takes_arg, leader
         self.page = page              # the registry name when this command opens a page
+        # from COMMAND_GROUPS: where it is listed, its few words there, and whether it
+        # only shows once typed (and in /help all)
+        self.group, self.short, self.hidden = "Other", "", True
 
 
-# --- pages: the registry behind `/page [args] [panel]` ---------------------------------------
+# What the terminal shows of its commands: (group, the ones listed with a few words each,
+# the rest). `/`, ctrl+p and /help list the first kind; the rest works the same, and shows
+# once typed or in /help all. Every command is in here once (tests/test_cli_surface.py).
+COMMAND_GROUPS = (
+    ("Chat", (("new", "start a fresh chat"),
+              ("sessions", "open another chat"),
+              ("stop", "stop the running turn"),
+              ("retry", "resend your last message"),
+              ("copy", "copy the last reply"),
+              ("export", "save or copy this chat")),
+     ("temp", "local", "rename", "star", "delete", "resume", "transcript", "stop-all",
+      "stop-a", "editor", "details", "detach", "screenshot", "work", "tile")),
+    ("Agents", (("agents", "what is running now"),
+                ("plan", "brief a team of agents"),
+                ("waiting", "what needs your answer")),
+     ("agent", "security", "vms")),
+    ("Project", (("project", "work in another project"),
+                 ("undo", "take back the last edit"),
+                 ("history", "what agents wrote here")),
+     ("pull", "pages")),
+    ("Setup", (("model", "pick the model"),
+               ("mode", "when agents ask first"),
+               ("login", "log in to the server"),
+               ("status", "server, model and usage"),
+               ("help", "keys and commands"),
+               ("exit", "quit, turns keep running")),
+     ("provider", "themes", "dnd", "helper", "logout", "update", "restart", "web",
+      "memory", "settings", "logs", "schedules", "tools", "artifacts")),
+)
+
+
+# --- pages: the registry behind `/page [args] [tile]` ----------------------------------------
 #
 # jav3.2 turns the terminal client into the web app, keyboard-first: a slash command
 # that names a PAGE opens it in the area above the one prompt line (a widget mounted
 # in a PageHost, with a back stack: esc returns to the page before, the chat by
 # default). A page is a registry entry (below) and, for the ones the terminal has, a
 # `Page` widget class inside build_tui. The line is parsed once, in
-# `Jav3App.run_command`: the arguments the page gets, and a trailing `panel` that opens
-# it in a new panel instead of replacing the view (see "panels" below).
+# `Jav3App.run_command`: the arguments the page gets, and a trailing `tile` that opens
+# it in a new tile instead of replacing the view (see "panels" below, the code's name
+# for a tile; the word `panel` still works).
 
 SECURITY_TABS = ("queue", "network", "logs", "secrets", "persistent", "profiles", "rules",
                  "calls")
 VMS_TABS = ("boxes", "images", "catalogue")
+# the first tab is Waiting to whoever reads it; the code and old habits say "queue"
+SECURITY_TAB_WORDS = ("waiting", *SECURITY_TABS[1:])
 # what the argument menu offers after /security, /vms and /agents
-SECURITY_TAB_BLURB = {"queue": "waiting on you", "network": "egress policy and feed",
+SECURITY_TAB_BLURB = {"waiting": "waiting on you", "network": "egress policy and feed",
                       "logs": "security events", "secrets": "names and hosts",
                       "persistent": "processes and services in every box",
                       "profiles": "security profiles and their projects",
@@ -2348,36 +2391,37 @@ PAGE_SPECS = (
     PageSpec("work", "the chat itself: where esc on a page ends up", kind="chat",
              aliases=("chat",)),
     PageSpec("agents", "every agent and chat that is running, across projects (the ← "
-             "drawer is its short form); /persona starts one", "[finished]",
+             "drawer is its short form); /agent starts one", "[finished]",
              aliases=("agents-view",),
              leader="g", options=AGENTS_VIEW_BLURB),
-    PageSpec("security", "the Security area: " + ", ".join(SECURITY_TABS) + " (full access)",
-             "[" + "|".join(SECURITY_TABS) + "]", aliases=("review",), leader="v",
+    PageSpec("security", "the Security area: " + ", ".join(SECURITY_TAB_WORDS)
+             + " (full access)",
+             "[" + "|".join(SECURITY_TAB_WORDS) + "]", aliases=("review",), leader="v",
              options=SECURITY_TAB_BLURB),
     PageSpec("vms", "boxes, images and the package catalogue (full access)",
              "[" + "|".join(VMS_TABS) + "]", leader="c", options=VMS_TAB_BLURB),
     PageSpec("sessions", "switch to another chat", "[id]", kind="chat",
              leader="l"),
-    # the web app has these; the terminal answers where to find them (the next steps fill them)
-    PageSpec("memory", "in the web app only for now (/web memory opens it)", kind="web"),
-    PageSpec("settings", "in the web app only for now (/web settings opens it)", kind="web"),
-    PageSpec("logs", "in the web app only for now (/web logs opens it; /security logs is "
-             "the security events)", kind="web"),
-    PageSpec("schedules", "in the web app only for now (/web schedules opens it)", kind="web"),
-    PageSpec("tools", "in the web app only for now (/web tools opens it; /details opens and "
-             "closes the tool rows in a chat)", kind="web"),
-    PageSpec("artifacts", "in the web app only for now (/web artifacts opens it)", kind="web"),
+    # the web app has these: the command opens the page there
+    PageSpec("memory", "opens the web app's page", kind="web"),
+    PageSpec("settings", "opens the web app's page", kind="web"),
+    PageSpec("logs", "opens the web app's page (/security logs is the security events)",
+             kind="web"),
+    PageSpec("schedules", "opens the web app's page", kind="web"),
+    PageSpec("tools", "opens the web app's page (/details opens and closes the tool rows "
+             "in a chat)", kind="web"),
+    PageSpec("artifacts", "opens the web app's page", kind="web"),
 )
 PAGES = {s.name: s for s in PAGE_SPECS}
 WEB_PAGES = tuple(s.name for s in PAGE_SPECS if s.kind == "web")
 
 
 def parse_page_args(arg: str) -> tuple[list[str], bool]:
-    """`[args] [panel]`: the words after a page's name, and whether the last one is the
-    word `panel` (open in a new panel rather than replacing the view). Split on
-    whitespace; a page that takes free text reads its own words."""
+    """`[args] [tile]`: the words after a page's name, and whether the last one is the
+    word `tile` (or `panel`, its old name: open in a new tile rather than replacing the
+    view). Split on whitespace; a page that takes free text reads its own words."""
     toks = (arg or "").split()
-    panel = bool(toks) and toks[-1].lower() == "panel"
+    panel = bool(toks) and toks[-1].lower() in ("tile", "panel")
     return (toks[:-1] if panel else toks), panel
 
 
@@ -2707,16 +2751,135 @@ def tab_bar_layout(names: list[str], current: int, width: int):
     return "".join(parts), hits
 
 
-def not_in_terminal(name: str) -> str:
-    return (f"/{name} is not in the terminal yet — /web {name} opens it in the browser"
+def not_in_terminal(name: str, url: str = "") -> str:
+    """What a page only the web app has answers: that it opened there, or its `url` when
+    this computer has no browser to open it in."""
+    return (f"/{name} is not in the terminal yet — "
+            + (f"open {url} in a browser" if url else "opened it in your browser")
             + (" (/details opens and closes the tool rows here)" if name == "tools" else ""))
 
 
+def open_in_browser(url: str) -> bool:
+    """Open `url` in this computer's browser; False when there is none to look at. Over
+    ssh, or on a Linux with no display, webbrowser falls back to a text browser, which
+    would draw over the client. $BROWSER is somebody's answer to that: it always counts."""
+    env = os.environ.get
+    if not env("BROWSER") and (env("SSH_CONNECTION") or env("SSH_TTY") or (
+            sys.platform.startswith("linux")
+            and not (env("DISPLAY") or env("WAYLAND_DISPLAY")))):
+        return False
+    import webbrowser
+    try:
+        return webbrowser.open(url) is not False
+    except Exception:  # noqa: BLE001 — a broken browser setup: the caller shows the address
+        return False
+
+
+def did_you_mean(word: str, names) -> str:
+    """`, did you mean X?` for the name closest to a mistyped one, or "" when none is."""
+    import difflib
+    by: dict[str, str] = {}
+    for n in names:
+        if n:
+            by.setdefault(n.lower(), n)
+    hit = difflib.get_close_matches(word.lower(), by, 1, 0.6)
+    return f", did you mean {by[hit[0]]}?" if hit else ""
+
+
+def help_card(keys: list[tuple[str, str]], groups, columns: int = 2):
+    """/help as (a Rich renderable, its plain text): the keys that matter and the core
+    commands by group, a line each. In two columns it fits an 80x24 terminal; `groups`
+    is [(heading, [(name, few words)])], and the last one goes under the keys."""
+    from rich.console import Group
+    from rich.table import Table
+    from rich.text import Text
+
+    def block(title: str, rows) -> list:
+        t = Table.grid(padding=(0, 2))
+        t.add_column(no_wrap=True, min_width=9, style="bold")
+        t.add_column(style="dim")
+        for k, v in rows:
+            t.add_row(Text(k), Text(v))
+        return [Text(title, style="bold underline"), t]
+
+    blocks = [("Keys", keys), groups[-1], *groups[:-1]]
+    left, right = (blocks[:2], blocks[2:]) if columns == 2 else (blocks, [])
+
+    def stack(some) -> Group:
+        out: list = []
+        for title, rows in some:
+            out += [Text("")] * bool(out) + block(title, rows)
+        return Group(*out)
+
+    foot = "/help all: every key and command · /help <command>: that one · esc closes"
+    grid = Table.grid(padding=(0, 2), expand=True)
+    for _ in range(columns):
+        grid.add_column(ratio=1)
+    grid.add_row(*([stack(left), stack(right)] if columns == 2 else [stack(left)]))
+    plain = []
+    for title, rows in blocks:
+        plain += [title, *(f"{k}  {v}" for k, v in rows), ""]
+    return Group(grid, Text(""), Text(foot, style="dim")), "\n".join([*plain, foot])
+
+
+def command_view(name: str, cmd: Command, aliases, options):
+    """/help <command> as (a Rich renderable, its plain text): what it does, its other
+    names, its key and what it takes."""
+    from rich.console import Group
+    from rich.table import Table
+    from rich.text import Text
+
+    facts = [("also", " ".join(f"/{a}" for a in aliases))] if aliases else []
+    if cmd.leader:
+        facts.append(("key", f"ctrl+x {cmd.leader}"))
+    usage = f"/{name} {cmd.usage}".rstrip()
+    t = Table.grid(padding=(0, 2))
+    t.add_column(no_wrap=True, max_width=28, style="bold")
+    t.add_column()
+    for k, v in [*facts, *([("", "")] if facts and options else []), *options]:
+        t.add_row(Text(k), Text(v))
+    said = [cmd.help] if cmd.help.startswith(cmd.short) else [cmd.short, cmd.help]
+    view = Group(Text(usage, style="bold underline"), Text(""), *map(Text, said),
+                 *([Text(""), t] if facts or options else []))
+    return view, "\n".join([usage, "", *said, "",
+                            *(f"{k}  {v}" for k, v in [*facts, *options])]).rstrip()
+
+
+def leader_rows(groups, multi: bool = False) -> list[tuple[str, list[tuple[str, str]]]]:
+    """The ctrl+x menu: (heading, [(key, what it does)]), from each group's commands
+    ([(group, [(key, name)])]) and the layout's own keys. The tile keys show when there
+    is more than one tile (`multi`)."""
+    rows = [(title, list(keys)) for title, keys in groups if keys]
+    rows.append(("Tiles", ([("←↑↓→", "move"), ("z", "zoom")] if multi else [])
+                 + [("ctrl+t", "new"), ("ctrl+w", "close")]))
+    rows.append(("Tabs", [("t", "new"), ("w", "close"), ("1-9", "jump"),
+                          ("[ ]", "previous, next")]))
+    return rows
+
+
+def leader_menu(rows, width: int) -> list[str]:
+    """leader_rows as markup lines, one per heading, each broken between keys (never
+    inside one) where `width` ends."""
+    out = []
+    for title, keys in rows:
+        line, used = f"[b]{title:<9}[/]", 9
+        for key, what in keys:
+            w = len(key) + len(what) + 3
+            if used > 9 and used + w > width:
+                out.append(line.rstrip())
+                line, used = " " * 9, 9
+            line += f"[$primary]{_esc(key)}[/] {_esc(what)}  "
+            used += w
+        out.append(line.rstrip())
+    return out
+
+
 def help_view(keys: list[tuple[str, str]], cmds: list[tuple[str, str, str]]):
-    """/help as (a Rich renderable, its plain text). The keys come first, they are
+    """/help all as (a Rich renderable, its plain text). The keys come first, they are
     what a new user needs; each command is two lines, its usage with the leader key
     at the right edge and its description under it, so nothing is squeezed into a
-    narrow column and a `<path>` in a usage is only text."""
+    narrow column and a `<path>` in a usage is only text. A command row with no
+    description is a group's heading."""
     from rich.console import Group
     from rich.table import Table
     from rich.text import Text
@@ -2730,13 +2893,16 @@ def help_view(keys: list[tuple[str, str]], cmds: list[tuple[str, str, str]]):
     ct.add_column(ratio=1)
     ct.add_column(justify="right", no_wrap=True, style="dim")
     for usage, help_, lead in cmds:
+        if not help_:
+            ct.add_row(Text(f"\n{usage}", style="underline"), "")
+            continue
         ct.add_row(Text(usage, style="bold"), Text(lead))
         ct.add_row(Text("  " + help_, style="dim"), "")
     view = Group(Text("Keys", style="bold underline"), Text(""), kt, Text(""),
                  Text("Commands", style="bold underline"), Text(""), ct)
     plain = ["Keys", ""] + [f"{k}  {v}" for k, v in keys] + ["", "Commands", ""]
     for usage, help_, lead in cmds:
-        plain += [f"{usage}  {lead}".rstrip(), f"  {help_}"]
+        plain += [f"{usage}  {lead}".rstrip(), f"  {help_}"] if help_ else ["", usage]
     return view, "\n".join(plain)
 
 
@@ -3949,6 +4115,10 @@ def build_tui(base: str, token: str, **kw):
             super().__init__(**kw)
             self.chat = chat            # the tile this prompt belongs to
 
+        # what _on_key below does, in the words /help shows
+        KEYS = (("enter", "send"), ("ctrl+j", "new line"), ("shift+tab", "change the mode"),
+                ("← →", "agents · sessions"))
+
         async def _on_key(self, event) -> None:
             app = self.app
             key = event.key
@@ -4020,8 +4190,10 @@ def build_tui(base: str, token: str, **kw):
         still move, backspace edits (and on an empty filter goes back to the
         list). With `custom`, enter on text that matches nothing returns the
         text itself. Rows are (value, label, meta); a None value is a heading.
-        `actions` maps a key, live in list mode only, to (label, async
-        fn(value) -> new rows or None) — space toggling a model, say. `hidden`
+        `actions` maps a key to (label, async fn(value) -> new rows or None):
+        ctrl+<key>, live while filtering too, or space, live on the list. Never a
+        plain letter: a letter only ever filters ("deepseek" typed in /model used
+        to make the row under the bar the server's default at its `d`). `hidden`
         is a set of values that stay off the list until a filter is typed (a
         line at the end says how many); `wide` lets the dialog use up to 90% of
         the terminal for rows that carry a lot of meta."""
@@ -4036,6 +4208,9 @@ def build_tui(base: str, token: str, **kw):
             self.title_text, self.rows, self.current = title, rows, current
             self.custom, self.hint = custom, hint
             self.actions = actions or {}
+            for k in self.actions:
+                if k != "space" and not k.startswith("ctrl+"):
+                    raise ValueError(f"a picker action needs a ctrl key, not {k!r}")
             self.hidden, self.wide = set(hidden), wide
             self.typing = False
 
@@ -4074,9 +4249,11 @@ def build_tui(base: str, token: str, **kw):
         def _show_hint(self) -> None:
             keys = ["↑↓ move", "enter pick"]
             keys.append("backspace back to the list" if self.typing else "type to filter")
-            if not self.typing:
-                keys += [f"{'␣' if k == 'space' else k} {label}"
-                         for k, (label, _) in self.actions.items()]
+            live = {}                       # label -> key: an action with two keys shows one
+            for k, (label, _) in self.actions.items():
+                if not (self.typing and k == "space"):
+                    live.setdefault(label, k)
+            keys += [f"{k} {label}" for label, k in live.items()]
             text = "  ".join(keys) + (f"\n{self.hint}" if self.hint else "")
             self.hint_text = text
             self.query_one("#dialog-hint", Static).update(f"[$text-muted]{_esc(text)}[/]")
@@ -4177,6 +4354,11 @@ def build_tui(base: str, token: str, **kw):
                     {"up": ol.action_cursor_up, "down": ol.action_cursor_down,
                      "pageup": ol.action_page_up, "pagedown": ol.action_page_down}[key]()
                 return
+            if key in self.actions and not (self.typing and key == "space"):
+                event.stop()
+                event.prevent_default()
+                self.run_worker(self._run_action(key), group="picker-action")
+                return
             if self.typing:
                 f = self.query_one("#filter", Input)
                 if key == "backspace" and not f.value:
@@ -4190,11 +4372,6 @@ def build_tui(base: str, token: str, **kw):
                     event.stop()
                     event.prevent_default()
                     f.insert_text_at_cursor(event.character)
-                return
-            if key in self.actions:
-                event.stop()
-                event.prevent_default()
-                self.run_worker(self._run_action(key), group="picker-action")
                 return
             ch = event.character
             if event.is_printable and ch and not ch.isspace():
@@ -4331,7 +4508,7 @@ def build_tui(base: str, token: str, **kw):
             with Vertical(id="dialog"):
                 yield Static(f"[b]{_esc(what)}[/]  [$text-muted]the agent wants to "
                              f"{_esc(self.kind)} on this machine[/]"
-                             + (f"  [$accent b]panel {self.panel}[/]"
+                             + (f"  [$accent b]tile {self.panel}[/]"
                                 if self.panel is not None else ""))
                 with VerticalScroll(id="approve-body"):
                     yield Static("\n".join(lines))
@@ -4468,7 +4645,7 @@ def build_tui(base: str, token: str, **kw):
             else:
                 title = "[$accent b]The agent asks[/]"
             if panel is not None:
-                title += f"  [$accent b]panel {panel}[/]"
+                title += f"  [$accent b]tile {panel}[/]"
             if len(qs) > 1:
                 title += f"  [$text-muted]{i + 1}/{len(qs)}[/]"
             head = title
@@ -4789,18 +4966,21 @@ def build_tui(base: str, token: str, **kw):
 
         BINDINGS = [Binding("escape,q,enter", "close", show=False)]
 
-        def __init__(self, text: str, view=None) -> None:
+        def __init__(self, text: str, view=None, card: bool = False) -> None:
             super().__init__()
-            self.text, self.view = text, view
+            self.text, self.view, self.card = text, view, card
 
         def compose(self) -> ComposeResult:
             with VerticalScroll(id="dialog", classes="wide"):
                 yield Static(self.view) if self.view is not None else Markdown(self.text)
 
         def on_mount(self) -> None:
-            if self.view is not None:
+            dlg = self.query_one("#dialog")
+            if self.card:                       # as tall as it is: all of it on 80x24
+                dlg.styles.width, dlg.styles.max_width = 78, "100%"
+                dlg.styles.height, dlg.styles.max_height = "auto", "100%"
+            elif self.view is not None:
                 # a list wants the width: the shared #dialog.wide rule is 90 cells
-                dlg = self.query_one("#dialog")
                 dlg.styles.width, dlg.styles.max_width = "90%", 110
 
         def action_close(self) -> None:
@@ -5294,7 +5474,7 @@ def build_tui(base: str, token: str, **kw):
             self.dismiss(None)
 
     class BrainDump(ModalScreen):
-        """/orchestration's second step: a multi-line brain-dump for a project."""
+        """/plan's second step: a multi-line brain-dump for a project."""
 
         BINDINGS = [Binding("escape", "cancel", show=False),
                     Binding("ctrl+s,ctrl+enter", "send", show=False, priority=True),
@@ -5733,8 +5913,8 @@ def build_tui(base: str, token: str, **kw):
             if cramped != app.cramped:
                 app.cramped = cramped
                 if cramped:
-                    app.notify(f"too small for {len(chats)} panels at this size: showing "
-                               "panel %d alone (enlarge the window, or ctrl+w closes one)"
+                    app.notify(f"too small for {len(chats)} tiles at this size: showing "
+                               "tile %d alone (enlarge the window, or ctrl+w closes one)"
                                % app.focus_no, severity="warning")
             alone = not multi or app.zoomed or cramped
             for chat in chats:
@@ -6035,7 +6215,7 @@ def build_tui(base: str, token: str, **kw):
                         + (f"[$warning]{need} need you[/]" if need else
                            "[$text-muted]nothing needs you[/]"))
                 foot = ("[$primary]↑↓[/] move   [$primary]→ ←[/] into / out of its agents   "
-                        "[$primary]enter[/] open   [$primary]p[/] open in a new panel   "
+                        "[$primary]enter[/] open   [$primary]p[/] open in a new tile   "
                         "[$primary]esc[/] back   "
                         "[$primary]r[/] refresh   [$success]■[/] where you were")
             else:
@@ -6044,7 +6224,7 @@ def build_tui(base: str, token: str, **kw):
                         f"[b]{self.group_by}[/]")
                 foot = (f"[$primary]tab[/] group by {'time' if self.group_by == 'project' else 'project'}"
                         "   [$primary]↑↓[/] move   [$primary]→ ←[/] into / out of its agents   "
-                        "[$primary]enter[/] open   [$primary]p[/] new panel   "
+                        "[$primary]enter[/] open   [$primary]p[/] new tile   "
                         + ("[$primary]esc[/] back to active" if self.from_active else
                            "[$primary]←[/] active   [$primary]esc[/] back"))
             if self.error:
@@ -6070,7 +6250,7 @@ def build_tui(base: str, token: str, **kw):
                 if self.mode == "active":
                     if not any(r.kind == "root" for r in rows):
                         rows.append(AgentRow("[$text-muted]nothing is running and nothing "
-                                             "needs you — /orchestration starts a team[/]",
+                                             "needs you — /plan starts a team[/]",
                                              "section"))
                     n = self.total_finished
                     rows.append(AgentRow(f"  Finished  [$text-muted]{'' if n is None else n}  "
@@ -6356,8 +6536,8 @@ def build_tui(base: str, token: str, **kw):
             err = self.feed.error if self.feed is not None else None
             self.border_title = f"{self.kind} · " + ("live" if not err else "not updating")
             narrow = (self.size.width or 38) < 36
-            self.border_subtitle = ("enter · p panel · esc" if narrow
-                                    else "enter open · p panel · esc close")
+            self.border_subtitle = ("enter · p tile · esc" if narrow
+                                    else "enter open · p tile · esc close")
 
         def note(self, text: str) -> None:
             """A line under the list (a refusal), gone after a few seconds."""
@@ -6692,8 +6872,8 @@ def build_tui(base: str, token: str, **kw):
     # /security (alias /review): the web app's Security area in eight tabs. The
     # queue is Review.jsx's (egress hosts waiting, git commit/remote requests
     # pending in every project, service and package requests, unacknowledged
-    # alerts, which carry the diff-gate flags); Network is each project's allow
-    # and deny lists over its profile's baseline with its egress feed; Logs is
+    # alerts, which carry the diff-gate flags); Network is each project's profile,
+    # whose allow and deny lists it shares, with its egress feed; Logs is
     # the whole security-event log; Secrets is SecretsPanel.jsx's list, names
     # and bound hosts only; Persistent is every box's non-OS process tree with
     # guest-reported vs host-verified bytes, and the approved services;
@@ -6977,6 +7157,19 @@ def build_tui(base: str, token: str, **kw):
             return "no project (shared box)"
         return "image builds (fixed policy)" if slug == IMAGE_BUILD else str(slug)
 
+    def _agent_said(r: dict) -> str:
+        """Why an agent asks, in its own short words (backend/reqsummary.py), escaped and
+        on one line; "" on a decided row or when it gave none."""
+        if r.get("status", "pending") not in ("pending", "fetched"):
+            return ""
+        return _esc(" ".join(str(r.get("agent_summary") or "").split()))
+
+    def _shared_by(prof: dict) -> str:
+        """Who a change to a profile's lists reaches: every project on it, by name."""
+        users = [str(x) for x in _jlist(prof.get("projects"))]
+        more = f" and {len(users) - 6} more" if len(users) > 6 else ""
+        return "every project on it" + (f" ({', '.join(users[:6])}{more})" if users else "")
+
     def _pkg_card(r: dict) -> str:
         """The server's one-line card ("installs into `dev` — used by: a, b"),
         or the same built from the row when an older server sends none."""
@@ -7002,7 +7195,7 @@ def build_tui(base: str, token: str, **kw):
         head = f"[$accent b]⌂ {_esc(slug)}[/]"
         if "project_allow" in p or "profile" in p:
             prof = p.get("profile") or {}
-            allow, deny = _jlist(p.get("project_allow")), _jlist(p.get("project_deny"))
+            allow, deny = _jlist(p.get("effective_allow")), _jlist(p.get("effective_deny"))
             off = f" {RED} network off [/]" if prof.get("network_off") else ""
             return (f"{head} [$text-muted]profile[/] [b]{_esc(prof.get('name') or '?')}[/]{off} "
                     f"[$text-muted]({_esc(prof.get('default') or '?')} by default) ·[/] "
@@ -7109,14 +7302,14 @@ def build_tui(base: str, token: str, **kw):
              "profile": _row_profile}
 
     class SecurityPage(Page):
-        """Tabs: Queue · Network · Logs · Secrets · Persistent · Profiles. tab / →
+        """Tabs: Waiting · Network · Logs · Secrets · Persistent · Profiles. tab / →
         next, ← previous, 1-8 jump, ↑↓ select (detail below), esc back. Plain
         keys only (Terminal.app: no shift+arrows)."""
 
         NAME = "security"
         TITLE = "Security"
         TABS = SECURITY_TABS
-        LABELS = {"queue": "Queue", "network": "Network", "logs": "Logs",
+        LABELS = {"queue": "Waiting", "network": "Network", "logs": "Logs",
                   "secrets": "Secrets", "persistent": "Persistent", "profiles": "Profiles",
                   "rules": "Rules", "calls": "Calls"}
         EMPTY = {"queue": "nothing waits on you", "network": "no egress traffic yet",
@@ -7128,9 +7321,9 @@ def build_tui(base: str, token: str, **kw):
         COUNTED = ("queue", "secrets")    # tabs whose count shows in the header
         FOOT = {"queue": "[$primary]y[/] approve  [$primary]n[/] deny  "
                          "[$primary]a[/] acknowledge",
-                "network": "[$primary]p[/] project  [$primary]y[/] allow host  "
-                           "[$primary]n[/] deny host  [$primary]e[/] edit allow/deny  "
-                           "[$primary]u[/] promote to profile",
+                "network": "[$primary]p[/] project  [$primary]y[/] always allow  "
+                           "[$primary]h[/] allow 1 h  [$primary]n[/] deny  "
+                           "[$primary]e[/] edit the lists",
                 "logs": "[$primary]f[/] filter kind  [$primary]a[/] acknowledge",
                 "secrets": "[$primary]a[/] add  [$primary]h[/] hosts  "
                            "[$primary]v[/] new value  [$primary]d[/] delete",
@@ -7183,13 +7376,12 @@ def build_tui(base: str, token: str, **kw):
             Binding("a", "a", show=False),
             Binding("p", "project", show=False),
             Binding("f", "filter", show=False),
-            Binding("h", "hosts", show=False),
+            Binding("h", "hosts", show=False),         # allow 1 h; Secrets: a secret's hosts
             Binding("v", "rotate", show=False),
             Binding("d", "delete", show=False),
             Binding("s", "stop", show=False),
             Binding("e", "edit", show=False),
             Binding("b", "build", show=False),
-            Binding("u", "promote", show=False),
             Binding("l", "logs", show=False),
             Binding("o", "chat_open", show=False),      # Queue: the run's chat
             Binding("x", "stop_agent", show=False),     # Queue: stop the agent
@@ -7201,8 +7393,7 @@ def build_tui(base: str, token: str, **kw):
         def __init__(self, args=(), project: str | None = None,
                      conversation: int | None = None) -> None:
             super().__init__(args)
-            tab = self.args[0].lower() if self.args else self.TABS[0]
-            self.tab = tab if tab in self.TABS else self.TABS[0]
+            self.tab = self._tab_of(self.args)
             self.project = project            # Network's filter; None = all projects
             self.conversation = conversation  # the chat /security was opened from (Calls' c)
             self.calls_only = False           # Calls: only that conversation's calls
@@ -7241,9 +7432,14 @@ def build_tui(base: str, token: str, **kw):
         def set_args(self, args) -> None:
             """/security calls while it is showing: switch to that tab."""
             super().set_args(args)
-            tab = self.args[0].lower() if self.args else self.TABS[0]
-            self.run_worker(self.switch_to(self.TABS.index(tab) if tab in self.TABS else 0),
+            self.run_worker(self.switch_to(self.TABS.index(self._tab_of(self.args))),
                             group="sec-switch")
+
+        @classmethod
+        def _tab_of(cls, args) -> str:
+            """The tab an argument names, by its id or its label; the first for no such tab."""
+            word = args[0].lower() if args else ""
+            return next((t for t in cls.TABS if word in (t, cls.LABELS[t].lower())), cls.TABS[0])
 
         def page_shown(self) -> None:
             if self.shown_count > 1 and not self.locked:    # back from another page
@@ -7660,9 +7856,9 @@ def build_tui(base: str, token: str, **kw):
 
         @staticmethod
         def network_entries(policies: dict, events, general: str | None) -> list[dict]:
-            """Grouped by project: each project's policy row (its own allow and
-            deny lists over the profile baseline), then its traffic, newest
-            first; unattributed traffic last, under `general`."""
+            """Grouped by project: each project's policy row (its profile and the
+            lists it shares), then its traffic, newest first; unattributed
+            traffic last, under `general`."""
             by: dict[str, list[dict]] = {}
             for e in events:
                 by.setdefault(e.get("project_slug") or general or "", []).append(e)
@@ -7881,6 +8077,8 @@ def build_tui(base: str, token: str, **kw):
         def row_markup(e: dict, all_projects: bool = True, compact: bool = False) -> str:
             r, ts = e["raw"], row_ts(e.get("ts"))
             t = e["type"]
+            said = _agent_said(r)
+            said = f" [$text-muted]— {said}[/]" if said else ""
             if t == "call":
                 return calls_row(e, compact)
             if t == "rule":
@@ -7903,14 +8101,14 @@ def build_tui(base: str, token: str, **kw):
                 return (f"[$warning b]PR  [/] [$text-muted]{ts}[/] "
                         f"{_esc(pl.get('branch') or '?')} → main "
                         f"[$text-muted]· {n} agent{'s' if n != 1 else ''} · {files} files "
-                        f"in {_esc(r.get('project_slug') or '?')}[/]{err}")
+                        f"in {_esc(r.get('project_slug') or '?')}[/]{err}{said}")
             if t == "git":
                 what = ("connect remote " + str(r.get("message") or "")
                         if r.get("kind") == "remote"
                         else "commit “" + _short(r.get("message") or "", 60) + "”")
                 err = " [$error]failed last time[/]" if r.get("error") else ""
                 return (f"[$warning b]GIT [/] [$text-muted]{ts}[/] {_esc(what)} "
-                        f"[$text-muted]in {_esc(r.get('project_slug') or '?')}[/]{err}")
+                        f"[$text-muted]in {_esc(r.get('project_slug') or '?')}[/]{err}{said}")
             if t in ("alert", "log"):
                 sev = r.get("severity") or "info"
                 col = _SEV_COL.get(sev, "$text-muted")
@@ -7941,13 +8139,21 @@ def build_tui(base: str, token: str, **kw):
             if t == "runev":
                 return SecurityPage._row_runev(e, compact)
             if t in _ROWS:
-                return _ROWS[t](e)
+                return _ROWS[t](e) + said
             hosts = r.get("hosts") or []
             bound = (f"[$text-muted]→ {_esc(', '.join(hosts))}[/]" if hosts
                      else "[$warning]no web host bound — unusable[/]")
             return f"[b]{_esc(r.get('name') or '?')}[/]  {bound}"
 
         def detail_markup(self, e: dict | None) -> str:
+            text = self._detail(e)
+            said = _agent_said(e["raw"]) if e is not None else ""
+            if not said:
+                return text
+            keys, _, rest = text.partition("\n")        # under the keys, over the facts
+            return f"{keys}\n\n[$text-muted]the agent says:[/] {said}\n{rest.lstrip()}"
+
+        def _detail(self, e: dict | None) -> str:
             if e is None:
                 return ""
             r, t = e["raw"], e["type"]
@@ -7955,7 +8161,12 @@ def build_tui(base: str, token: str, **kw):
             if fn is not None:
                 return fn(e)
             if t == "egress":
-                lines = ["[$primary]y[/] allow this host   [$primary]n[/] reject", "",
+                no = r.get("refused")
+                lines = ["[$primary]n[/] reject" if no else
+                         "[$primary]y[/] always allow (every project on its profile)   "
+                         "[$primary]h[/] allow 1 h (this project only)   "
+                         "[$primary]n[/] reject", "",
+                         *([f"[$warning]cannot be allowed: {_esc(no)}[/]"] if no else []),
                          f"[b]{_esc(r.get('host') or '?')}[/]  asked by "
                          f"{_esc(r.get('project_slug') or 'general')}",
                          f"[$text-muted]{r.get('hit_count') or 0}× · first "
@@ -8187,20 +8398,22 @@ def build_tui(base: str, token: str, **kw):
             def ls(v):
                 v = _jlist(v)
                 return _esc(", ".join(v)) if v else "[$text-muted]none[/]"
+            own = _jlist(p.get("project_allow")), _jlist(p.get("project_deny"))
             return "\n".join([
-                "[$primary]e[/] edit this project's allow and deny lists   [$primary]u[/] "
-                "promote one of its hosts into a profile", "",
+                f"[$primary]e[/] edit the lists of [b]{_esc(prof.get('name') or '?')}[/], which "
+                f"{_esc(_shared_by(base))} shares", "",
                 f"[b]⌂ {_esc(slug)}[/]  profile [b]{_esc(prof.get('name') or '?')}[/] "
                 f"[$text-muted](default: {_esc(prof.get('default') or '?')}; deny beats "
                 "allow)[/]"
                 + (f"  {RED} network off: nothing leaves [/]" if prof.get("network_off")
                    else ""),
-                f"[$success]project allow:[/] {ls(p.get('project_allow'))}",
-                f"[$error]project deny:[/]  {ls(p.get('project_deny'))}",
-                f"[$text-muted]profile baseline allow:[/] {ls(base.get('allow_hosts'))}",
-                f"[$text-muted]profile baseline deny:[/]  {ls(base.get('deny_hosts'))}",
-                f"effective allow: {ls(p.get('effective_allow'))}",
-                f"effective deny:  {ls(p.get('effective_deny'))}"])
+                f"[$success]always allow:[/] {ls(base.get('allow_hosts'))}",
+                f"[$error]always deny:[/]  {ls(base.get('deny_hosts'))}",
+                # entries from before the lists moved to the profile (egress.py
+                # migrate_project_lists moves them each time the server starts)
+                *([f"[$text-muted]only {_esc(slug)}, until the server next starts and moves "
+                   f"them onto the profile:[/] allow {ls(own[0])} · deny {ls(own[1])}"]
+                  if any(own) else [])])
 
         def _detail_group(self, e) -> str:
             return ""
@@ -8382,6 +8595,10 @@ def build_tui(base: str, token: str, **kw):
                     return "[$primary]y[/] approve  [$primary]n[/] drop"
                 if e is not None and e["type"] == "page":
                     return "[$primary]y[/] publish  [$primary]n[/] reject"
+                if e is not None and e["type"] == "egress":
+                    return ("[$primary]n[/] reject" if e["raw"].get("refused") else
+                            "[$primary]y[/] always allow  [$primary]h[/] allow 1 h  "
+                            "[$primary]n[/] reject")
                 if e is not None:
                     return "[$primary]y[/] approve  [$primary]n[/] deny"
             return self.FOOT[self.tab]
@@ -8527,8 +8744,8 @@ def build_tui(base: str, token: str, **kw):
                         f"[b]{_esc((pol.get('profile') or {}).get('name') or '?')}[/]"
             elif not self.project and pol and "profile" in pol:
                 prof = pol.get("profile") or {}
-                line += ("  [$text-muted]grouped by project: each project's own allow and "
-                         "deny lists over its profile's baseline[/]\n[$text-muted]traffic "
+                line += ("  [$text-muted]grouped by project; the allow and deny lists are "
+                         "its profile's, shared by every project on it[/]\n[$text-muted]traffic "
                          "with no project (the shared box outside a turn) follows[/] "
                          f"[b]{_esc(prof.get('name') or '?')}[/] [$text-muted]("
                          f"{_esc(prof.get('default') or '?')} by default); allowing it "
@@ -8540,8 +8757,8 @@ def build_tui(base: str, token: str, **kw):
                          f"{len(_jlist(pol.get('effective_allow')))} allowed, "
                          f"{len(_jlist(pol.get('effective_deny')))} denied in effect[/]")
             elif not self.project:
-                line += ("  [$text-muted]grouped by project: each project's own allow and "
-                         "deny lists over its profile's baseline[/]")
+                line += ("  [$text-muted]grouped by project; the allow and deny lists are "
+                         "its profile's, shared by every project on it[/]")
                 if pol:
                     eff = pol.get("effective") or []
                     line += (f"\n[$text-muted]general baseline[/] [b]"
@@ -8566,7 +8783,7 @@ def build_tui(base: str, token: str, **kw):
                 line += (f"\n[$text-muted]last 24h:[/] [$success]{summ.get('allowed', 0)} "
                          f"allowed[/] [$text-muted]·[/] [$error]{summ.get('denied', 0)} "
                          f"denied[/] [$text-muted]·[/] [$warning]{summ.get('waiting', 0)} "
-                         "waiting[/] [$text-muted](distinct hosts; verdicts in Queue)[/]")
+                         "waiting[/] [$text-muted](distinct hosts)[/]")
             return line
 
         def on_resize(self, event) -> None:
@@ -8717,10 +8934,6 @@ def build_tui(base: str, token: str, **kw):
             elif self.tab == "network":
                 self._act(self._net_host(False))
 
-        def action_promote(self) -> None:
-            if self.tab == "network":
-                self._act(self._promote())
-
         def action_a(self) -> None:
             if self.tab in ("queue", "logs"):
                 self._act(self._ack())
@@ -8810,6 +9023,12 @@ def build_tui(base: str, token: str, **kw):
         def action_hosts(self) -> None:
             if self.tab == "secrets":
                 self._act(self._edit_hosts())
+            elif self.tab == "queue":
+                e = self.selected()
+                if e is not None and e["type"] == "egress":
+                    self._act(self._decide_host(e["raw"], "once"))
+            elif self.tab == "network":
+                self._act(self._net_once())
 
         def action_rotate(self) -> None:
             if self.tab == "secrets":
@@ -8840,8 +9059,9 @@ def build_tui(base: str, token: str, **kw):
                     ok = False
                 else:
                     self.last = r if isinstance(r, dict) else {}
-                    into = (f" (added to {r['added_to']})"
-                            if isinstance(r, dict) and r.get("added_to") else "")
+                    # an approved host: the answer names the profile whose list it is on now
+                    into = (f" for every project on {r['profile']}" if isinstance(r, dict)
+                            and r.get("added_to") and isinstance(r.get("profile"), str) else "")
                     self.status = f"[$success]{_esc(done + into)}[/]"
                     ok = True
             await self.load(self.tab, draw=False)
@@ -8898,37 +9118,7 @@ def build_tui(base: str, token: str, **kw):
                 return
             r = e["raw"]
             if e["type"] == "egress":
-                host, proj = r.get("host") or "?", r.get("project_slug") or "general"
-                body = None
-                if yes and (r.get("project_slug") or self.GENERAL) == self.GENERAL:
-                    # unattributed (the shared box, no turn): an approval writes a
-                    # project's own list, so the operator names the project
-                    slug = await self._pick_slug(
-                        f"{host} came from the shared box with no project: allow it for")
-                    if slug is None:
-                        return
-                    body, proj = {"project": slug}, slug
-                seen = (f"Asked {r.get('hit_count') or 0}× (first {full_ts(r.get('first_seen')) or '?'},"
-                        f" last {full_ts(r.get('last_seen')) or '?'}).")
-                review = (f" Reviewer: {r.get('triage_verdict')}"
-                          f"{' — ' + r['triage_reason'] if r.get('triage_reason') else ''}."
-                          if r.get("triage_verdict") else "")
-                if yes:
-                    q = f"Allow {host} for {proj}?"
-                    detail = (f"Adds exactly '{host}' to {proj}'s own allow list (its "
-                              "profile's baseline is unchanged; a deny on either still "
-                              f"wins). {proj}'s boxes may then reach {host} through the "
-                              f"proxy, any method and path. {seen}{review}")
-                else:
-                    q = f"Reject {host} for {proj}?"
-                    detail = (f"Nothing is added to any allowlist; {host} stays blocked. If "
-                              f"the guest asks for it again it re-queues. {seen}{review}")
-                verb = "approve" if yes else "reject"
-                if await self._confirm(q, detail):
-                    await self._send("POST", f"/api/egress/pending/{r.get('id')}/{verb}",
-                                     f"{'allowed' if yes else 'rejected'} {host}"
-                                     + (f" for {proj}" if body else ""),
-                                     **({"json": body} if body else {}))
+                await self._decide_host(r, "always" if yes else "reject")
                 return
             slug, rid = r.get("project_slug") or "?", r.get("id")
             remote = r.get("kind") == "remote"
@@ -8969,6 +9159,91 @@ def build_tui(base: str, token: str, **kw):
             if await self._confirm(q, detail):
                 await self._send("POST", f"/api/projects/{slug}/git/requests/{rid}/{verb}",
                                  f"{'approved' if yes else 'rejected'} request #{rid}")
+
+        async def _decide_host(self, r: dict, verb: str) -> None:
+            """A host a box asked for, answered: "always" puts it on the PROFILE's allow
+            list (backend/egress.py approve_host: every project on the profile gets it),
+            "once" lets it through for this one project for an hour and writes no list,
+            "reject" leaves it blocked."""
+            host, proj = r.get("host") or "?", r.get("project_slug") or self.GENERAL
+            if verb != "reject" and r.get("refused"):
+                self._fail(f"{host} cannot be allowed: {r['refused']}")
+                return
+            body = {}
+            if verb != "reject" and proj == self.GENERAL:
+                # unattributed (the shared box, no turn): the operator names the project
+                proj = await self._pick_slug(
+                    f"{host} came from the shared box with no project: allow it for")
+                if proj is None:
+                    return
+                body["project"] = proj
+            seen = (f"Asked {r.get('hit_count') or 0}× (first {full_ts(r.get('first_seen')) or '?'},"
+                    f" last {full_ts(r.get('last_seen')) or '?'}).")
+            if r.get("triage_verdict"):
+                seen += (f" Reviewer: {r['triage_verdict']}"
+                         f"{' — ' + r['triage_reason'] if r.get('triage_reason') else ''}.")
+            if verb == "reject":
+                q = f"Reject {host} for {_slug_says(proj)}?"
+                detail = (f"No list changes; {host} stays blocked. If a box asks for it again "
+                          f"it comes back here. {seen}")
+            elif verb == "once":
+                body["once"] = True
+                q = f"Allow {host} for {proj} for 1 hour?"
+                detail = (f"Only {proj}, and no list changes. After the hour it is blocked "
+                          f"again, and comes back here if a box asks for it. {seen}")
+            else:
+                prof = await self._profile_of(proj)
+                if prof is None:
+                    return
+                q, detail = self._allow_words(host, proj, prof)
+                detail += f" For {proj} alone, for an hour: h. {seen}"
+            if not await self._confirm(q, detail):
+                return
+            done = {"always": f"allowed {host}", "reject": f"rejected {host}",
+                    "once": f"allowed {host} for {proj} for 1 hour"}[verb]
+            await self._send("POST", f"/api/egress/pending/{r.get('id')}/"
+                             + ("reject" if verb == "reject" else "approve"), done,
+                             **({"json": body} if body else {}))
+
+        async def _profile_of(self, slug: str) -> dict | None:
+            """The security profile `slug` runs under, read now: a row of /api/profiles
+            (its lists and the projects on it), or the id and name the policy route gives
+            when that has none. Traffic with no project runs under the default profile.
+            None (and the reason in the head) when the server does not say."""
+            try:
+                with contextlib.suppress(CliError):
+                    self.profiles = ((await self.app.api("GET", "/api/profiles") or {})
+                                     .get("profiles") or [])
+                prof = next((p for p in self.profiles
+                             if (p.get("is_default") if slug == self.GENERAL
+                                 else slug in _jlist(p.get("projects")))), None)
+                if prof is None:
+                    own = (await self.app.api("GET", f"/api/egress/policy/{slug}")
+                           or {}).get("profile") or {}
+                    prof = next((p for p in self.profiles if p.get("id") == own.get("id")), own)
+            except CliError as e:
+                self._fail(str(e))
+                return None
+            return prof
+
+        @staticmethod
+        def _allow_words(host: str, slug: str, prof: dict) -> tuple[str, str]:
+            """(question, detail) for "always allow": what is written, and who gets it."""
+            name = prof.get("name") or "its profile"
+            return (f"Always allow {host} on {slug}'s profile, {name}?",
+                    f"Adds '{host}' to the allow list of the profile {name}, so "
+                    f"{_shared_by(prof)} may reach it through the proxy, any method and path, "
+                    "until you take it off (Network, e). A deny for the same host still wins."
+                    + (" This profile has the network off, so nothing leaves until that changes."
+                       if prof.get("network_off") else ""))
+
+        async def _save_lists(self, prof: dict, done: str, **lists) -> bool:
+            """PUT a profile's allow_hosts / deny_hosts; what is not named keeps its value
+            (the route refuses a body without these two, profiles.validate)."""
+            return await self._send(
+                "PUT", f"/api/profiles/{prof.get('id')}", done,
+                json={**lists, "service_placement": prof.get("service_placement"),
+                      "box_runtime": prof.get("box_runtime")})
 
         # -- the run cards' actions (backend/secactions.py) --------------------------------
 
@@ -9087,7 +9362,7 @@ def build_tui(base: str, token: str, **kw):
             mode = await self.app.pick(
                 f"Mute {ev.get('kind')}", [("badge", "Badge only", "counts here, never pings"),
                                            ("record", "Record only",
-                                            "filed in the log, out of the Queue")], "record")
+                                            "filed in the log, no longer waiting")], "record")
             if mode:
                 await self._send("PUT", "/api/notifications/settings",
                                  f"{ev.get('kind')}: {mode} only from now on",
@@ -9163,7 +9438,7 @@ def build_tui(base: str, token: str, **kw):
                 self.status = f"[$error]{_esc(str(e))}[/]"
                 self.render_chrome()
                 return
-            rows = [("*", "all projects", "the general baseline policy")] + [
+            rows = [("*", "all projects", "every project's traffic")] + [
                 (p["slug"], p.get("name") or p["slug"], p["slug"]) for p in ps if p.get("slug")]
             v = await self.app.push_screen_wait(Picker("Network: which project", rows,
                                                        self.project or "*"))
@@ -9499,28 +9774,36 @@ def build_tui(base: str, token: str, **kw):
             if e is None:
                 return
             slug, p = e["raw"]["slug"], e["raw"].get("policy") or {}
-            if not ("project_allow" in p or "profile" in p):
-                self._fail("this server has no per-project allow/deny lists yet")
+            prof = await self._profile_of(slug)
+            if prof is None:
                 return
+            name = prof.get("name") or "?"
+            if "allow_hosts" not in prof:
+                self._fail(f"could not read the lists of {slug}'s profile")
+                return
+            # entries still on the project itself (from before the lists moved to the
+            # profile) are edited with the rest and end up where the server keeps them
+            own = _jlist(p.get("project_allow")), _jlist(p.get("project_deny"))
             allow = await self.app.push_screen_wait(Ask(
-                f"{slug}: hosts to ALLOW, comma-separated",
-                value=", ".join(_jlist(p.get("project_allow")))))
+                f"Profile {name}: hosts to ALLOW, comma-separated",
+                value=", ".join(sorted({*own[0], *_jlist(prof.get("allow_hosts"))}))))
             if allow is None:
                 return
             deny = await self.app.push_screen_wait(Ask(
-                f"{slug}: hosts to DENY, comma-separated (deny beats allow)",
-                value=", ".join(_jlist(p.get("project_deny")))))
+                f"Profile {name}: hosts to DENY, comma-separated (deny beats allow)",
+                value=", ".join(sorted({*own[1], *_jlist(prof.get("deny_hosts"))}))))
             if deny is None:
                 return
             al, dn = self._hosts(allow), self._hosts(deny)
-            prof = (p.get("profile") or {}).get("name") or "its profile"
             if await self._confirm(
-                    f"Save {slug}'s egress lists?",
-                    f"{slug} only: allow {', '.join(al) or 'nothing extra'}; deny "
-                    f"{', '.join(dn) or 'nothing extra'}. {prof}'s baseline is unchanged; "
-                    "deny beats allow."):
-                await self._send("PUT", f"/api/egress/policy/{slug}", f"saved {slug}'s lists",
-                                 json={"allow": al, "deny": dn})
+                    f"Save the lists of the profile {name}?",
+                    f"Allow {', '.join(al) or 'nothing'}; deny {', '.join(dn) or 'nothing'}. "
+                    f"They hold for {_shared_by(prof)}. Deny beats allow."):
+                if await self._save_lists(prof, f"saved the lists of {name}",
+                                          allow_hosts=al, deny_hosts=dn) and any(own):
+                    await self._send("PUT", f"/api/egress/policy/{slug}",
+                                     f"saved the lists of {name}",
+                                     json={"allow": [], "deny": []})
 
         async def _pick_slug(self, title: str) -> str | None:
             """A project, picked from /api/projects (never the image-build
@@ -9537,97 +9820,73 @@ def build_tui(base: str, token: str, **kw):
                 return None
             return await self.app.push_screen_wait(Picker(title, rows))
 
-        def _policy_of(self, slug: str) -> dict:
-            e = next((x for x in self.entries["network"] if x["type"] == "policy"
-                      and x["raw"]["slug"] == slug), None)
-            return (e["raw"].get("policy") or {}) if e else {}
-
-        async def _net_host(self, allow: bool) -> None:
-            """y / n on a traffic row: put its host on the project's OWN allow
-            (POST /api/egress/allow) or deny list (PUT the policy's deny)."""
+        def _net_row(self) -> tuple[str, str] | None:
+            """(host, project) of the traffic row picked, or None."""
             e = self.selected()
-            if e is None or e["type"] != "net":
-                return
-            r = e["raw"]
-            host, slug = r.get("host") or "", r.get("project_slug") or self.GENERAL
-            if not host:
-                return
+            if e is None or e["type"] != "net" or not e["raw"].get("host"):
+                return None
+            slug = e["raw"].get("project_slug") or self.GENERAL
             if slug == IMAGE_BUILD:
                 self._fail("image builds have a fixed policy: the registries only")
+                return None
+            return e["raw"]["host"], slug
+
+        async def _net_host(self, allow: bool) -> None:
+            """y / n on a traffic row: put its host on the allow list (POST
+            /api/egress/allow) or the deny list (PUT the profile) of the project's
+            PROFILE. A deny on the project alone would not last: the server moves the
+            projects' own entries onto their profile each time it starts."""
+            row = self._net_row()
+            if row is None:
                 return
-            if slug == self.GENERAL:
-                slug = await self._pick_slug(
-                    f"{host} came with no project: {'allow' if allow else 'deny'} it for")
+            host, slug = row
+            if allow and slug == self.GENERAL:
+                slug = await self._pick_slug(f"{host} came with no project: allow it for")
                 if slug is None:
                     return
+            prof = await self._profile_of(slug)
+            if prof is None:
+                return
             if allow:
-                if await self._confirm(
-                        f"Allow {host} for {slug}?",
-                        f"Adds exactly '{host}' to {slug}'s own allow list. Its profile's "
-                        "baseline is unchanged, and a deny on either list still wins."):
+                if await self._confirm(*self._allow_words(host, slug, prof)):
                     await self._send("POST", "/api/egress/allow", f"allowed {host}",
                                      json={"project": slug, "host": host})
                 return
-            pol = self._policy_of(slug)
-            if not pol:
-                try:
-                    pol = await self.app.api("GET", f"/api/egress/policy/{slug}") or {}
-                except CliError as err:
-                    self._fail(str(err))
-                    return
-            deny = _jlist(pol.get("project_deny"))
+            name = prof.get("name") or "?"
+            if "deny_hosts" not in prof:
+                self._fail(f"could not read the lists of the profile {name}")
+                return
+            deny = _jlist(prof.get("deny_hosts"))
             if host in deny:
-                self._fail(f"{host} is already on {slug}'s deny list")
+                self._fail(f"{host} is already on the deny list of the profile {name}")
                 return
             if await self._confirm(
-                    f"Deny {host} for {slug}?",
-                    f"Adds '{host}' to {slug}'s own deny list (deny beats allow, the "
-                    "profile's lists included). Its other lists are unchanged."):
-                await self._send("PUT", f"/api/egress/policy/{slug}", f"denied {host}",
-                                 json={"deny": deny + [host]})
+                    f"Deny {host} on the profile {name}?",
+                    f"Adds '{host}' to its deny list, so {_shared_by(prof)} is refused it, "
+                    "also where an allow list has it (deny beats allow). e takes it off "
+                    "again."):
+                await self._save_lists(prof, f"denied {host} for every project on {name}",
+                                       deny_hosts=sorted({*deny, host}))
 
-        async def _promote(self) -> None:
-            """u on a project's policy row: move one host from its own list onto a
-            profile's list of the same kind (POST .../promote)."""
-            e = self.selected()
-            if e is None or e["type"] != "policy":
+        async def _net_once(self) -> None:
+            """h on a traffic row: the hour is an answer to a waiting request, so find
+            the one for this host (the route takes no other)."""
+            row = self._net_row()
+            if row is None:
                 return
-            slug, p = e["raw"]["slug"], e["raw"].get("policy") or {}
-            rows = ([(f"allow\t{h}", h, "on its allow list")
-                     for h in _jlist(p.get("project_allow"))]
-                    + [(f"deny\t{h}", h, "on its deny list")
-                       for h in _jlist(p.get("project_deny"))])
-            if not rows:
-                self._fail(f"{slug} has no host of its own to promote")
+            host, slug = row
+            try:
+                rows = (await self.app.api("GET", "/api/egress/pending") or {}).get("pending")
+            except CliError as e:
+                self._fail(str(e))
                 return
-            pick = await self.app.push_screen_wait(Picker(
-                f"{slug}: which host goes up to a profile", rows))
-            if pick is None:
+            r = next((x for x in rows or [] if x.get("host") == host
+                      and (x.get("project_slug") or self.GENERAL) == slug), None)
+            if r is None:
+                self._fail(f"{host} is not waiting for you, so there is nothing to let "
+                           "through for an hour; y always allows it")
                 return
-            which, host = pick.split("\t", 1)
-            own = p.get("profile") or {}
-            prows = [("own", f"{own.get('name') or '?'} (its own profile)",
-                      "every project on it gets the host")]
-            prows += [(str(x.get("id")), x.get("name") or "?",
-                       f"{len(_jlist(x.get('projects')))} project(s)")
-                      for x in self.profiles if x.get("id") != own.get("id")]
-            pid = await self.app.push_screen_wait(Picker(f"Promote {host} into", prows))
-            if pid is None:
-                return
-            target = next((x for x in self.profiles if str(x.get("id")) == pid), None)
-            name = own.get("name") if pid == "own" else (target or {}).get("name") or pid
-            users = ", ".join(_jlist((target or next(
-                (x for x in self.profiles if x.get("id") == own.get("id")), {})
-            ).get("projects"))) or "no other project"
-            if await self._confirm(
-                    f"Promote {host} to {name}'s {which} list?",
-                    f"Moves '{host}' off {slug}'s own {which} list onto profile {name}'s: "
-                    f"every project on {name} ({users}) is then under it. A profile "
-                    "change; it is logged as profile_changed."):
-                await self._send("POST", f"/api/egress/policy/{slug}/promote",
-                                 f"promoted {host} to {name}",
-                                 json={"host": host, "list": which,
-                                       "profile_id": None if pid == "own" else int(pid)})
+            await self._decide_host(r, "once")
 
         def _profile(self) -> dict | None:
             e = self.selected()
@@ -9657,8 +9916,8 @@ def build_tui(base: str, token: str, **kw):
                     f"{p.get('default_verdict') or '?'}, box runtime {rt}"
                     + (" (less isolated than a VM)" if rt == "docker" else "")
                     + f", service placement {p.get('service_placement') or '?'}, secrets "
-                    f"{', '.join(_jlist(p.get('secrets'))) or 'none'}. Its own allow/deny "
-                    "lists stay."):
+                    f"{', '.join(_jlist(p.get('secrets'))) or 'none'}. Its allow and deny "
+                    f"lists are then {p.get('name')}'s too, not its old profile's."):
                 await self._send("PUT", f"/api/projects/{slug}/profile",
                                  f"{slug} now uses {p.get('name')}",
                                  json={"profile_id": p.get("id")})
@@ -10426,19 +10685,32 @@ def build_tui(base: str, token: str, **kw):
             await self.app.push_screen_wait(View(f"Build log · {name}", f"{head}\n\n{body}"))
 
     class Palette(Provider):
-        """Every slash command in ctrl+p."""
+        """ctrl+p: the core commands, and once something is typed every one, by any of
+        its names or what it does. The only provider: Textual's own entries (Theme, Quit,
+        Keys, Screenshot) are /themes, /exit, /help and /screenshot here."""
 
         async def discover(self):
             for name, cmd in self.app.unique_commands():
-                yield DiscoveryHit(f"/{name}", self._runner(name), help=cmd.help)
+                if not cmd.hidden:
+                    yield DiscoveryHit(f"/{name}", self._runner(name),
+                                       help=f"{cmd.group} · {cmd.short}")
+            yield DiscoveryHit("/help all", self._runner("help all"),
+                               help="every other command and key")
 
         async def search(self, query: str):
             matcher = self.matcher(query)
-            for name, cmd in self.app.unique_commands():
-                score = matcher.match(f"/{name} {cmd.help}")
+            for own, cmd in self.app.unique_commands():
+                name, score = own, matcher.match(f"/{own} {cmd.short} {cmd.help}")
+                for alias in self.app.aliases_of(own):      # shown when it matches better
+                    s = matcher.match(f"/{alias}")
+                    if s > score:
+                        name, score = alias, s
+                typed = query.strip().lstrip("/").lower()
+                if typed in (own, *self.app.aliases_of(own)):
+                    name, score = typed, 1000.0             # typed in full: that one, first
                 if score > 0:
                     yield Hit(score, matcher.highlight(f"/{name}"), self._runner(name),
-                              help=cmd.help)
+                              help=cmd.short or cmd.help)
 
         def _runner(self, name: str):
             return lambda: self.app.dispatch(f"/{name}")
@@ -10459,7 +10731,7 @@ def build_tui(base: str, token: str, **kw):
 
     class Jav3App(App):
         TITLE = "CNTRL"
-        COMMANDS = App.COMMANDS | {Palette}
+        COMMANDS = {Palette}
         CSS = """
         Screen { background: $background; }
         #main { height: 1fr; }
@@ -10542,17 +10814,18 @@ def build_tui(base: str, token: str, **kw):
         #dump-foot { height: 1; margin-top: 1; }
         #dump-hint { width: 1fr; }
         """
+        # the ones with a description are on /help's card, beside Editor.KEYS
         BINDINGS = [
-            Binding("ctrl+x", "leader", "leader", show=False, priority=True),
+            Binding("ctrl+x", "leader", "more shortcuts", show=False, priority=True),
             Binding("ctrl+c", "ctrl_c", show=False, priority=True),
-            Binding("escape", "escape", show=False),
+            Binding("escape", "escape", "back · twice: stop", show=False),
             Binding("ctrl+n", "new", show=False, priority=True),
             # tiles: TextArea binds ctrl+w to delete-word-left, and this wins over it
             # (alt+backspace and ctrl+backspace still delete a word)
-            Binding("ctrl+t", "new_tile", show=False, priority=True),
+            Binding("ctrl+t", "new_tile", "new tile, ctrl+w closes", show=False, priority=True),
             Binding("ctrl+w", "close_tile", show=False, priority=True),
-            Binding("ctrl+b", "toggle_sidebar", show=False, priority=True),
-            Binding("ctrl+o", "toggle_tools", show=False, priority=True),
+            Binding("ctrl+b", "toggle_sidebar", "notifications", show=False, priority=True),
+            Binding("ctrl+o", "toggle_tools", "open the tool steps", show=False, priority=True),
             Binding("ctrl+g", "external_editor", show=False, priority=True),
             Binding("pageup", "scroll_log(-1)", show=False, priority=True),
             Binding("pagedown", "scroll_log(1)", show=False, priority=True),
@@ -11473,7 +11746,7 @@ def build_tui(base: str, token: str, **kw):
                         else f'Ask anything… "{self.example}"')
             if self.paged:
                 return "/ for a command · /work back to its chat"
-            tail = _esc("/page [args] [panel]")
+            tail = _esc("/page [args] [tile]")
             return (f"ask #{self.cid}… or {tail}" if self.cid
                     else f"ask a new chat… or {tail}")
 
@@ -11660,7 +11933,7 @@ def build_tui(base: str, token: str, **kw):
         def _status_right(self) -> list[tuple[str, str, int]]:
             """The right side: what waits for the operator and the key that goes there,
             unread counts (critical security alerts not yet seen get their own red one),
-            how many runs go on elsewhere, then the leader and palette keys. A narrow
+            how many runs go on elsewhere, then the ctrl+x menu and the palette. A narrow
             terminal keeps the numbers and gives up the keys first."""
             parts = []
             n, key = self.waiting()
@@ -11681,7 +11954,7 @@ def build_tui(base: str, token: str, **kw):
             if run:
                 parts += [(f"{run} running", f"[$accent]{run} running[/]", 1),
                           ("ctrl+x g", "[$text-muted]ctrl+x g[/]", 3)]
-            parts.append(("ctrl+x leader", "[$text-muted]ctrl+x leader[/]", 2))
+            parts.append(("ctrl+x more", "[$text-muted]ctrl+x more[/]", 2))
             parts.append(("ctrl+p commands", "[$text-muted]ctrl+p commands[/]", 3))
             return parts
 
@@ -11768,15 +12041,8 @@ def build_tui(base: str, token: str, **kw):
                 self._status_tall = self.leader
                 self.query_one("#status").styles.height = "auto" if self.leader else 1
             if self.leader:
-                keys = "  ".join(f"[$primary]{c.leader}[/] {name}"
-                                 for name, c in self.unique_commands() if c.leader)
-                tiles = ("  [$primary]←↑↓→[/] tile  [$primary]z[/] zoom"
-                         if len(self.chats) > 1 else "")
-                tabs = ("  [$primary]t[/] new tab  [$primary]w[/] close tab  "
-                        f"[$primary]1-9[/] tab  [$primary]{_esc('[ ]')}[/] prev/next")
-                self._set_status(left, f"[$warning b]ctrl+x[/]  {keys}  "
-                                       f"[$primary]b[/] notifications{tiles}{tabs}  "
-                                       "[$text-muted]· ctrl+t new tile · ctrl+w close[/]")
+                width = self.query_one("#status").size.width or max(20, self.size.width - 6)
+                self._set_status(left, "\n".join(leader_menu(self._leader_rows(), width)))
                 self._set_status(right, "")
                 return
             lm, rm = fit_row(self._status_parts(), self._status_right(), self._status_width(),
@@ -12892,8 +13158,8 @@ def build_tui(base: str, token: str, **kw):
                 return
             self._save_settings(perm_explained=True)
             await self.note("permissions: safe-yolo — agents run in the VM without asking; "
-                            "packages, network, pushes and publishing wait in the Queue. "
-                            "shift+tab or /permissions makes them ask first.")
+                            "packages, network, pushes and publishing wait for you in "
+                            "/waiting. shift+tab or /mode makes them ask first.")
 
         def _perm_label(self) -> str:
             # yolo is a solid error colour: blended colours round to grey in 256 colours
@@ -12903,7 +13169,7 @@ def build_tui(base: str, token: str, **kw):
 
         def cycle_permission(self) -> None:
             """safe-yolo → auto → ask → safe-yolo. It never lands on yolo (nothing asks):
-            that takes /permissions yolo and a yes. From yolo it goes to safe-yolo."""
+            that takes /mode yolo and a yes. From yolo it goes to safe-yolo."""
             modes = self.PERM_CYCLE
             nxt = modes[(modes.index(self.perm_mode) + 1) % len(modes)] \
                 if self.perm_mode in modes else "safe-yolo"
@@ -12916,7 +13182,7 @@ def build_tui(base: str, token: str, **kw):
             self.run_worker(self._save_perm_mode(self.cid, self.perm_mode), group="perm")
 
         async def c_permissions(self, arg: str) -> None:
-            """/permissions [safe-yolo|auto|ask|yolo]: whether agents ask before they
+            """/mode [safe-yolo|auto|ask|yolo]: whether agents ask before they
             write or run something. shift+tab cycles the first three from the prompt."""
             if not arg:
                 rows = [(m, f"{m}  (the default)" if m == "safe-yolo" else m,
@@ -13320,7 +13586,9 @@ def build_tui(base: str, token: str, **kw):
             name, _, arg = line[1:].partition(" ")
             cmd = self.commands.get(name.lower())
             if cmd is None:
-                await self.note(f"unknown command /{name} — /help lists them", "error")
+                near = did_you_mean(f"/{name}", [f"/{n}" for n in self.commands])
+                await self.note(f"unknown command /{name}{near or ''} — /help lists them",
+                                "error")
                 return
             if self.busy and not self._works_mid_turn(cmd):
                 self.notify(f"/{name} waits for the turn to finish — esc interrupts it",
@@ -13417,12 +13685,19 @@ def build_tui(base: str, token: str, **kw):
                 if " " not in text:
                     self.arg_deliberate = False
                     q = text[1:].lower()
-                    for name, cmd in self.unique_commands():
-                        if name.startswith(q):
-                            items.append(("cmd", name, f"[b]/{name}[/] "
-                                          f"[$text-muted]{_esc(cmd.usage)}  {_esc(cmd.help)}[/]"))
-                    # an exact name first: /stop-a must not complete to /stop-all
-                    items.sort(key=lambda it: it[1] != q)
+                    found = self.matching_commands(q)
+                    w = min(14, max((len(n) for n, _ in found), default=0)) + 1
+                    group = None
+                    for name, cmd in found:
+                        # a bare `/` is the core list, each group named on its first line
+                        head = "" if q else f"[$text-muted]{'' if cmd.group == group else cmd.group:<9}[/]"
+                        group = cmd.group
+                        items.append(("cmd", name, f"{head}[b]{'/' + name:<{w}}[/]  "
+                                      f"[$text-muted]{_esc(cmd.short or cmd.help)}  "
+                                      f"{_esc(cmd.usage)}[/]"))
+                    if not q:
+                        items.append(("line", "/help all", f"{'':<9}[$text-muted]/help all: every "
+                                      "other command and key[/]"))
                 else:
                     head, _, arg = text.partition(" ")
                     for value, meta in self.arg_options(head[1:].lower()):
@@ -13442,7 +13717,7 @@ def build_tui(base: str, token: str, **kw):
                             items.append(("path", path, _esc(path)))
             self.popup_items = [(k, v) for k, v, _ in items[:40]]
             if not items or (len(items) == 1 and items[0][0] == "cmd"
-                             and items[0][1] == text[1:]
+                             and items[0][1] == text[1:].lower()
                              and not self.commands[items[0][1]].takes_arg):
                 pop.display = False
                 return
@@ -13452,6 +13727,19 @@ def build_tui(base: str, token: str, **kw):
             pop.highlighted = 0
             pop.styles.max_height = self._popup_rows()
             pop.display = True
+
+        def matching_commands(self, typed: str) -> list[tuple[str, Command]]:
+            """The commands a typed name can become, by any of their names: each under its
+            own name when that fits, else under the alias that does. A name typed in full
+            comes first, an alias too: enter must run what was typed (/mode + enter used
+            to open the model picker, /agent + enter the agents page). Then the core ones;
+            with nothing typed only those."""
+            hits: dict[int, tuple[str, Command]] = {}
+            for name, cmd in self.commands.items():         # a command's own name comes first
+                if name == typed or (name.startswith(typed) and id(cmd) not in hits):
+                    hits[id(cmd)] = (name, cmd)
+            return sorted((it for it in hits.values() if typed or not it[1].hidden),
+                          key=lambda it: (it[0] != typed, it[1].hidden))
 
         def _popup_rows(self) -> int:
             """The menu's height: 12 rows at most, and never more than the tile has above
@@ -13523,6 +13811,13 @@ def build_tui(base: str, token: str, **kw):
                     self.update_popup()
                     return
                 ed.text = f"/{value}"
+                ed.move_cursor(ed.document.end)
+                self.hide_popup()
+                if submit:
+                    ed.post_message(Editor.Submitted(ed.text))
+                return
+            if kind == "line":              # a whole line, as if typed
+                ed.text = value
                 ed.move_cursor(ed.document.end)
                 self.hide_popup()
                 if submit:
@@ -13605,6 +13900,17 @@ def build_tui(base: str, token: str, **kw):
             self._leader_timer = self.set_timer(LEADER_TIMEOUT, self._leader_off)
             self._refresh_status()
 
+        def _leader_rows(self) -> list[tuple[str, list[tuple[str, str]]]]:
+            """What ctrl+x offers now (run_leader), by the commands' groups."""
+            keys: dict[str, list[tuple[str, str]]] = {g: [] for g, _, _ in COMMAND_GROUPS}
+            taken = set()
+            for name, cmd in self.unique_commands():
+                if cmd.leader and cmd.leader not in taken:      # v: /waiting, then /security
+                    taken.add(cmd.leader)
+                    keys.setdefault(cmd.group, []).append((cmd.leader, name))
+            keys["Setup"].append(("b", "notifications"))
+            return leader_rows(keys.items(), len(self.chats) > 1)
+
         def _leader_off(self) -> None:
             self.leader = False
             self._refresh_status()
@@ -13640,8 +13946,9 @@ def build_tui(base: str, token: str, **kw):
                 self.switch_tab((self.ptab_i + step) % len(self.ptabs))
                 return
             if key == "v":
-                # the Security area in a tab of its own, so the chat keeps running in view
-                self.run_worker(self.open_page_tab("security"), group="panels", unbound=True)
+                # what waits, in a tab of its own, so the chat keeps running in view
+                self.run_worker(self.open_page_tab("security", "waiting"), group="panels",
+                                unbound=True)
                 return
             for name, cmd in self.unique_commands():
                 if cmd.leader == key:
@@ -13985,7 +14292,7 @@ def build_tui(base: str, token: str, **kw):
 
         def action_toggle_sidebar(self) -> None:
             if len(self.chats) > 1:
-                self.notify("the sidebar is hidden while there are several panels (it needs "
+                self.notify("the sidebar is hidden while there are several tiles (it needs "
                             "the width): close down to one to bring it back",
                             severity="warning")
                 return
@@ -14037,37 +14344,43 @@ def build_tui(base: str, token: str, **kw):
 
         def _commands(self) -> dict[str, Command]:
             c = {
-                "help": Command(self.c_help, "commands and keys", busy_ok=True, leader="h"),
-                "new": Command(self.c_new, "start a fresh chat", leader="n"),
+                "help": Command(self.c_help, "the keys and commands that matter; all has every "
+                                "one, a command's name that one", "[all|command]",
+                                takes_arg=True, busy_ok=True, leader="h"),
+                "new": Command(self.c_new, "start a fresh chat; temp: nothing is saved; local: "
+                               "files and shell are this directory's; agent: as an agent of "
+                               "yours", "[temp|local|agent [name]]", takes_arg=True, leader="n"),
                 "sessions": Command(self.c_sessions, "switch to another chat (the → drawer "
                                     "lists them all)", "[id]", takes_arg=True, leader="l"),
-                "new-panel": Command(self.c_new_panel, "split this panel: a new chat beside "
-                                     "it (/page [args] panel opens a page there; at most "
-                                     f"{MAX_PANELS}; ctrl+t does the same; ctrl+x ←↑↓→ z move, zoom; "
-                                     "ctrl+w closes)",
-                                     busy_ok=True),
-                "models": Command(self.c_model, "pick the model (full access: switch "
-                                  "models on/off, set the default)", "[provider/id]",
-                                  takes_arg=True, leader="m"),
+                "tile": Command(self.c_new_panel, "split this tile: a new chat beside it "
+                                "(/page [args] tile opens a page there; at most "
+                                f"{MAX_PANELS}; ctrl+t does the same; ctrl+x ←↑↓→ z move, zoom; "
+                                "ctrl+w closes)",
+                                busy_ok=True),
+                "model": Command(self.c_model, "pick the model (full access: switch "
+                                 "models on/off, set the default)", "[provider/id]",
+                                 takes_arg=True, leader="m"),
                 "provider": Command(self.c_provider, "add a provider's API key / base URL, "
                                     "then test it", "[id]", takes_arg=True, leader="k"),
-                "persona": Command(self.c_agent, "start a new chat as an agent preset (what "
-                                   "is running now: /agents)", "[slug]",
-                                   takes_arg=True, leader="a"),
-                "project": Command(self.c_project, "pin this chat to a project (or make "
-                                   "a new one)", "[slug|none|follow]", takes_arg=True,
-                                   leader="p"),
+                "agent": Command(self.c_agent, "start a new chat as one of your agents (what "
+                                 "is running now: /agents)", "[name|none]",
+                                 takes_arg=True, leader="a"),
+                "project": Command(self.c_project, "work in another project: a new chat there; "
+                                   "move <name> moves this one", "[name|move <name>|none|follow]",
+                                   takes_arg=True, leader="p"),
                 "themes": Command(self.c_theme, "change the colours; create, export, "
                                   "import custom themes", "[name|create|export [path]|"
                                   "import <path>]",
                                   takes_arg=True, busy_ok=True),
-                "permissions": Command(self.c_permissions, "ask before agents write or run "
-                                       "(safe-yolo · auto · ask · yolo); shift+tab cycles",
-                                       "[safe-yolo|auto|ask|yolo]", takes_arg=True, busy_ok=True,
-                                       leader="u"),
-                "temp": Command(self.c_temp, "toggle temporary chats (nothing saved)"),
-                "local": Command(self.c_local, "toggle local chats (files and shell here, "
-                                 "in this directory)"),
+                "mode": Command(self.c_permissions, "permissions: whether agents ask before "
+                                "they write or run (safe-yolo · auto · ask · yolo); shift+tab "
+                                "cycles",
+                                "[safe-yolo|auto|ask|yolo]", takes_arg=True, busy_ok=True,
+                                leader="u"),
+                "temp": Command(self.c_temp, "temporary chats on or off (nothing saved); "
+                                "/new temp starts one"),
+                "local": Command(self.c_local, "local chats on or off (files and shell here, "
+                                 "in this directory); /new local starts one"),
                 "rename": Command(self.c_rename, "rename this chat", "[title]",
                                   takes_arg=True, leader="r"),
                 "star": Command(self.c_star, "star or unstar this chat"),
@@ -14075,16 +14388,19 @@ def build_tui(base: str, token: str, **kw):
                 "retry": Command(self.c_retry, "send your last message again"),
                 "resume": Command(self.c_resume, "continue a turn that died, from its last "
                                   "step; otherwise like /sessions", "[id]", takes_arg=True),
-                "stop": Command(self.c_stop, "stop the running turn", busy_ok=True),
-                "stop-all": Command(self.c_stop_all, "stop every running turn you may stop "
-                                    "(asks first)", busy_ok=True),
-                "stop-a": Command(self.c_stop_project, "stop every running turn in this "
-                                  "chat's project, agents included (asks first; alias "
+                "stop": Command(self.c_stop, "stop the running turn; all: every one you may "
+                                "stop; project: every one in this chat's project, agents "
+                                "included (both ask first)", "[all|project [name]]",
+                                takes_arg=True, busy_ok=True),
+                "stop-all": Command(self.c_stop_all, "/stop all: every running turn you may "
+                                    "stop (asks first)", busy_ok=True),
+                "stop-a": Command(self.c_stop_project, "/stop project: every running turn in "
+                                  "this chat's project, agents included (asks first; alias "
                                   "/stop-project)", "[project]",
                                   takes_arg=True, busy_ok=True),
                 "copy": Command(self.c_copy, "copy the last reply", busy_ok=True, leader="y"),
-                "transcript": Command(self.c_transcript, "copy this whole chat as markdown "
-                                      "(save [location] writes the file, as /export)",
+                "transcript": Command(self.c_transcript, "/export copy: this whole chat as "
+                                      "markdown (save [location] writes the file, as /export)",
                                       "[copy|save [location]]", takes_arg=True, busy_ok=True),
                 "pull": Command(self.c_pull, "the git commands that bring this chat's "
                                 "project onto this machine (the first one copied)",
@@ -14098,7 +14414,8 @@ def build_tui(base: str, token: str, **kw):
                 "undo": Command(self.c_undo, "put back this chat's most recent edit in its "
                                 "project (asks first)"),
                 "export": Command(self.c_export, "save this chat as markdown, here by "
-                                  "default (default <location> sets where)", "[location|default <location>]",
+                                  "default (default <location> sets where); copy: onto the "
+                                  "clipboard", "[copy|location|default <location>]",
                                   takes_arg=True, busy_ok=True, leader="x"),
                 "screenshot": Command(self.c_screenshot, "save a picture of this screen into "
                                       "Pictures/cntrl (svg, txt, png); help · default "
@@ -14115,9 +14432,12 @@ def build_tui(base: str, token: str, **kw):
                                   leader="s"),
                 "editor": Command(self.c_editor, "write the prompt in $EDITOR (ctrl+g)",
                                   busy_ok=True, leader="e"),
-                "orchestration": Command(self.c_orchestrate, "brain-dump a problem; an "
-                                         "orchestrator sends agents at it", "[project]",
-                                         takes_arg=True, leader="o"),
+                "plan": Command(self.c_orchestrate, "brain-dump a problem; an "
+                                "orchestrator sends agents at it", "[project]",
+                                takes_arg=True, leader="o"),
+                "waiting": Command(self.c_waiting, "everything that waits for your yes or no, "
+                                   "in every project: the first tab of /security (full access)",
+                                   busy_ok=True, leader="v"),
                 "dnd": Command(self.c_dnd, "do not disturb: silence pings (full access)",
                                "[1h|4h|90m|tomorrow|off]", takes_arg=True, busy_ok=True),
                 "login": Command(self.c_login, "log in: the line from Settings (chat only) "
@@ -14128,8 +14448,8 @@ def build_tui(base: str, token: str, **kw):
                                   "then restart into it", busy_ok=True),
                 "restart": Command(self.c_restart, "start cntrl again: tabs, chats and drafts "
                                    "come back, turns keep running", busy_ok=True),
-                "pages": Command(self.c_pages, "the pages you have published: enter copies a "
-                                 "link, u unpublishes"),
+                "pages": Command(self.c_pages, "the pages you have published: copy a link, "
+                                 "unpublish one"),
                 "exit": Command(self.c_exit, "quit (a running turn keeps going)",
                                 busy_ok=True, leader="q"),
             }
@@ -14141,14 +14461,21 @@ def build_tui(base: str, token: str, **kw):
                         takes_arg=bool(spec.hint), busy_ok=True, leader=spec.leader,
                         page=spec.name)
                 c[spec.name].page = spec.name
+            order: dict[str, Command] = {}          # as COMMAND_GROUPS lists them
+            for group, core, rest in COMMAND_GROUPS:
+                for name, short in [*core, *((n, "") for n in rest)]:
+                    order[name] = cmd = c[name]
+                    cmd.group, cmd.short, cmd.hidden = group, short, not short
+            c = order | c
+            # the other names, the ones from before the CLI got shorter included
             for alias, name in (("quit", "exit"),
-                                ("model", "models"),
-                                ("agent", "persona"),
+                                ("models", "model"),
+                                ("persona", "agent"),
                                 ("theme", "themes"),
                                 ("clear", "new"), ("providers", "provider"),
-                                ("orchestrate", "orchestration"),
-                                ("stop-project", "stop-a"), ("perms", "permissions"),
-                                ("mode", "permissions")):
+                                ("orchestration", "plan"), ("orchestrate", "plan"),
+                                ("stop-project", "stop-a"), ("permissions", "mode"),
+                                ("perms", "mode"), ("new-panel", "tile")):
                 c[alias] = c[name]
             for spec in PAGE_SPECS:
                 for alias in spec.aliases:
@@ -14162,10 +14489,24 @@ def build_tui(base: str, token: str, **kw):
                     seen.add(id(cmd))
                     yield name, cmd
 
+        def aliases_of(self, name: str) -> list[str]:
+            return [n for n, c in self.commands.items()
+                    if c is self.commands[name] and n != name]
+
         def arg_options(self, name: str) -> list[tuple[str, str]]:
             cmd = self.commands.get(name)
             fn = cmd.fn if cmd else None
             o = self.options or {}
+            if fn == self.c_help:
+                return [("all", "every key and command")] + [
+                    (n, c.short or c.help) for n, c in self.unique_commands()]
+            if fn == self.c_new:
+                return [("temp", "nothing is saved"),
+                        ("local", "files and shell are this directory's"),
+                        ("agent", "agent [name] — as one of your agents")]
+            if fn == self.c_stop:
+                return [("all", "every running turn you may stop (asks first)"),
+                        ("project", "every running turn in this chat's project (asks first)")]
             if fn == self.c_model:
                 return [(m["id"], m.get("label", "") + ("  (default)" if m["id"] == o.get("default")
                                                         else ""))
@@ -14178,6 +14519,8 @@ def build_tui(base: str, token: str, **kw):
             if fn == self.c_project:
                 return ([("none", "no project: files go to the chat's artifacts"),
                          ("follow", "whatever project is loaded")]
+                        + ([("move", "move <name> — this chat goes there, no new one")]
+                           if self.cid is not None else [])
                         + [(p["slug"], p.get("name", "")) for p in o.get("projects", [])])
             if fn in (self.c_orchestrate, self.c_stop_project):
                 return [(p["slug"], p.get("name", "")) for p in o.get("projects", [])]
@@ -14190,7 +14533,8 @@ def build_tui(base: str, token: str, **kw):
                         ("import", "import <path> — a .json theme")] + [
                     (t, "") for t in self.theme_names()]
             if fn == self.c_export:
-                return [("default", "default <location> — where /export saves")]
+                return [("copy", "the whole chat, as markdown, on the clipboard"),
+                        ("default", "default <location> — where /export saves")]
             if fn == self.c_transcript:
                 return [("copy", "the whole chat, as markdown, on the clipboard"),
                         ("save", "save [location] — a .md file, as /export")]
@@ -14215,29 +14559,60 @@ def build_tui(base: str, token: str, **kw):
                                                       actions, hidden, wide))
 
         async def c_help(self, arg: str) -> None:
-            cmds = [(f"/{name} {cmd.usage}".rstrip(), cmd.help,
-                     f"ctrl+x {cmd.leader}" if cmd.leader else "")
-                    for name, cmd in self.unique_commands()]
+            """/help: what matters, on one screen; /help all: everything; /help <command>:
+            that one."""
+            word = arg.strip().lstrip("/").lower()
+            if word and word != "all":
+                cmd = self.commands.get(word)
+                if cmd is None:
+                    raise CliError(f"no command /{word}"
+                                   + did_you_mean(f"/{word}", [f"/{n}" for n in self.commands])
+                                   + " — /help all lists them")
+                name = next(n for n, c in self.unique_commands() if c is cmd)
+                view, plain = command_view(name, cmd, self.aliases_of(name),
+                                           self.arg_options(name)[:12] if word != "help" else [])
+                await self.push_screen_wait(Help(plain, view))
+            elif word:
+                await self._help_all()
+            else:
+                keys = [*Editor.KEYS,
+                        *((b.key.replace("escape", "esc"), b.description)
+                          for b in self.BINDINGS if b.description),
+                        (self.COMMAND_PALETTE_BINDING, "find a command")]
+                groups = [(g, [(f"/{n}", short) for n, short in core])
+                          for g, core, _ in COMMAND_GROUPS]
+                view, plain = help_card(keys, groups, 2 if self.size.width >= 78 else 1)
+                await self.push_screen_wait(Help(plain, view, card=True))
+
+        async def _help_all(self) -> None:
+            cmds, group = [], None
+            for name, cmd in self.unique_commands():
+                if cmd.group != group:
+                    group = cmd.group
+                    cmds.append((group, "", ""))
+                cmds.append((f"/{name} {cmd.usage}".rstrip(), cmd.help,
+                             f"ctrl+x {cmd.leader}" if cmd.leader else ""))
             keys = []
             for k, v in [("enter", "send (while a turn runs: the agent gets it at its "
                                    "next step)"),
                          ("shift+tab", "permissions: safe-yolo (the default: agents run in the VM "
-                                       "without asking) → auto → ask; /permissions yolo "
+                                       "without asking) → auto → ask; /mode yolo "
                                        "is the only way to stop all asking"),
                          ("← → (empty prompt)", "drawers: ← agents, → sessions (running and "
-                                                "needs-you first); ↑↓ enter · p new panel · "
+                                                "needs-you first); ↑↓ enter · p new tile · "
                                                 "esc"),
                          ("/ (on a page)", "type a /page command on the prompt line: "
                                            "/vms images, /security calls; esc goes back, "
                                            "/work or ctrl+c to the chat"),
                          ("/security (ctrl+x v)",
-                          " · ".join(SECURITY_TABS)
+                          " · ".join(SECURITY_TAB_WORDS)
                           + f": tab → ← or 1-{len(SECURITY_TABS)} switch, esc back. "
                             "ctrl+x v opens it in a new tab (or jumps to it) so the chat "
-                            "keeps running in view; /security replaces the panel. "
+                            "keeps running in view; /security replaces the view. "
                             "Rules are the always-allow answers; Calls is how the model "
                             "key is used"),
-                         ("in /security", "y approve · n reject (services: 1 2 3 placement, "
+                         ("in /security", "y approve · n reject · h a host for 1 h "
+                                          "(services: 1 2 3 placement, "
                                           "↑↓ port, space expose) · a acknowledge / add · "
                                           "e edit · p project · enter open · s stop · "
                                           "d delete / revoke"),
@@ -14252,22 +14627,23 @@ def build_tui(base: str, token: str, **kw):
                          ("esc esc", "interrupt the running turn"),
                          ("esc esc (idle)", "clear the prompt"),
                          ("ctrl+c", "clear prompt · interrupt · twice to quit"),
-                         ("ctrl+x then a key", "leader: see the table above; "
-                                               "b = notifications"),
+                         ("ctrl+x then a key", " · ".join(
+                             f"{k} {what}" for title, row in self._leader_rows()
+                             if title not in ("Tiles", "Tabs") for k, what in row)),
                          ("tiles", f"ctrl+t splits this tile with a new chat (at most "
                                    f"{MAX_PANELS} a tab); ctrl+w closes it (the chat stays in "
-                                   "sessions). ctrl+x then ←↑↓→ moves, z zooms. /vms panel "
+                                   "sessions). ctrl+x then ←↑↓→ moves, z zooms. /vms tile "
                                    "opens a page in a new tile"),
                          ("tabs", "ctrl+x t new tab · w close · 1-9 jump · [ ] previous / next; "
                                   "click a tab, its × or +. Each tab keeps its own tiles "
                                   "running"),
                          ("ctrl+w", "closes the tile, not a word: alt+backspace or "
-                                    "ctrl+backspace delete one. /themes and /web have no "
-                                    "leader key"),
+                                    "ctrl+backspace delete one"),
                          ("ctrl+p", "command palette"),
                          ("ctrl+n", "new chat"),
                          ("ctrl+b", "notifications sidebar (● n = unread)"),
-                         ("in a picker", "↑↓ enter esc · any letter filters"),
+                         ("in a picker", "↑↓ enter esc · any letter filters · what else it "
+                                         "can do is a ctrl key, named under the list"),
                          ("exit · quit", "alone on the prompt: quit"),
                          ("/theme create", "tab next field · ctrl+s save · esc cancel "
                                            "(the previous theme comes back)"),
@@ -14289,12 +14665,27 @@ def build_tui(base: str, token: str, **kw):
             await self.push_screen_wait(Help(plain, view))
 
         async def c_new(self, arg: str = "") -> None:
+            """/new, or /new temp | local | agent [name]: the same as /temp, /local (switched
+            on, and staying on) and /agent."""
+            word, _, rest = arg.strip().partition(" ")
+            if word == "agent":
+                await self.c_agent(rest.strip())
+                return
+            if word == "temp" and not self.ephemeral:
+                await self.c_temp("")
+                return
+            if word == "local" and not self.local:
+                await self.c_local("")
+                return
+            if word not in ("", "temp", "local"):
+                raise CliError("/new, /new temp, /new local or /new agent [name]")
             await self.fresh_chat()
 
-        async def fresh_chat(self) -> ChatState | None:
+        async def fresh_chat(self, **given) -> ChatState | None:
             """A new chat, the one before left running on the server: in this tile, or in a new
-            tab (see _make_room). The ChatState it is in, for a caller that goes on there; None
-            when there was no room."""
+            tab (see _make_room). `given` (project, agent, ephemeral ...) is set on it before
+            a message typed meanwhile is sent there. The ChatState it is in, for a caller that
+            goes on there; None when there was no room."""
             async with self._moving() as go:
                 chat = go["to"] = await self._make_room()
                 if chat is None:
@@ -14307,7 +14698,10 @@ def build_tui(base: str, token: str, **kw):
                     self.child_of, self.trail = None, []
                     self.shown_model, self.info, self.todos = None, None, []
                     self.orchestrator = False
+                    for name, value in given.items():
+                        setattr(chat, name, value)
                     await self.show_home()
+                    self.refresh_chrome()
                 return chat
 
         async def c_sessions(self, arg: str, panel: bool = False) -> None:
@@ -14441,7 +14835,7 @@ def build_tui(base: str, token: str, **kw):
                 await self._pick_model_full()
                 return
             if not arg:
-                rows = [(v, v.split("/")[-1], meta) for v, meta in self.arg_options("models")]
+                rows = [(v, v.split("/")[-1], meta) for v, meta in self.arg_options("model")]
                 cur = self.model or self.shown_model or (self.options or {}).get("default")
                 arg = await self.pick("Models", rows, cur, custom=True,
                                       hint="provider/model · 'default' clears the pin") or ""
@@ -14468,47 +14862,68 @@ def build_tui(base: str, token: str, **kw):
                 return " — from your next message once this turn ends"
             return " — pinned to this chat from the next message" if self.cid else ""
 
-        async def c_agent(self, arg: str) -> None:
+        async def c_agent(self, arg: str, also=()) -> None:
             if not arg:
-                rows = [(v, meta or v, "") for v, meta in self.arg_options("persona")]
+                rows = [(v, meta or v, "") for v, meta in self.arg_options("agent")]
                 arg = await self.pick("Agent presets", rows, self.agent or "none", custom=True,
                                       hint="a new chat starts as the agent you pick") or ""
                 if not arg:
                     return
-            chat = await self.fresh_chat()
-            if chat is None:
-                return
-            chat.agent = None if arg == "none" else arg
-            self.refresh_chrome()
-            self.notify(f"new chat as {chat.agent or 'CNTRL'}")
+            slug = None if arg == "none" else await self._known_agent(arg, also)
+            if await self.fresh_chat(agent=slug) is not None:
+                self.notify(f"new chat as {slug or 'CNTRL'}")
+
+        async def _known_agent(self, name: str, also=()) -> str:
+            """The slug of the agent `name` means: as typed, or by its display name. A name
+            that matches nothing used to start a chat as an agent that does not exist.
+            `also` are the other words the command took, for the suggestion."""
+            self.options = await self.api("GET", "/api/chat/options")
+            known = {a["slug"]: a.get("name") or "" for a in self.options.get("agents") or []}
+            low = name.lower()
+            hit = name if name in known else next(
+                (sl for sl, nm in known.items() if low in (sl.lower(), nm.lower())), None)
+            if hit is None:
+                raise CliError(f"no agent named {name!r}"
+                               + did_you_mean(name, [*also, *known, *known.values()])
+                               + " — /agent lists them")
+            return hit
 
         async def c_project(self, arg: str) -> None:
             """/project <name>: work there. A chat that has begun stays in its project and a new
-            one starts in <name>; `/project move <name>` (m in the picker) moves this chat."""
-            begun = self.cid is not None or self.busy
-            if not arg:
-                actions = {"l": ("load as active", self._load_project)} \
-                    if self.full_access else {}
-                if begun:
-                    async def move_here(v):
-                        self.screen.dismiss(f"move {v}")
-                    actions["m"] = ("move this chat there", move_here)
-                arg = await self.pick("Projects", await self._project_rows(),
-                                      self.project or self.project_mode, custom=True,
-                                      actions=actions,
-                                      hint="enter starts a new chat there" if begun
-                                      else "enter: this chat works there") or ""
-                if not arg:
-                    return
-            first, _, rest = arg.partition(" ")
-            move = first == "move" and bool(rest.strip())
-            if move:
-                if not begun:
+            one starts in <name>; `/project move <name>` (ctrl+r in the picker) moves this
+            chat."""
+            def movable() -> None:
+                if self.cid is None and not self.busy:
                     raise CliError("this chat has not begun: /project <name> is enough")
                 if self.busy:
                     raise CliError("this chat moves once its turn has finished — esc "
                                    "interrupts it")
+
+            begun = self.cid is not None or self.busy
+            word, _, rest = arg.partition(" ")
+            move = word == "move"
+            if move:
+                movable()
                 arg = rest.strip()
+            if not arg:
+                actions = {"ctrl+l": ("load as active", self._load_project)} \
+                    if self.full_access else {}
+                if begun and not move:
+                    async def move_here(v):
+                        self.screen.dismiss(f"move {v}")
+                    actions["ctrl+r"] = ("move this chat there", move_here)
+                arg = await self.pick("Projects", await self._project_rows(),
+                                      self.project or self.project_mode, custom=True,
+                                      actions=actions,
+                                      hint="enter moves this chat there" if move
+                                      else "enter starts a new chat there" if begun
+                                      else "enter: this chat works there") or ""
+                if arg.startswith("move "):
+                    move, arg = True, arg[5:].strip()
+                if not arg:
+                    return
+                if move:
+                    movable()
             made = arg == NEW_PROJECT
             if made:
                 arg = await self._new_project() or ""
@@ -14523,15 +14938,12 @@ def build_tui(base: str, token: str, **kw):
             here = self._project_label()
             same = slug == here if slug else self.project_mode == mode
             if begun and not move and not same:
-                chat = await self.fresh_chat()
-                if chat is None:
+                if await self.fresh_chat(project=slug, project_mode=mode) is None:
                     return
-                chat.project, chat.project_mode = slug, mode
                 what = {"pin": f"a new chat in {slug}", "none": "a new chat with no project",
                         "follow": "a new chat that follows the loaded project"}[mode]
                 self.notify(f"{what}; the one before stays in {here or 'no project'} "
                             f"(/project move {arg} moves a chat)")
-                self.refresh_chrome()
                 return
             if self.cid is not None and not self.busy:
                 body = {"mode": mode}
@@ -14644,23 +15056,25 @@ def build_tui(base: str, token: str, **kw):
             self._save_settings(theme=arg)
 
         async def c_temp(self, arg: str) -> None:
-            self.ephemeral = not self.ephemeral
-            if self.ephemeral:
-                await self.c_new()
+            if not self.ephemeral:
+                if await self.fresh_chat(ephemeral=True) is None:
+                    return
                 self.notify("temporary: each message is a standalone chat, and nothing is "
-                            "saved", severity="warning")
+                            "saved; /temp turns it off", severity="warning")
             else:
+                self.ephemeral = False
                 self.notify("temporary off")
             self.refresh_chrome()
 
         async def c_local(self, arg: str) -> None:
-            self.local = not self.local
-            if self.local:
-                await self.c_new()
+            if not self.local:
+                if await self.fresh_chat(local=True) is None:
+                    return
                 self.notify(f"local: new chats work in {os.getcwd()} on this machine; "
-                            "reads outside it, writes and commands ask you first",
-                            severity="warning")
+                            "reads outside it, writes and commands ask you first; /local "
+                            "turns it off", severity="warning")
             else:
+                self.local = False
                 self.notify("local off — new chats use the server's sandbox")
             self.refresh_chrome()
 
@@ -14725,6 +15139,15 @@ def build_tui(base: str, token: str, **kw):
             self.send("Continue from where the previous turn stopped.")
 
         async def c_stop(self, arg: str) -> None:
+            word, _, rest = arg.strip().partition(" ")
+            if word == "all":
+                await self.c_stop_all("")
+                return
+            if word == "project":
+                await self.c_stop_project(rest.strip())
+                return
+            if word:
+                raise CliError("/stop, /stop all or /stop project [name]")
             if not self.busy:
                 self.notify("nothing is running")
                 return
@@ -14758,7 +15181,7 @@ def build_tui(base: str, token: str, **kw):
         async def c_stop_project(self, arg: str) -> None:
             slug = arg or self._project_label()
             if not slug or slug == "no project":
-                raise CliError("this chat has no project — /stop-a <project>")
+                raise CliError("this chat has no project — /stop project <name>")
             await self._bulk_stop("/api/chat/stop-project", {"project": slug},
                                   f"in {slug}")
 
@@ -14798,7 +15221,7 @@ def build_tui(base: str, token: str, **kw):
             if n:
                 lines.append(f"{_plural(n, 'file')} not committed yet: only commits are "
                              "served, so they arrive once a commit is approved "
-                             "(ctrl+x v, Queue)")
+                             "(/waiting)")
             pr = info.get("pr") or None
             if pr:
                 lines += ["", f"a PR waits for you (request #{pr.get('request_id')}, "
@@ -14811,7 +15234,8 @@ def build_tui(base: str, token: str, **kw):
             await self.say("\n".join(lines))
 
         async def c_pages(self, arg: str) -> None:
-            """/pages: the live pages. enter copies the link, u unpublishes (after a confirm)."""
+            """/pages: the live pages. enter copies the link, ctrl+r unpublishes (after a
+            confirm)."""
             self._need_full("/pages")
             try:
                 items = (await self.api("GET", "/api/pages") or {}).get("items") or []
@@ -14841,8 +15265,8 @@ def build_tui(base: str, token: str, **kw):
                 return rows()
 
             pid = await self.pick("Published pages", rows(), wide=True,
-                                  actions={"u": ("unpublish", unpublish)},
-                                  hint="enter copies the link, u unpublishes")
+                                  actions={"ctrl+r": ("unpublish", unpublish)},
+                                  hint="enter copies the link")
             p = by_id.get(pid or "")
             if p and p.get("url"):
                 how = copy_to_clipboard(p["url"], osc52=self.copy_to_clipboard)
@@ -14935,8 +15359,12 @@ def build_tui(base: str, token: str, **kw):
 
         async def c_export(self, arg: str) -> None:
             """/export [location]: a directory, or a file path ending in .md;
-            /export default <location> sets where a bare /export saves."""
+            /export default <location> sets where a bare /export saves; /export copy puts
+            it on the clipboard (a directory of that name is ./copy)."""
             word, _, rest = arg.partition(" ")
+            if word == "copy" and not rest.strip():
+                await self.c_transcript("copy")
+                return
             if word == "default":
                 rest = rest.strip()
                 if not rest:
@@ -15022,15 +15450,21 @@ def build_tui(base: str, token: str, **kw):
             self.notify(f"dropped {n} pending output{'s' * (n != 1)}")
 
         async def c_web(self, arg: str) -> None:
-            import webbrowser
+            if not self.base:
+                raise CliError(NOT_LOGGED_IN)
             # /c/<id> opens that chat in the web app's Work page; / is Work; /web memory is
             # the Memory page (the names the terminal does not have yet, /memory ...)
             page = arg.strip().strip("/").lower()
             if page and not re.fullmatch(r"[a-z][a-z0-9/_-]*", page):
                 raise CliError(f"no web page called {arg.strip()!r}")
             url = self.base + (f"/{page}" if page else f"/c/{self.cid}" if self.cid else "/")
-            webbrowser.open(url)
-            self.notify(f"opened {url}")
+            opened = open_in_browser(url)
+            if page in WEB_PAGES:
+                await self.say(not_in_terminal(page, "" if opened else url), "warn")
+            elif opened:
+                self.notify(f"opened {url}")
+            else:                                   # in the log, where it can be copied
+                await self.say(f"open {url} in a browser")
 
         async def c_update(self, arg: str) -> None:
             """/update: swap this client file for the one the server serves (the old one
@@ -15199,7 +15633,8 @@ def build_tui(base: str, token: str, **kw):
 
         async def _pick_model_full(self) -> None:
             """Every model of every provider that has a key, grouped by provider;
-            space switches one on/off on the server, d makes it the default."""
+            space (ctrl+y while filtering) switches one on/off on the server, ctrl+s
+            makes it the default."""
             usable = [p for p in await self._providers()
                       if (p.get("key_set") or not p.get("needs_key"))
                       and not p.get("needs_base_url")]
@@ -15258,7 +15693,8 @@ def build_tui(base: str, token: str, **kw):
                       or "deprecated" in f"{m.get('label')} {m['id']}".lower()} - {cur}
             v = await self.pick("Models", first, cur,
                                 actions={"space": ("on/off", toggle),
-                                         "d": ("make default", make_default)},
+                                         "ctrl+y": ("on/off", toggle),
+                                         "ctrl+s": ("make default", make_default)},
                                 hint="enter pins the model to this chat", hidden=hidden)
             if not v:
                 return
@@ -15404,10 +15840,14 @@ def build_tui(base: str, token: str, **kw):
                 return None
             return await self._create_project(name)
 
+        async def c_waiting(self, arg: str) -> None:
+            """/waiting [tile]: Security on its Waiting tab, whichever one it was on."""
+            await self.open_page("security", "waiting", panel=parse_page_args(arg)[1])
+
         async def c_orchestrate(self, arg: str) -> None:
             if not arg:
                 rows = [(v, name or v, v if name else "")
-                        for v, name in self.arg_options("orchestration")]
+                        for v, name in self.arg_options("plan")]
                 arg = await self.pick("Orchestrate which project?", rows, self.project,
                                       custom=True, hint="its agents all work in this "
                                       "project") or ""
@@ -15416,14 +15856,12 @@ def build_tui(base: str, token: str, **kw):
             dump = await self.push_screen_wait(BrainDump(arg))
             if not dump:
                 return
-            chat = await self.fresh_chat()
+            chat = await self.fresh_chat(project=arg, project_mode="pin", agent=None,
+                                         orchestrator=True)
             if chat is None:
                 self._not_sent(None, [dump])
                 return
             with self.in_chat(chat):
-                self.project, self.project_mode = arg, "pin"
-                self.agent, self.orchestrator = None, True
-                self.refresh_chrome()
                 self.send(dump)
 
         # -- panels ----------------------------------------------------------------------------
@@ -15459,20 +15897,20 @@ def build_tui(base: str, token: str, **kw):
         def move_focus(self, direction: str) -> None:
             """ctrl+x + an arrow: the panel next to the focused one in that direction."""
             if len(self.chats) == 1:
-                self.notify("one panel: /new-panel (or /vms panel...) splits it")
+                self.notify("one tile: ctrl+t (or /vms tile...) splits it")
                 return
             w, h = self.panel_area.size
             n = tree_neighbor(self.panel_tree, self.focus_no, direction, w, h)
             if n is None:
-                self.notify(f"no panel to the {direction}" if direction in ("left", "right")
-                            else f"no panel {'above' if direction == 'up' else 'below'}")
+                self.notify(f"no tile to the {direction}" if direction in ("left", "right")
+                            else f"no tile {'above' if direction == 'up' else 'below'}")
                 return
             self.focus_panel(n)
 
         def toggle_zoom(self) -> None:
             """ctrl+x z: the focused panel fills the area, and back."""
             if len(self.chats) == 1:
-                self.notify("zoom needs two panels")
+                self.notify("zoom needs two tiles")
                 return
             self.zoomed = not self.zoomed
             self.panel_area.relayout()
@@ -15485,7 +15923,7 @@ def build_tui(base: str, token: str, **kw):
             w, h = self.panel_area.size
             rect = tree_rects(self.panel_tree, w, h).get(self.focus_no, (0, 0, w, h))
             if panel_split_dir(rect[2], rect[3]) is None:
-                return (f"no room for another panel at this size ({rect[2]}x{rect[3]}): "
+                return (f"no room for another tile at this size ({rect[2]}x{rect[3]}): "
                         "enlarge the window, or ctrl+x z zooms the one you are in")
             return None
 
@@ -15527,7 +15965,7 @@ def build_tui(base: str, token: str, **kw):
             if number not in self.chats:
                 return False
             if len(self.chats) == 1:
-                self.notify("the last panel can't be closed")
+                self.notify("the last tile can't be closed")
                 return False
             chat = self.chats[number]
             order = tree_leaves(self.panel_tree)
@@ -15578,7 +16016,7 @@ def build_tui(base: str, token: str, **kw):
 
         def _mount_panel(self, panel: "Panel"):
             """Mount a tile with no chat in context. A widget's message loop keeps the
-            context it started in, so a tile mounted from a chat's worker (/new-panel runs
+            context it started in, so a tile mounted from a chat's worker (/tile runs
             bound to the chat it was typed in) saw that chat as `self.chat` in its own
             handlers: ↑ ↓ in its prompt asked the other tile's popup, and its menu never
             moved."""
@@ -15997,14 +16435,14 @@ def build_tui(base: str, token: str, **kw):
             spec = PAGES[name]
             args = (arg or "").split()
             if spec.kind == "web":
-                await self.say(not_in_terminal(name), "warn")
+                await self.c_web(name)
                 return
             self.hide_popup()
             legacy = (name == "agents" and args and args[0] not in AGENTS_VIEW_BLURB
                       and args[0] != "active")
             if legacy:
                 # the old spelling: /agents <slug> starts a chat as that agent preset
-                await self.c_agent(arg)
+                await self.c_agent(arg, also=("active", *AGENTS_VIEW_BLURB))
                 return
             if panel:
                 if name == "sessions":
@@ -16043,6 +16481,7 @@ def build_tui(base: str, token: str, **kw):
         setattr(Jav3App, _field, _desc)
     # for the next steps (drawers, the panels' pages) and for tests
     Jav3App.Page, Jav3App.PageHost, Jav3App.ChatPage = Page, PageHost, ChatPage
+    Jav3App.Picker = Picker
     Jav3App.Panel, Jav3App.PanelArea = Panel, PanelArea
     Jav3App.Drawer, Jav3App.DrawerRow = Drawer, DrawerRow
     return Jav3App(base, token, **kw)

@@ -10,8 +10,9 @@ const title = (s) => {
   return i < 0 ? t : t.slice(i + 2)
 }
 
-// the tree endpoint's rows -> node_spawned (+ node_done) per node, then
-// job_final when the head has its rollup
+// the tree endpoint's rows -> node_spawned per node (+ how it ended: `error` for
+// a failed one, as it was said live, else node_done), then job_final when the
+// head has its rollup
 export function snapshotEvents(cid, nodes) {
   const ids = new Set(nodes.map((n) => n.id))
   const parent = new Map(nodes.map((n) => [n.id, n.parent_conversation_id]))
@@ -28,7 +29,8 @@ export function snapshotEvents(cid, nodes) {
     const p = n.parent_conversation_id
     out.push({ type: 'node_spawned', node_id: n.id, parent_id: ids.has(p) ? p : null,
                kind: n.kind, title: title(n.summary), depth: depth(n.id) })
-    if (n.rollup != null) out.push({ type: 'node_done', node_id: n.id, rollup: n.rollup })
+    if (n.status === 'failed') out.push({ type: 'error', node_id: n.id, message: n.error })
+    else if (n.rollup != null) out.push({ type: 'node_done', node_id: n.id, rollup: n.rollup })
   }
   const head = nodes.find((n) => n.id === cid)
   if (head && head.rollup != null) {

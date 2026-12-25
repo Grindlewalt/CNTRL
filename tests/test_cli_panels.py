@@ -131,7 +131,7 @@ async def test_new_panel_splits_the_focused_one_with_a_new_chat_and_takes_the_fo
         r1, r2 = app.chats[1].panel.region, app.chats[2].panel.region
         assert r1.width + r2.width == app.panel_area.size.width and r1.x == 0 and r2.x == r1.width
         assert "ask a new chat" in app.editor.placeholder
-        assert "/page" in app.editor.placeholder and "panel]" in app.editor.placeholder   # (markup-escaped)
+        assert "/page" in app.editor.placeholder and "tile]" in app.editor.placeholder   # (markup-escaped)
         t = titles(app)
         assert t[1].startswith("1 chat #512") and t[2].startswith("2 chat (new)")
         # the sidebar gives way while there are several panels; so does the title row
@@ -336,7 +336,7 @@ async def test_a_dialog_for_an_unfocused_panels_turn_opens_over_everything_with_
         assert await wait_for(lambda: mounted_name(app.screen) == "AskUser")
         def head() -> str:
             return " ".join(str(w.render()) for w in app.screen.query("Static"))
-        assert await wait_for(lambda: "panel 1" in head())      # drawn once it is mounted
+        assert await wait_for(lambda: "tile 1" in head())      # drawn once it is mounted
         assert "chat #4" in head()
         assert "needs input" in titles(app)[1] and "needs input" not in titles(app)[2]
         type(app.screen).GRACE = 0                              # no settling time for the keys
@@ -383,7 +383,7 @@ async def test_a_small_terminal_still_splits_and_refuses_when_there_is_no_room()
         assert r3.y > r2.y and r3.width == r2.width
         assert all(c.panel.region.height >= jav3.PANEL_MIN_ROWS for c in app.chats.values())
         app.dispatch("/new-panel")                              # 3 is 40 x ~10: no half fits
-        assert await wait_for(lambda: any("no room for another panel" in n for n in notes(app)))
+        assert await wait_for(lambda: any("no room for another tile" in n for n in notes(app)))
         assert len(app.chats) == 3 and "ctrl+x z" in " ".join(notes(app))
         app.focus_panel(1)
         await split(pilot, app, "/new-panel", want=4)           # panel 1 is tall enough
@@ -428,7 +428,7 @@ async def test_a_click_in_a_panel_focuses_it_and_the_prompt_follows():
         await pilot.click(app.chats[1].log, offset=(3, 3))
         await pilot.pause(0.2)
         assert app.focus_no == 1 and app.focused is app.editor
-        assert "ask a new chat" in app.editor.placeholder and "panel]" in app.editor.placeholder
+        assert "ask a new chat" in app.editor.placeholder and "tile]" in app.editor.placeholder
 
 
 async def test_ctrl_c_interrupts_only_the_focused_panels_turn():

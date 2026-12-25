@@ -593,6 +593,7 @@ def child_env(config_home: str | None, tz: str | None, clock: float | None, cwd:
                    or k.startswith(("TEXTUAL", "ITERM", "KITTY", "WEZTERM", "VTE_")))}
     env.update(TERM=TERM, PROMPT_TOOLKIT_NO_CPR="1", PYTHONUNBUFFERED="1",
                PYTHONDONTWRITEBYTECODE="1")
+    env["BROWSER"] = "true"             # /web and /memory "open" a page: never a real browser
     env.setdefault("LANG", "en_US.UTF-8")
     if not env.get("LC_ALL", "").upper().endswith(("UTF-8", "UTF8")) and env.get("LC_ALL"):
         env["LC_ALL"] = "en_US.UTF-8"

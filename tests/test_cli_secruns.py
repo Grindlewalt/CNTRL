@@ -152,7 +152,7 @@ async def test_the_queue_is_one_row_per_run_with_the_counts(cfg):
         assert "box p-other" in rows[1]
         assert "2 alerts in 2 runs" in _text(scr.query_one("#sec-sub")) or \
             "4 alerts in 2 runs" in _text(scr.query_one("#sec-sub"))
-        assert "Queue 2" in _text(scr.query_one("#sec-tab-queue"))
+        assert "Waiting 2" in _text(scr.query_one("#sec-tab-queue"))
 
 
 async def test_the_detail_names_the_step_and_labels_the_agents_words(cfg):
@@ -179,7 +179,7 @@ async def test_enter_opens_a_run_to_its_events_and_keys_follow_the_event(cfg):
         scr = await _open(pilot, app)
         await pilot.press("enter")
         assert await _until(pilot, lambda: len(_rows(scr)) == 6)
-        assert "Queue 2" in _text(scr.query_one("#sec-tab-queue"))      # events are not more cards
+        assert "Waiting 2" in _text(scr.query_one("#sec-tab-queue"))      # events are not more cards
         rows = _rows(scr)
         assert "unexpected_process" in rows[1] and "node" in rows[1] and "run_code #12123" in rows[1]
         assert "write_flag" in rows[3] and "tests/world.test.mjs" in rows[3]

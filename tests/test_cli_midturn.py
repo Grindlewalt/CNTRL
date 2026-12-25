@@ -1,4 +1,4 @@
-"""Working in the terminal client while a turn runs: /new (ctrl+n), /sessions, /models and
+"""Working in the terminal client while a turn runs: /new (ctrl+n), /sessions, /model and
 /project no longer wait for it. The turn goes on at the server; what was typed for it stays
 with its chat, what is typed while another chat opens goes to that one, and nothing of the
 turn left behind shows in the chat that took its place."""
@@ -357,17 +357,17 @@ async def test_a_chat_left_running_says_when_it_ended_without_reading_your_messa
         assert await wait_for(lambda: app.editor.text == "one more thing")
 
 
-# -- /models --------------------------------------------------------------------------------
+# -- /model --------------------------------------------------------------------------------
 
 async def test_a_model_picked_mid_turn_counts_from_the_next_message():
     srv, app = make()
     async with app.run_test(size=(100, 30)) as pilot:
         await open_chat(pilot, app, srv)
         assert await wait_for(lambda: app.cid == 4)
-        await send(pilot, app, "/models")
+        await send(pilot, app, "/model")
         assert await wait_for(lambda: top(app) == "Picker")
         await pilot.press("escape")
-        await send(pilot, app, "/models x/other")
+        await send(pilot, app, "/model x/other")
         assert await wait_for(lambda: app.model == "x/other")
         assert "from your next message" in told(app) and app.busy and app.cid == 4
         await finish(srv, app)
@@ -384,7 +384,7 @@ async def test_a_model_picked_for_one_chat_does_not_follow_to_the_next():
     async with app.run_test(size=(100, 30)) as pilot:
         await open_chat(pilot, app, srv)
         assert await wait_for(lambda: app.cid == 4)
-        await send(pilot, app, "/models x/other")
+        await send(pilot, app, "/model x/other")
         assert await wait_for(lambda: app.model == "x/other")
         await send(pilot, app, "/sessions 7")
         assert await wait_for(lambda: app.cid == 7)
@@ -439,13 +439,64 @@ async def test_the_project_picker_can_move_the_chat():
         await finish(srv, app)
         await send(pilot, app, "/project")
         assert await wait_for(lambda: top(app) == "Picker")
-        assert "new chat" in str(app.screen.query_one("#dialog-hint").render())
+        hint = str(app.screen.query_one("#dialog-hint").render())
+        assert "new chat" in hint and "ctrl+r move this chat there" in hint
         ol = app.screen.query_one("#choices")
         ol.highlighted = next(i for i in range(ol.option_count)
                               if ol.get_option_at_index(i).id == "homelab")
-        await pilot.press("m")
+        await pilot.press("ctrl+r")
         assert await wait_for(lambda: srv.patches)
         assert app.cid == 4 and "homelab" in json.dumps(srv.patches[0])
+
+
+async def test_project_move_alone_asks_where_to():
+    srv, app = make(projects=["site", "homelab"])
+    async with app.run_test(size=(100, 30)) as pilot:
+        await open_chat(pilot, app, srv)
+        await finish(srv, app)
+        await send(pilot, app, "/project move")
+        assert await wait_for(lambda: top(app) == "Picker")
+        assert "moves this chat" in str(app.screen.query_one("#dialog-hint").render())
+        ol = app.screen.query_one("#choices")
+        ol.highlighted = next(i for i in range(ol.option_count)
+                              if ol.get_option_at_index(i).id == "site")
+        await pilot.press("enter")
+        assert await wait_for(lambda: srv.patches)
+        assert app.cid == 4 and "site" in json.dumps(srv.patches[0])
+
+
+# -- /new temp, /new local and the rest are one move too ------------------------------------
+
+async def test_a_temporary_chat_mid_turn_leaves_the_running_one_as_it_was():
+    srv, app = make()
+    async with app.run_test(size=(100, 30)) as pilot:
+        await open_chat(pilot, app, srv)
+        assert await wait_for(lambda: app.cid == 4)
+        await send(pilot, app, "/new temp")
+        assert await wait_for(lambda: app.ephemeral and app.cid is None and not app.busy)
+        assert len(app.ptabs) == 1 and app.left[4] and srv.stops == []
+
+
+async def test_a_message_typed_before_the_new_chat_is_there_is_sent_the_way_it_was_asked_for():
+    """The race: /new temp right after enter waits for the turn's id, and what is typed in
+    that moment is for the temporary chat. Sent as an ordinary one it would be saved."""
+    srv, app = make(projects=["site"])
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause(0.3)
+        await send(pilot, app, "go")
+        assert await wait_for(lambda: srv.feeds)              # no `start` yet
+        await send(pilot, app, "/new temp")
+        assert await wait_for(lambda: app.moving is not None)
+        await send(pilot, app, "a secret")
+        await pilot.pause(0.1)
+        assert len(srv.posts) == 1
+        srv.feed.put({"type": "start", "conversation_id": 4})
+        assert await wait_for(lambda: len(srv.posts) == 2)
+        assert srv.posts[1]["message"] == "a secret" and srv.posts[1].get("ephemeral") is True
+        srv.feeds[1].put({"type": "start", "conversation_id": None},
+                         {"type": "final", "content": "ok"})
+        srv.feeds[1].close()
+        assert await wait_for(lambda: not app.busy)
 
 
 # -- what still waits -----------------------------------------------------------------------

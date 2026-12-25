@@ -318,11 +318,11 @@ async def test_delegated_results_carry_trust_note(tmp_env, monkeypatch):
                  [("web_read", '{"q": "ok"}')]])
     await _run(monkeypatch, model, dispatch)
     # round 1: successful research → trust note rides the result
-    assert any("do NOT re-fetch" in m for m in seen[1])
+    assert any("don't re-fetch" in m for m in seen[1])
     # round 2: failed spawn_agent → no trust note on that result
-    assert not any("do NOT re-fetch" in m for m in seen[2][-1:])
+    assert not any("don't re-fetch" in m for m in seen[2][-1:])
     # round 3: ordinary tool → no trust note
-    assert not any("do NOT re-fetch" in m for m in seen[3][-1:])
+    assert not any("don't re-fetch" in m for m in seen[3][-1:])
 
 
 async def test_handrolled_web_calls_draw_research_nudge_once(tmp_env, monkeypatch):

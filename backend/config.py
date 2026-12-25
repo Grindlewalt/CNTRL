@@ -350,11 +350,18 @@ class Settings(BaseSettings):
     recent_message_limit: int = 40
 
     # The explicit orchestrator (backend/plan.py): how many checklist items run
-    # at once (clamped to the funnel's fan-out cap), how many times a failed
-    # item is re-spawned, and how long an item may go without a tool call or a
-    # message before the runner nudges it (and, one window later, re-spawns it
-    # once). The tick is how often the runner reconciles operator edits.
-    plan_max_concurrent: int = 3
+    # at once, how many times a failed item is re-spawned, and how long an item
+    # may go without a tool call or a message before the runner nudges it (and,
+    # one window later, re-spawns it once). The tick is how often the runner
+    # reconciles operator edits.
+    # plan_max_concurrent is a new plan's default: 0 = from the host's cores and
+    # memory (plan.default_concurrency); a plan may ask for up to plan_concurrent_cap.
+    plan_max_concurrent: int = 0
+    plan_concurrent_cap: int = 64
+    # Items one plan may hold, and agents one run may start before it stops to ask
+    # the operator (a runaway guard: attempts are already bounded per item).
+    plan_max_items: int = 200
+    plan_max_spawns: int = 1000
     plan_attempts_max: int = 2
     plan_stall_seconds: int = 300
     # While a tool call is outstanding the item is working, not silent (a
@@ -363,6 +370,24 @@ class Settings(BaseSettings):
     # call counts as hung.
     plan_stall_call_seconds: int = 1800
     plan_tick_seconds: float = 5.0
+    # A cancelled attempt still hands its files home; its item starts again only
+    # when that is over. Past this long it is cancelled once more.
+    plan_close_seconds: float = 180.0
+    # The model provider answers 429 (or 529, overloaded): the item goes back to
+    # todo with its attempt returned and nothing new starts for this long, doubling
+    # up to the max each time the retry is refused too. After plan_rate_limit_tries
+    # refusals in a row the run pauses for the operator. This is what comes after
+    # model_busy_wait_seconds: a call waits that long by itself before it gives up.
+    plan_rate_limit_wait_seconds: float = 30.0
+    plan_rate_limit_wait_max: float = 900.0
+    plan_rate_limit_tries: int = 6
+    # An item's check command, and the tests on the merged branch before the pull
+    # request: how long one may run, and how many times a "done" that does not hold
+    # goes back to the same agent before the attempt counts as failed.
+    plan_check_timeout: int = 900
+    plan_check_tries: int = 3
+    # How many times a reviewer item may send the same item back.
+    plan_review_rounds: int = 2
     # Every plan item owns a block of plan_port_block ports on the shared box
     # (one network namespace for all items and projects), handed out round-robin
     # from plan_port_base so a server an item leaves running does not collide with
@@ -395,8 +420,13 @@ class Settings(BaseSettings):
     # (tool specs, rule injection, chars/4 estimate error). After
     # compact_failures_max consecutive summarize failures a conversation
     # falls back to the plain recent_message_limit window.
+    # A chat turn is sized by its own model: the provider catalogue's context,
+    # with this as the most any model gets (lower it to compact sooner).
     # v4-flash is a 1M-token window (input + output share it); 64k was v3's.
     model_context_window: int = 1_000_000
+    # ...and what a model the catalogue does not know is taken to have. A local
+    # server with a smaller window needs this lowered to match.
+    unknown_model_context: int = 64_000
     compact_buffer_tokens: int = 8_000
     compact_recent_fraction: float = 0.3
     compact_failures_max: int = 3
@@ -452,11 +482,17 @@ class Settings(BaseSettings):
     # research instead of reading pages itself. 0 disables.
     web_handroll_nudge: int = 6
 
-    # Transient model-API failures (connect errors, 5xx) retry with exponential
-    # backoff — but only if no tokens have streamed to the client yet, so a
-    # retry can never duplicate visible output.
+    # Transient model-API failures (connect errors, dropped streams, 5xx) retry
+    # with exponential backoff; a retry event voids what had already streamed.
     model_retries: int = 2
     model_retry_backoff_seconds: float = 0.5
+    # A provider that refuses calls for a while (429, 529, 503) is waited out
+    # instead: Retry-After when it sends one, else a backoff that starts at
+    # `backoff` and doubles up to a minute. `wait` is the most ONE model call waits
+    # in total before its turn fails (0 = do not wait). Agents on the same model
+    # wait together. Host only: the guest never retries (agent/adapters.py).
+    model_busy_wait_seconds: float = 600
+    model_busy_backoff_seconds: float = 2.0
 
     # Token budget (chars/4 estimate) for the active-project block of the
     # system prompt: project.md plus the operator-ticked context files. Files
@@ -660,6 +696,11 @@ class Settings(BaseSettings):
     # a call's arguments, is cut to this many characters; the last 30 calls
     # are kept (compaction.FAILED_TURN_TRACE_CALLS). 0 turns the replay off.
     failed_turn_trace_chars: int = 600
+    # Every other past turn that did something leaves a record in the model's
+    # history: files changed, commands and how they ended, failures
+    # (backend/turnrecord.py), in about this many characters (~300 tokens); the
+    # older turns get a third. 0 turns the records off.
+    turn_trace_chars: int = 1_200
     # Sampling for the local tier only (never sent to DeepSeek). A 4B with a
     # prose-heavy history loops on its own last phrasing; a small presence
     # penalty is the cheap half of the fix. The token cap is a runaway guard —

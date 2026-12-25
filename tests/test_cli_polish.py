@@ -51,7 +51,7 @@ async def test_help_dialog_uses_most_of_the_terminal():
     srv, app = make_app()
     async with app.run_test(size=(160, 40)) as pilot:
         await pilot.pause(0.3)
-        app.dispatch("/help")
+        app.dispatch("/help all")
         assert await wait_for(lambda: top(app) == "Help")
         await pilot.pause(0.2)
         assert app.screen.query_one("#dialog").size.width >= 100
@@ -168,7 +168,7 @@ async def test_picker_hint_stays_visible_on_24_rows():
             return None
         app.run_worker(app.pick("Models", model_rows(), None, hint="enter pins the model",
                                 actions={"space": ("on/off", noop),
-                                         "d": ("make default", noop)}))
+                                         "ctrl+s": ("make default", noop)}))
         assert await wait_for(lambda: top(app) == "Picker")
         await pilot.pause(0.2)
         dlg, hint = app.screen.query_one("#dialog"), app.screen.query_one("#dialog-hint")
@@ -287,7 +287,7 @@ async def test_sessions_picker_does_not_repeat_its_own_hint():
 def test_fit_row_drops_whole_hints_by_rank_and_the_right_side_first():
     left = [("enter send", "a", 0), ("ctrl+j newline", "b", 1), ("/ commands", "c", 2),
             ("@ file", "d", 3), ("! shell", "e", 4)]
-    right = [("ctrl+x leader", "R1", 2), ("ctrl+p commands", "R2", 3)]
+    right = [("ctrl+x more", "R1", 2), ("ctrl+p commands", "R2", 3)]
     assert jav3.fit_row(left, right, 120) == ("a · b · c · d · e", "R1 · R2")
     lm, rm = jav3.fit_row(left, right, 73)         # 80 columns less the prompt's margins
     assert (lm, rm) == ("a · b · c · d", "R1")
@@ -308,7 +308,7 @@ async def test_80_column_status_row_shows_whole_hints_and_the_armed_esc_message(
         await pilot.pause(0.3)
         left, right = status_text(app)
         assert left.startswith("enter send · ctrl+j newline · / commands")
-        assert "@" not in left.replace("@ file", "") and right.startswith("ctrl+x leader")
+        assert "@" not in left.replace("@ file", "") and right.startswith("ctrl+x more")
         assert len(left) + len(right) + 2 <= app.query_one("#status").size.width
         await open_chat(pilot, app, srv)
         app.unread, app.esc_armed = 5, time.monotonic()

@@ -32,6 +32,13 @@ and the tool_calls ledger see exactly what they saw before.
   plan item, the /local tools in a local chat), or when the host marked its
   specs `load` (used earlier in this conversation; a Gitea-backed project).
   A core tool used earlier never loads its section: it was shown anyway.
+* The list is part of the prefix a provider caches, and a change in it makes the
+  provider read everything after the change again. So the core and `tools` lead,
+  always the same, and the loaded sections follow in the order they were loaded:
+  a load only appends. When the ceiling forces one out, it is, of the sections
+  not used recently, the one furthest back. `carried()` replays the
+  conversation's calls so that the next turn starts with the list this one
+  ended with.
 
 Pure: copied verbatim into the guest package (backend/vm/guest_pkg.py), so a
 host turn and a guest turn expose tools the same way.
@@ -56,7 +63,9 @@ EXAMPLE_MAX = 160        # one action's sample call (`example:` in its TOOL.md)
 # that load along with an autoloaded one; `guide` names the navigation
 # playbook block that rides the section when it loads; `lead` puts a merged
 # tool's first-step actions first; `notes_max` overrides MERGED_NOTES_MAX;
-# `list_actions` names a merged tool's actions in the `tools` listing.
+# `list_actions` names a merged tool's actions in the `tools` listing; `hold`
+# keeps the section once one of its tools has run (children may be working, and
+# the tools to wait for them and talk to them are in it).
 SECTIONS: dict[str, dict] = {
     "files": {"about": "project files and the sandbox: read, write, edit, search, run code"},
     "project": {
@@ -121,7 +130,7 @@ SECTIONS: dict[str, dict] = {
                     r"checklist|schedules?|scheduled|every (day|morning|evening|night|hour|week|"
                     r"weekday|monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
                     r"\d+ ?(m|min|mins|minutes|h|hours))|daily|weekly|hourly|cron|remind)\b",
-        "lead": ["spawn", "spawn_temp", "send"]},
+        "hold": True, "lead": ["spawn", "spawn_temp", "send"]},
     "plans": {"about": "the running plan: status, repairs, an item's report",
               "merged": "The running plan, the team's checklist: follow it, repair a failed "
                         "or blocked item, report your own item's outcome.",
@@ -281,20 +290,28 @@ class View:
         self.strict = any("section" in s for s in self.specs)
         self.loaded: set[str] = set()
         self._order: list[str] = []         # loaded sections, least recently used first
+        self._placed: list[str] = []        # loaded sections, in the order they are listed
+        self._used: set[str] = set()        # sections a tool of which ran (see `hold`)
+        self._touched: set[str] = set()     # sections loaded or used since drain_touched()
         self.guided: set[str] = set()
         if not self.active:
             return
         text = _latest_user_text(history)
         # the budget is filled in priority order: autoload, then sections used
-        # earlier in this conversation, then a tool named in the message, then
-        # triggers. One that does not fit is not preloaded; it loads on demand
+        # earlier in this conversation (the last used first), then a tool named
+        # in the message, then triggers. One that does not fit is not
+        # preloaded; it loads on demand
         tiers: list[list[str]] = [[], [], [], []]
+        marks: dict[str, tuple[int, int]] = {}
         for u in deferred:
             sec = self.section_of(u)
             meta = SECTIONS.get(sec) or {}
+            mark = self._mark(u)
+            if mark:
+                marks.setdefault(sec, mark)
             if meta.get("autoload"):
                 tier = 0
-            elif self._marked(u):
+            elif mark:
                 tier = 1
             elif self._named_in(u, text):
                 tier = 2
@@ -304,6 +321,7 @@ class View:
                 continue
             if sec not in tiers[tier]:
                 tiers[tier].append(sec)
+        tiers[1].sort(key=lambda sec: -marks[sec][1])
         have = {self.section_of(u) for u in deferred}
         for tier, secs in enumerate(tiers):
             for sec in secs:
@@ -316,11 +334,25 @@ class View:
                     continue
                 for g in group:
                     self._touch(g)
+            if tier == 1:
+                # as the last turn left them: its order in the list, its recency
+                carried = [sec for sec in marks if sec in self.loaded]
+                self._placed.sort(key=lambda sec: marks.get(sec, (0, 0))[0])
+                for sec in sorted(carried, key=lambda sec: marks[sec][1]):
+                    self._touch(sec)
+                self._used.update(carried)
 
     def _touch(self, sec: str) -> None:
         if sec in self._order:
             self._order.remove(sec)
         self._order.append(sec)
+        self._touched.add(sec)
+        if sec not in self._placed:
+            self._placed.append(sec)        # a use never moves a section in the list
+
+    def drain_touched(self) -> set[str]:
+        out, self._touched = self._touched, set()
+        return out
 
     def _count(self) -> int:
         """len(self.wire()) without building the specs."""
@@ -337,19 +369,33 @@ class View:
                 out.update(meta.get("with") or ())
         return out
 
+    def _victim(self, spare: set[str]) -> str | None:
+        """The section to put away: of those not used recently (the older half),
+        the one furthest back in the list, because a provider reads everything
+        after the gap again. One near the front can so outlast its use; the next
+        turn drops it once it is PRELOAD_RECENT_CALLS old (chat.py). A held
+        section goes only when no other can."""
+        old = [sec for sec in self._order if sec in self.loaded and sec not in spare]
+        old = [sec for sec in old if not self._held(sec)] or old
+        old = old[:(len(old) + 1) // 2]
+        return max(old, key=self._placed.index, default=None)
+
+    def _held(self, sec: str) -> bool:
+        return sec in self._used and bool((SECTIONS.get(sec) or {}).get("hold"))
+
     def _evict(self, keep: str) -> str:
-        """Put away least recently used sections until the list fits. Never
-        `keep` (just loaded), its companions, or a protected section; if
-        nothing else can go, the list stays long. Returns the note."""
+        """Put sections away until the list fits. Never `keep` (just loaded), its
+        companions, or a protected section; if nothing else can go, the list
+        stays long. Returns the note."""
         keep_set = {keep, *((SECTIONS.get(keep) or {}).get("with") or ())}
         notes = []
         while self._count() > MAX_VISIBLE:
-            prot = self._protected() | keep_set
-            victim = next((s for s in self._order if s in self.loaded and s not in prot), None)
+            victim = self._victim(self._protected() | keep_set)
             if victim is None:
                 break
             self.loaded.discard(victim)
             self._order.remove(victim)
+            self._placed.remove(victim)
             notes.append(f"[section '{victim}' was put away to keep your tool list short; "
                          f"calling one of its tools or tools(section=\"{victim}\") brings it back.]")
         return "\n".join(notes)
@@ -366,8 +412,14 @@ class View:
     def is_core(self, unit: str) -> bool:
         return any(self.by_name[m].get("core") is True for m in self._members(unit))
 
-    def _marked(self, unit: str) -> bool:
-        return any(self.by_name[m].get("load") is True for m in self._members(unit))
+    def _mark(self, unit: str) -> tuple[int, int] | None:
+        """(place in the list, recency) the host marked this unit's section with
+        (mark_load); a bare True says only that it should load."""
+        for m in self._members(unit):
+            mark = self.by_name[m].get("load")
+            if mark:
+                return (0, 0) if mark is True else (int(mark[0]), int(mark[1]))
+        return None
 
     def _named_in(self, unit: str, text: str) -> bool:
         if not text:
@@ -403,18 +455,27 @@ class View:
         return dict(sorted(out.items(),
                            key=lambda kv: order.index(kv[0]) if kv[0] in order else len(order)))
 
+    def listed(self) -> list[str]:
+        """The loaded sections in the order the model sees them."""
+        placed = [sec for sec in self._placed if sec in self.loaded]
+        return placed + [sec for sec in self.sections()
+                         if sec in self.loaded and sec not in placed]
+
     # --- what the model gets ---------------------------------------------------
 
     def wire(self) -> list[dict]:
-        """The specs to send this round, in a stable order (registry order,
-        so a section loaded now and preloaded next turn give the same prefix)."""
-        out = []
-        for u in self.units:
-            if self.visible(u):
-                out.append(self._merged(u) if u in self.groups else wire(self.by_name[u]))
+        """The specs to send this round: the core (registry order) and `tools`,
+        the same on every round, then the loaded sections in the order they were
+        loaded. A load appends, so what the provider cached before it holds."""
+        out = [self._spec_of(u) for u in self.core_units()]
         if self.active:
             out.append(self._meta_spec())
+            secs = self.sections()
+            out += [self._spec_of(u) for sec in self.listed() for u in secs.get(sec, ())]
         return out
+
+    def _spec_of(self, unit: str) -> dict:
+        return self._merged(unit) if unit in self.groups else wire(self.by_name[unit])
 
     def _merged(self, group: str) -> dict:
         meta = SECTIONS.get(group) or {}
@@ -514,12 +575,8 @@ class View:
 
     def start_guides(self) -> str:
         """Playbooks for the sections visible from the first round."""
-        secs = []
-        for u in self.units:
-            sec = self.section_of(u)
-            if sec and self.visible(u) and sec not in secs:
-                secs.append(sec)
-        return "\n\n".join(g for g in (self._guide(s) for s in secs) if g)
+        secs = [self.section_of(u) for u in self.core_units()] + self.listed()
+        return "\n\n".join(g for g in (self._guide(s) for s in dict.fromkeys(secs) if s) if g)
 
     def _unit_line(self, unit: str) -> str:
         if unit in self.groups:
@@ -612,9 +669,11 @@ class View:
 
     def _autoload_note(self, unit: str) -> str:
         sec = self.section_of(unit)
-        if self.visible(unit) or not sec:
-            if sec and self.active and sec in self.loaded:
-                self._touch(sec)            # a call keeps its section warm
+        if not sec or not self.active or self.is_core(unit):
+            return ""                       # a core tool says nothing about its section
+        self._used.add(sec)
+        if sec in self.loaded:
+            self._touch(sec)                # a call keeps its section warm
             return ""
         guide = self._load(sec)
         tools = ", ".join(self._unit_line(u) for u in self.sections().get(sec, []))
@@ -658,11 +717,42 @@ def sections_for(names, specs) -> set[str]:
     return out
 
 
+def carried(specs, calls, first=(), recent: int | None = None) -> dict[str, int]:
+    """What the next turn should start with: the sections a view ends up showing
+    after `first` (loaded up front on every turn) and then `calls` ([(name,
+    args)], oldest first), as {section: recency}, in the order they are listed.
+    Replaying the calls through the same view gives the same loads and the same
+    evictions, so the list the provider cached last turn is sent again. A
+    section last used more than `recent` calls ago is left out."""
+    v = View([{k: s[k] for k in s if k != "load"} for s in specs or ()])
+    if not v.active:
+        return {}
+    for sec in first:
+        if sec in v.sections():
+            v._load(sec)
+    last: dict[str, int] = {}
+    calls = list(calls)
+    for i, (name, args) in enumerate(calls):
+        if v.is_meta(name):
+            v.meta_call(args)
+        else:
+            v.resolve(name, args)
+        last.update(dict.fromkeys(v.drain_touched(), i))
+    return {sec: v._order.index(sec) for sec in v.listed()
+            if recent is None or sec in first or len(calls) - last.get(sec, 0) <= recent}
+
+
 def mark_load(specs, sections) -> list[dict]:
-    """`specs` with every spec in `sections` marked to load at turn start
-    (the host's hint: used earlier in this conversation, a Gitea project)."""
-    sections = set(sections or ())
-    return [{**s, "load": True} if s.get("section") in sections else s
+    """`specs` with every spec in `sections` marked to load at turn start (the
+    host's hint: used earlier in this conversation, a Gitea project). `sections`
+    in list order; a mapping also says how recently each was used (carried())."""
+    if isinstance(sections, (set, frozenset)):          # no order of its own: a fixed one
+        order = list(SECTIONS)
+        sections = sorted(sections, key=lambda s: (order.index(s) if s in order
+                                                   else len(order), s))
+    ranks = sections if isinstance(sections, dict) else {s: 0 for s in sections or ()}
+    marks = {sec: [i, rank] for i, (sec, rank) in enumerate(ranks.items(), 1)}
+    return [{**s, "load": marks[s["section"]]} if s.get("section") in marks else s
             for s in specs or ()]
 
 

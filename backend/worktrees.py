@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -116,32 +117,70 @@ async def base_snapshot(slug: str, job_id: str | int) -> str:
     return sha
 
 
-async def _materialize(git_dir: Path, dest: Path, tree_ish: str) -> None:
-    import io
-    import tarfile
+async def _raw(git_dir: Path, *args: str, stdin: bytes | None = None) -> bytes:
+    """gitsafe.git for output that is bytes (file contents, names as they are)."""
     from . import gitsafe
     proc = await asyncio.create_subprocess_exec(
-        "git", *gitsafe.HARDEN, f"--git-dir={git_dir}", "archive", "--format=tar", tree_ish,
+        "git", *gitsafe.HARDEN, f"--git-dir={git_dir}", *args,
+        stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         env=gitsafe._env(None))
-    out, err = await proc.communicate()
+    out, err = await proc.communicate(stdin)
     if proc.returncode != 0:
-        raise gitsafe.GitError(f"git archive failed: {err.decode()[:300]}")
+        raise gitsafe.GitError(f"git {args[0]} failed: {err.decode(errors='replace')[:300]}")
+    return out
+
+
+async def _materialize(git_dir: Path, dest: Path, tree_ish: str, only=None) -> None:
+    """Write `tree_ish`'s files into `dest` (just the paths in `only`, when given), byte
+    for byte. Not `git archive`: that leaves out what a .gitattributes marks
+    export-ignore, and what is missing from a copy its next commit deletes."""
+    entries = []
+    for e in (await _raw(git_dir, "ls-tree", "-r", "-z", "--full-tree", tree_ish)).split(b"\0"):
+        if e:
+            meta, name = e.split(b"\t", 1)
+            mode, kind, sha = meta.split()
+            rel = os.fsdecode(name)
+            if kind == b"blob" and (only is None or rel in only):
+                entries.append((mode, sha, rel))
     dest.mkdir(parents=True, exist_ok=True)
-    root_ = dest.resolve()
-    with tarfile.open(fileobj=io.BytesIO(out)) as tf:
-        for m in tf.getmembers():
-            if not (m.isfile() or m.isdir()):
-                continue
-            target = (dest / m.name).resolve()
-            if root_ != target and root_ not in target.parents:
-                continue
-            tf.extract(m, dest)
+    for i in range(0, len(entries), 500):
+        part = entries[i:i + 500]
+        data = await _raw(git_dir, "cat-file", "--batch",
+                          stdin=b"".join(sha + b"\n" for _, sha, _ in part))
+        await asyncio.to_thread(_write_entries, dest, part, data)
+
+
+def _write_entries(dest: Path, entries: list, data: bytes) -> None:
+    """`data` is `git cat-file --batch` of the entries' blobs, in order."""
+    top, at = dest.resolve(), 0
+    for mode, _sha, rel in entries:
+        end = data.index(b"\n", at)
+        size = int(data[at:end].split()[2])
+        body, at = data[end + 1:end + 1 + size], end + 1 + size + 1
+        f = dest / rel
+        parent = f.parent.resolve()
+        if parent != top and top not in parent.parents:
+            continue                                  # through a link that leaves the copy
+        f.parent.mkdir(parents=True, exist_ok=True)
+        if f.is_symlink():
+            f.unlink()
+        if mode == b"120000":
+            # a link inside the copy is made as it is (left out, the copy's next commit
+            # would delete it from the project); one that points outside is not
+            to = os.fsdecode(body)
+            aim = (parent / to).resolve()
+            if not to.startswith("/") and (aim == top or top in aim.parents):
+                f.unlink(missing_ok=True)
+                f.symlink_to(to)
+            continue
+        f.write_bytes(body)
+        f.chmod(0o755 if mode == b"100755" else 0o644)
 
 
 async def create(slug: str, job_id: str | int, part: str, base: str) -> Work:
     """Materialize the copy for `part` at `base` (agent/<job6>-<part> created there),
-    or return the existing one (a retry of the same item reuses its copy)."""
+    or return the existing one as it is (`bring_in` puts newer work into it)."""
     from . import gitsafe
     w = resolve(work_key(slug, job_id, part))
     if not w.dir.exists() or not any(w.dir.iterdir()):
@@ -150,6 +189,50 @@ async def create(slug: str, job_id: str | int, part: str, base: str) -> Work:
         await gitsafe.git(w.git_dir, "update-ref", f"refs/heads/{w.branch}", base,
                           check=True)
     return w
+
+
+async def bring_in(key: str, shas: list[str], message: str) -> list[str]:
+    """Merge the commits `shas` into an existing copy: onto its branch, and into its files.
+    Only the paths the merge changes are touched, so a file git ignores stays. Returns the
+    paths that conflicted: they hold conflict markers, for whoever works in the copy next
+    to settle. A commit the copy already has is nothing to do."""
+    from . import gitsafe
+    w = resolve(key)
+    ref = f"refs/heads/{w.branch}"
+    await gitsafe.snapshot(w.git_dir, w.dir, ref, f"cntrl {w.part}: before newer work came in",
+                           start=await gitsafe.rev(w.git_dir, ref))
+    old = tip = await gitsafe.rev(w.git_dir, ref)
+    marked: list[str] = []
+    for sha in shas:
+        if await is_ancestor(w.git_dir, sha, tip):
+            continue
+        if await is_ancestor(w.git_dir, tip, sha):
+            tip = sha
+            continue
+        tree, conflicts = await merge_tree(w.git_dir, tip, sha)
+        tip = await commit_tree(w.git_dir, tree, [tip, sha], message)
+        marked += [c for c in conflicts if c not in marked]
+    if tip != old:
+        await _update_files(w, old, tip)
+        await set_ref(w.git_dir, ref, tip)
+    return marked
+
+
+async def _update_files(w: Work, old: str, new: str) -> None:
+    """Turn the copy's files from commit `old` into commit `new`, touching only the paths
+    that differ between the two."""
+    from .fsutil import safe_join
+    changed = await changed_files(w.git_dir, old, new)
+    from . import gitsafe
+    _, out, _ = await gitsafe.git(w.git_dir, "ls-tree", "-r", "-z", "--name-only", new,
+                                  check=True)
+    there = set(out.split("\0"))
+    for rel in changed:
+        if rel not in there:
+            f = safe_join(w.dir, rel)
+            if f.is_file() or f.is_symlink():
+                f.unlink()
+    await _materialize(w.git_dir, w.dir, new, {rel for rel in changed if rel in there})
 
 
 async def remove(key: str, *, delete_branch: bool = True) -> None:
@@ -183,13 +266,31 @@ def _live_jobs() -> set[str]:
     return tags
 
 
+async def _requested_jobs() -> set[str]:
+    """job6 tags of merge requests that still wait for the operator: approving one merges
+    its branch, so it outlives the plan that a newer one has replaced in the project."""
+    import json
+    from .db import get_db
+    db = await get_db()
+    try:
+        async with db.execute("SELECT name FROM sqlite_master WHERE name = 'git_requests'") as cur:
+            if await cur.fetchone() is None:
+                return set()
+        async with db.execute("SELECT payload FROM git_requests WHERE kind = 'merge' "
+                              "AND status = 'pending'") as cur:
+            rows = await cur.fetchall()
+    finally:
+        await db.close()
+    return {job_tag(j) for r in rows if (j := json.loads(r["payload"] or "{}").get("job_id"))}
+
+
 async def reap() -> list[str]:
     """At startup and hourly: copies with no live or pending job. Returns removed keys."""
     out: list[str] = []
     r = root()
     if not r.is_dir():
         return out
-    live = _live_jobs()
+    live = _live_jobs() | await _requested_jobs()
     for d in sorted(r.iterdir()):
         m = KEY_RE.match(d.name)
         if m and m["job"] not in live:
@@ -206,17 +307,17 @@ async def merge_tree(git_dir: Path, a: str, b: str) -> tuple[str, list[str]]:
     is found from history, so both must descend from the job's base."""
     from . import gitsafe
     rc, out, err = await gitsafe.git(git_dir, "merge-tree", "--write-tree", "--name-only",
-                                     a, b)
-    lines = out.split("\n")
-    tree = lines[0].strip()
+                                     "-z", a, b)
+    parts = out.split("\0")          # -z: names as they are, not quoted
+    tree = parts[0].strip()
     if rc not in (0, 1) or len(tree) < 40:
         raise gitsafe.GitError(f"git merge-tree failed: {(err or out).strip()[:300]}")
     paths: list[str] = []
     if rc == 1:
-        for ln in lines[1:]:
-            if not ln.strip():
+        for name in parts[1:]:
+            if not name:
                 break
-            paths.append(ln.strip())
+            paths.append(name)
     return tree, paths
 
 
@@ -238,9 +339,9 @@ async def is_ancestor(git_dir: Path, anc: str, desc: str) -> bool:
 
 async def changed_files(git_dir: Path, a: str, b: str) -> list[str]:
     from . import gitsafe
-    _, out, _ = await gitsafe.git(git_dir, "diff-tree", "-r", "--name-only", "--no-renames",
-                                  a, b)
-    return [x for x in out.split("\n") if x]
+    _, out, _ = await gitsafe.git(git_dir, "diff-tree", "-r", "-z", "--name-only",
+                                  "--no-renames", a, b)
+    return [x for x in out.split("\0") if x]
 
 
 async def set_ref(git_dir: Path, ref: str, sha: str) -> None:

@@ -372,7 +372,11 @@ async def test_a_turn_after_a_normal_answer_carries_no_replay(client, monkeypatc
     seen2 = []
     await _say(client, monkeypatch, "thanks", _guest(seen2), cid=cid)
     await _settle(cid)
-    assert not any("tool_calls" in m or _is_note(m) for m in seen2[0])
+    # its calls are not replayed; one of them carries the record of the turn
+    # (turnrecord.py, tests/test_context_carry.py)
+    assert not any(_is_note(m) for m in seen2[0])
+    assert [m["content"].split("\n")[1].startswith("[This turn, recorded by the harness")
+            for m in seen2[0] if m["role"] == "tool"] == [True]
 
 
 async def test_the_replay_follows_the_setting(client, monkeypatch):

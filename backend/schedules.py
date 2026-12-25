@@ -10,11 +10,12 @@ import datetime as dt
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from . import narration
+from . import autonomy, narration
 from .agent.loop import db_tool_sink
+from .agent.tools.registry import load_registry, openai_tool_specs
 from .vm.turn import run_agent_turn
 from . import providers
-from .agents_run import run_agent_headless
+from .agents_run import _project_autonomy, record_failure, run_agent_headless
 from .auth import require_user
 from .db import get_db, open_conversation
 from .memory import assemble_system_prompt
@@ -320,6 +321,7 @@ async def run_now(sid: int):
 async def _run_jarvis_headless(task: str, project_slug: str | None,
                                model: str | None = None) -> str:
     db = await get_db()
+    conversation_id = rec = None
     try:
         title = "[scheduled] " + " ".join(task.split())[:40]
         conversation_id = await open_conversation(
@@ -330,6 +332,10 @@ async def _run_jarvis_headless(task: str, project_slug: str | None,
         await db.commit()
         active = project_slug if project_slug else None
         system_prompt = await assemble_system_prompt(db, active=active)
+        # nobody watches a scheduled run: it gets what the project's autonomy
+        # setting allows, like any headless run (tools=None is the whole registry)
+        tools = openai_tool_specs(autonomy.filter_entries(
+            load_registry(), await _project_autonomy(db, active)))
         # own fetch-ledger scope per run — a daily schedule re-reads the same
         # pages every morning by design
         from . import runtime
@@ -338,27 +344,31 @@ async def _run_jarvis_headless(task: str, project_slug: str | None,
         # globally active project (host loop path; the guest envelope pins it)
         ptoken = runtime.active_project.set(active)
         cidtoken = runtime.conversation_id.set(conversation_id)
-        final = ""
+        final, reasoning = "", None
         rec = narration.Recorder(db, conversation_id)
         try:
             async for ev in run_agent_turn(conversation_id, system_prompt,
-                                           [{"role": "user", "content": task}],
+                                           [{"role": "user", "content": task}], tools=tools,
                                            active_project=active, model_name=model,
                                            on_tool_call=db_tool_sink(db, conversation_id)):
                 await rec.feed(ev)
                 if ev["type"] == "final":
-                    final = ev["content"]
+                    final, reasoning = ev["content"], ev.get("reasoning")
         finally:
             runtime.conversation_id.reset(cidtoken)
             runtime.active_project.reset(ptoken)
             runtime.web_session.reset(wtoken)
         cur = await db.execute(
-            "INSERT INTO messages (conversation_id, role, content, model) "
-            "VALUES (?, 'assistant', ?, ?)",
-            (conversation_id, final, providers.turn_model_id(model)))
+            "INSERT INTO messages (conversation_id, role, content, model, deepseek_reasoning) "
+            "VALUES (?, 'assistant', ?, ?, ?)",
+            (conversation_id, final, providers.turn_model_id(model), reasoning))
         await db.commit()
         await rec.link(cur.lastrowid)
         return final
+    except (Exception, asyncio.CancelledError) as e:
+        if conversation_id is not None:
+            await record_failure(db, conversation_id, e, rec)
+        raise
     finally:
         await db.close()
 

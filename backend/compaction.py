@@ -9,13 +9,17 @@ on the conversation row, so a long chat pays for each compaction once — not a
 re-summarize every turn. Replaces the old silent 40-message cliff.
 
 The trigger is an EFFECTIVE window — context minus reserved output minus a
-buffer for tool specs / rule injections / estimate error — not the raw window.
-"""
-import json
+buffer for tool specs / rule injections / estimate error — not the raw window,
+and the context is that of the model the turn runs on (the provider catalogue).
 
+A past turn's tool work comes back as a short record (turnrecord.py), not as its
+output.
+"""
 import aiosqlite
 
-from .agent.model import model
+from . import providers, turnrecord
+from .agent.adapters import DEFAULT_MAX_OUTPUT
+from .agent.model import model, replays_reasoning
 from .config import settings
 from .memory import estimate_tokens
 
@@ -25,6 +29,13 @@ from .memory import estimate_tokens
 # it. Everything that needs to know "this turn died" asks is_failed_turn.
 FAILED_TURN_PREFIX = "(turn failed:"
 FAILED_TURN_PREFIXES = (FAILED_TURN_PREFIX, "(guest loop error:")
+
+# A turn's record (turnrecord.py) is written out for the newest turns and cut to a
+# third for the ones before them. The line between the two moves RECORD_STEP turns
+# at a time: moved by every turn, it would change the history in the middle on
+# every request and lose the provider's prefix cache from there on.
+RECORDS_FULL = 3
+RECORD_STEP = 4
 
 # The most tool calls of a dead turn that go back into the model's history. A
 # turn that ran 300 calls before the guest dropped must not put 300 results in
@@ -43,6 +54,10 @@ SUMMARY_SYSTEM = """You are compacting an assistant conversation so it can \
 continue in less space. You have NO tools — tool calls will be REJECTED and \
 waste your only turn. Output only the summary, no preamble.
 
+If the transcript opens with a summary of even earlier conversation, that is the \
+only record left of that part: carry everything in it that can still matter into \
+the sections below.
+
 Summarize the conversation with exactly these sections:
 1. Primary request and intent — what the operator is trying to get done.
 2. Key facts, files and snippets — paths, names, numbers, decisions (verbatim
@@ -59,38 +74,87 @@ Summarize the conversation with exactly these sections:
 _failures: dict[int, int] = {}
 
 
-def effective_window(window: int | None = None) -> int:
+def _model_limits(model_name: str | None, base_url: str | None = None) -> tuple[int, int, int]:
+    """(context, room kept for the answer, safety buffer) of a model, in tokens.
+    The numbers are the provider catalogue's. One it does not know (a local
+    endpoint, a model newer than the list) is taken for a small one: too little
+    history costs a summary, too much fails every turn of the chat from then on."""
+    try:
+        info = providers.resolve(model_name, base_url).info
+    except providers.ProviderError:     # switched off or gone: the turn will say so itself
+        pid, mid = providers.split_id(model_name or "")
+        info = providers.model_info(pid, mid) if pid else None
+    info = info or {}
+    ctx = min(info.get("ctx") or settings.unknown_model_context, settings.model_context_window)
+    # the request asks for the model's whole output cap (agent/adapters.py), and most
+    # providers refuse one whose input and output together pass the context
+    out = (min(info["max_output"], settings.model_max_tokens, ctx // 2) if info.get("max_output")
+           else min(DEFAULT_MAX_OUTPUT, settings.model_max_tokens, ctx // 4))
+    return ctx, out, min(settings.compact_buffer_tokens, ctx // 10)
+
+
+def effective_window(window: int | None = None, model_name: str | None = None,
+                     base_url: str | None = None) -> int:
     """Room for system prompt + history. `window` overrides the computed
     default outright — callers that know their real budget (the voice local
     tier, which runs in llama.cpp's 16k slot and can measure its own tool
-    specs) pass it rather than being sized against DeepSeek's 1M."""
+    specs) pass it rather than being sized against DeepSeek's 1M. With a model
+    named, the size is that model's, less what the turn's own tool results may
+    add before the loop starts dropping them (eviction_chars)."""
     if window is not None:
         return window
-    return (settings.model_context_window - settings.model_max_tokens
-            - settings.compact_buffer_tokens)
+    if model_name is None:
+        return (settings.model_context_window - settings.model_max_tokens
+                - settings.compact_buffer_tokens)
+    ctx, out, buffer = _model_limits(model_name, base_url)
+    return ctx - out - buffer - min(settings.tool_result_pressure_chars // 4 or ctx, ctx // 4)
+
+
+def eviction_chars(model_name: str | None, base_url: str | None = None) -> int:
+    """How big a turn's context may grow before the loop drops old tool results
+    (settings.tool_result_pressure_chars), less for a model it would not fit."""
+    ctx, out, buffer = _model_limits(model_name, base_url)
+    return min(settings.tool_result_pressure_chars, (ctx - out - buffer) * 4 * 8 // 10)
+
+
+def _tokens(m: dict) -> int:
+    """A row's size in the history, with the record that rides ahead of it and the
+    reasoning that goes back with it."""
+    return estimate_tokens(m.get("content") or "") + estimate_tokens(m.get("reasoning") or "") + sum(
+        estimate_tokens(t.get("content") or "") + sum(
+            estimate_tokens(c["function"]["arguments"]) for c in t.get("tool_calls") or ())
+        for t in m.get("record") or ())
 
 
 def history_tokens(history: list[dict]) -> int:
-    return sum(estimate_tokens(m.get("content") or "") for m in history)
+    return sum(_tokens(m) for m in history)
+
+
+def _history_room(system_prompt: str, window: int) -> int:
+    """What is left for the history, in tokens. A system prompt that fills the
+    window still leaves a quarter: no summary makes the prompt smaller, and
+    trying would cost a model call on every turn."""
+    return max(window - estimate_tokens(system_prompt), window // 4)
 
 
 def needs_compaction(system_prompt: str, history: list[dict],
                      prior_summary: str | None,
                      window: int | None = None) -> bool:
-    total = (estimate_tokens(system_prompt)
-             + estimate_tokens(prior_summary or "")
-             + history_tokens(history))
-    return total > effective_window(window)
+    total = estimate_tokens(prior_summary or "") + history_tokens(history)
+    return total > _history_room(system_prompt, effective_window(window))
 
 
-def split_index(history: list[dict]) -> int:
+def split_index(history: list[dict], most: int | None = None) -> int:
     """Index where the verbatim tail starts: walk back until roughly
-    compact_recent_fraction of the tokens are kept. Always summarizes at
-    least one message and always keeps at least the latest one."""
+    compact_recent_fraction of the tokens are kept, and never past `most` of
+    them. Always summarizes at least one message and always keeps at least the
+    latest one."""
     keep = history_tokens(history) * settings.compact_recent_fraction
     acc, idx = 0, len(history) - 1
     for i in range(len(history) - 1, -1, -1):
-        acc += estimate_tokens(history[i].get("content") or "")
+        acc += _tokens(history[i])
+        if most is not None and acc > most:
+            break
         idx = i
         if acc >= keep:
             break
@@ -111,12 +175,27 @@ def summary_messages(summary: str) -> list[dict]:
     ]
 
 
-async def _summarize(older: list[dict], prior_summary: str | None) -> str:
+def _transcript(older: list[dict], prior_summary: str | None) -> str:
+    """What the summarizer reads, within what it can take. The earlier summary
+    comes first and always whole up to half the room: it is all that is left of
+    that part of the chat, and keeping only the end of the transcript dropped it
+    without a word on the second compaction. The long messages give way next,
+    each keeping its start and its end; the short ones stay as they are."""
+    ctx, out, buffer = _model_limits(None)          # the summarizer is the default model
+    limit = min(settings.compact_transcript_max_chars, (ctx - out - buffer) * 3)
     parts = []
     if prior_summary:
-        parts.append(f"[summary of even earlier conversation]\n{prior_summary}")
-    parts += [f"[{m['role']}]\n{m.get('content') or ''}" for m in older]
-    transcript = "\n\n".join(parts)[-settings.compact_transcript_max_chars:]
+        label = "[summary of even earlier conversation]\n"
+        parts.append(label + turnrecord.elide(prior_summary, limit // 2 - len(label)))
+        limit -= len(parts[0]) + 2
+    texts = [f"[{m['role']}]\n{m.get('content') or ''}"
+             + (f"\n{m['work']}" if m.get("work") else "") for m in older]
+    cap = turnrecord.level([len(t) for t in texts], limit - 2 * len(texts))
+    return "\n\n".join(parts + [turnrecord.elide(t, cap) for t in texts])
+
+
+async def _summarize(older: list[dict], prior_summary: str | None) -> str:
+    transcript = _transcript(older, prior_summary)
     out = []
     async for ev in model.complete(
             [{"role": "system", "content": SUMMARY_SYSTEM},
@@ -130,14 +209,15 @@ async def _summarize(older: list[dict], prior_summary: str | None) -> str:
 
 
 async def compact(db: aiosqlite.Connection, conversation_id: int,
-                  rows: list[dict], prior_summary: str | None) -> str | None:
+                  rows: list[dict], prior_summary: str | None,
+                  most: int | None = None) -> str | None:
     """Summarize the older portion of `rows` ([{id, role, content}], oldest
-    first), persist the checkpoint, and return the new summary. Returns None
+    first; the tail that stays is at most `most` tokens), persist the checkpoint, and return the new summary. Returns None
     on failure (caller falls back to the recent-window cliff); the circuit
     breaker stops retrying a conversation that keeps failing."""
     if _failures.get(conversation_id, 0) >= settings.compact_failures_max:
         return None
-    split = split_index(rows)
+    split = split_index(rows, most)
     older = rows[:split]
     try:
         summary = await _summarize(older, prior_summary)
@@ -152,10 +232,11 @@ async def compact(db: aiosqlite.Connection, conversation_id: int,
     return summary
 
 
-async def load_history(db: aiosqlite.Connection,
-                       conversation_id: int) -> tuple[str | None, list[dict]]:
+async def load_history(db: aiosqlite.Connection, conversation_id: int,
+                       reasoning: bool = False) -> tuple[str | None, list[dict]]:
     """(summary, rows-after-checkpoint) for a conversation. Rows are oldest
-    first, each {id, role, content}. The 500-row DESC window is a sanity
+    first, each {id, role, content}, + `reasoning` where there is some and the
+    turn's provider wants it (model.replays_reasoning). The 500-row DESC window is a sanity
     backstop, not the compaction mechanism."""
     async with db.execute(
         "SELECT compact_summary, compact_upto FROM conversations WHERE id = ?",
@@ -164,17 +245,21 @@ async def load_history(db: aiosqlite.Connection,
     summary = conv["compact_summary"] if conv else None
     upto = (conv["compact_upto"] if conv else None) or 0
     async with db.execute(
-        "SELECT id, role, content FROM messages WHERE conversation_id = ? "
+        "SELECT id, role, content, deepseek_reasoning FROM messages WHERE conversation_id = ? "
         "AND id > ? ORDER BY id DESC LIMIT 500", (conversation_id, upto)) as cur:
         rows = await cur.fetchall()
-    return summary, [{"id": r["id"], "role": r["role"], "content": r["content"]}
+    return summary, [{"id": r["id"], "role": r["role"], "content": r["content"],
+                      **({"reasoning": r["deepseek_reasoning"]}
+                         if reasoning and r["deepseek_reasoning"] is not None else {})}
                      for r in reversed(rows)]
 
 
 async def assemble(db: aiosqlite.Connection, conversation_id: int,
                    system_prompt: str, tool_trace: int = 0,
                    window: int | None = None,
-                   failed_trace: int = 0) -> list[dict]:
+                   failed_trace: int = 0, turn_trace: int = 0,
+                   model_name: str | None = None,
+                   base_url: str | None = None) -> list[dict]:
     """The model-facing history for a turn: [summary messages?] + verbatim
     tail, compacting first if the effective window demands it. This is what
     chat.py hands to run_turn in place of the old LIMIT-40 query.
@@ -182,27 +267,127 @@ async def assemble(db: aiosqlite.Connection, conversation_id: int,
     `tool_trace` > 0 replays each past turn's tool calls alongside its prose,
     with every result truncated to that many characters — see _with_tool_trace.
     `window` is the real token budget for system + history when the caller
-    knows it (the voice local tier's 16k slot).
+    knows it (the voice local tier's 16k slot); otherwise it is sized for
+    `model_name` at `base_url`, the model the turn runs on.
     `failed_trace` > 0 replays the tool calls of a dead turn that sits directly
-    before the new message (and says so) — see _with_failed_turn. Moot when
-    `tool_trace` already replays every turn.
+    before the new message (and says so) — see _with_failed_turn.
+    `turn_trace` > 0 gives every other past turn a record of its tool work in
+    about that many characters — see _add_records.
+    Both are moot when `tool_trace` already replays every turn.
     """
-    summary, rows = await load_history(db, conversation_id)
+    window = effective_window(window, model_name, base_url)
+    room = _history_room(system_prompt, window)
+    reasoning = replays_reasoning(model_name, base_url)
+
+    async def load() -> tuple[str | None, list[dict]]:
+        summary, rows = await load_history(db, conversation_id, reasoning)
+        if turn_trace and not tool_trace:
+            await _add_records(db, conversation_id, rows, turn_trace)
+        return summary, rows
+
+    summary, rows = await load()
     if len(rows) > 1 and needs_compaction(system_prompt, rows, summary, window):
-        new_summary = await compact(db, conversation_id, rows, summary)
+        # half the room at most stays verbatim, or a chat that moved to a smaller
+        # model would be summarized and still not fit
+        new_summary = await compact(db, conversation_id, rows, summary, room // 2)
         if new_summary is not None:
-            summary, rows = await load_history(db, conversation_id)
+            summary, rows = await load()
         else:
             # circuit open / summarize failed: degrade to the old cliff
             rows = rows[-settings.recent_message_limit:]
-    rows = [r for r in rows if not _is_empty_interrupt(r["role"], r["content"])]
+    rows = [r for r in rows if r.get("record") or not _is_empty_interrupt(r["role"], r["content"])]
     if tool_trace:
         history = await _with_tool_trace(db, conversation_id, rows, tool_trace)
     elif failed_trace:
         history = await _with_failed_turn(db, conversation_id, rows, failed_trace)
     else:
-        history = [{"role": r["role"], "content": r["content"]} for r in rows]
-    return (summary_messages(summary) if summary else []) + history
+        history = _plain(rows)
+    return _fit((summary_messages(summary) if summary else []) + history, room)
+
+
+def _fit(history: list[dict], room: int) -> list[dict]:
+    """The history cut to `room` tokens when it is still over it: one pasted log
+    can be bigger than the model, and a failed summary leaves everything as it
+    was. A request that does not fit fails, and then so does every turn after it.
+    The newest message may take half; the longest of the others give way."""
+    sizes = [len(m.get("content") or "") for m in history]
+    room = room * 4 - 2 * len(history)          # chars, less estimate_tokens' rounding
+    # what was thought goes before what was said, the oldest first and never a part of it:
+    # DeepSeek wants it whole
+    thoughts = [len((m.get("provider_blocks") or {}).get("reasoning_content") or "")
+                for m in history]
+    for i, m in enumerate(history):
+        if sum(sizes) + sum(thoughts) <= room:
+            break
+        if thoughts[i]:
+            history[i] = {k: v for k, v in m.items() if k != "provider_blocks"}
+            thoughts[i] = 0
+    if not history or sum(sizes) <= room:
+        return history
+    rest = turnrecord.level(sizes[:-1], room - min(sizes[-1], room // 2))
+    last = room - sum(min(n, rest) for n in sizes[:-1])
+    caps = [rest] * (len(history) - 1) + [last]
+    return [{**m, "content": turnrecord.elide(m["content"], cap)}
+            if n > cap else m for m, n, cap in zip(history, sizes, caps)]
+
+
+def _message(r: dict) -> dict:
+    """A row as the message it was, with its reasoning in the form the loop keeps it."""
+    return {"role": r["role"], "content": r["content"],
+            **({"provider_blocks": {"kind": "deepseek", "reasoning_content": r["reasoning"]}}
+               if r.get("reasoning") is not None else {})}
+
+
+def _plain(rows: list[dict]) -> list[dict]:
+    """The rows as messages, each turn's record ahead of its answer."""
+    out: list[dict] = []
+    for r in rows:
+        out += r.get("record") or ()
+        # a stopped turn's marker is not something it said: the record has it
+        if not (r.get("record") and _is_empty_interrupt(r["role"], r["content"])):
+            out.append(_message(r))
+    return out
+
+
+async def _tool_calls(db: aiosqlite.Connection, conversation_id: int,
+                      rows: list[dict]) -> dict[int, list]:
+    """message id -> the tool calls of that turn, in order."""
+    ids = [r["id"] for r in rows if r["role"] == "assistant"]
+    by_msg: dict[int, list] = {}
+    if ids:
+        async with db.execute(
+            f"SELECT id, message_id, tool, args, result FROM tool_calls "
+            f"WHERE conversation_id = ? AND message_id IN ({','.join('?' * len(ids))}) "
+            "ORDER BY id", (conversation_id, *ids)) as cur:
+            for c in await cur.fetchall():
+                by_msg.setdefault(c["message_id"], []).append(c)
+    return by_msg
+
+
+async def _add_records(db: aiosqlite.Connection, conversation_id: int,
+                       rows: list[dict], cap: int) -> None:
+    """Give each past turn that did something its record: `record`, the messages
+    that ride ahead of its answer (turnrecord.messages), and `work`, the same as
+    text for the summarizer, without a word of tool output: that prompt has no
+    tool messages to keep it apart in. The dead turn directly before the new
+    message is left alone; _with_failed_turn replays that one, or the operator
+    switched it off."""
+    from .vm.broker import classify_taint
+    by_msg = await _tool_calls(db, conversation_id, rows)
+    turns = [r for r in rows if r["role"] == "assistant"]
+    full_from = (len(turns) - RECORDS_FULL) // RECORD_STEP * RECORD_STEP
+    for i, r in enumerate(turns):
+        calls = by_msg.get(r["id"])
+        dead = is_failed_turn(r["content"])
+        if not calls or (dead and rows[-2:-1] == [r]):
+            continue
+        how = ("it died before it finished" if dead else
+               "the operator stopped it before it finished"
+               if _is_empty_interrupt(r["role"], r["content"]) else "")
+        r["record"] = turnrecord.messages(
+            calls, cap if i >= full_from else cap // 3, how=how,
+            quote=not any(classify_taint(c["tool"]) == "untrusted" for c in calls))
+        r["work"] = turnrecord.summarize(calls, cap, how=how, quote=False)
 
 
 async def _with_tool_trace(db: aiosqlite.Connection, conversation_id: int,
@@ -223,35 +408,13 @@ async def _with_tool_trace(db: aiosqlite.Connection, conversation_id: int,
     ran and roughly what came back, not to re-feed a 10k page. Rows written
     before the message_id column simply carry no trace.
     """
-    ids = [r["id"] for r in rows if r["role"] == "assistant"]
-    if not ids:
-        return [{"role": r["role"], "content": r["content"]} for r in rows]
-    marks = ",".join("?" * len(ids))
-    async with db.execute(
-        f"SELECT id, message_id, tool, args, result FROM tool_calls "
-        f"WHERE conversation_id = ? AND message_id IN ({marks}) ORDER BY id",
-            (conversation_id, *ids)) as cur:
-        calls = await cur.fetchall()
-    by_msg: dict[int, list] = {}
-    for c in calls:
-        by_msg.setdefault(c["message_id"], []).append(c)
-
+    by_msg = await _tool_calls(db, conversation_id, rows)
     out: list[dict] = []
     for r in rows:
         for c in by_msg.get(r["id"], ()):
-            out += _call_messages(c, c["args"] or "{}", (c["result"] or "")[:cap])
+            out += turnrecord.call_messages(c, c["args"] or "{}", (c["result"] or "")[:cap])
         out.append({"role": r["role"], "content": r["content"]})
     return out
-
-
-def _call_messages(c, args: str, result: str) -> list[dict]:
-    """One tool_calls row as the pair of messages a model reads it as: the
-    assistant's call and the tool's answer."""
-    call_id = f"h{c['id']}"
-    return [{"role": "assistant", "content": None, "tool_calls": [
-                {"id": call_id, "type": "function",
-                 "function": {"name": c["tool"], "arguments": args}}]},
-            {"role": "tool", "tool_call_id": call_id, "content": result}]
 
 
 # The user-side note ahead of the new message when the turn before it died:
@@ -278,30 +441,6 @@ def _failure_reason(content: str | None) -> str:
     return (text[:300] + "…") if len(text) > 300 else (text or "no reason given")
 
 
-def _shrink(value, cap: int):
-    """`value` with every string longer than `cap` cut (and said to be)."""
-    if isinstance(value, str):
-        return value if len(value) <= cap else f"{value[:cap]}… [+{len(value) - cap} chars]"
-    if isinstance(value, list):
-        return [_shrink(v, cap) for v in value]
-    if isinstance(value, dict):
-        return {k: _shrink(v, cap) for k, v in value.items()}
-    return value
-
-
-def _trim_args(raw: str | None, cap: int) -> str:
-    """A call's arguments with the long strings (a whole file written, a big
-    patch) cut, still valid JSON: a provider may parse the history's
-    arguments, so the cut is made on the values, never on the text."""
-    raw = raw or "{}"
-    if len(raw) <= cap:
-        return raw
-    try:
-        return json.dumps(_shrink(json.loads(raw), cap), ensure_ascii=False)
-    except ValueError:
-        return json.dumps({"arguments": f"{raw[:cap]}… [+{len(raw) - cap} chars]"})
-
-
 async def _with_failed_turn(db: aiosqlite.Connection, conversation_id: int,
                             rows: list[dict], cap: int) -> list[dict]:
     """History where a turn that DIED, directly before the new message, keeps
@@ -309,16 +448,16 @@ async def _with_failed_turn(db: aiosqlite.Connection, conversation_id: int,
     assistant(tool_calls) + tool messages, and a user-side note ahead of the new
     message saying what happened and what to do with it.
 
-    The history is prose only (a finished turn's tool calls stay out of it, as
-    they cost context), so a dead turn read back as one failure line and the
-    model, told "continue", had to rediscover every step. Only the most recent
+    Any other turn leaves only a short record (_add_records); a dead one read back
+    as one failure line, and the model, told "continue", had to rediscover every
+    step. Only the most recent
     dead turn is replayed, and only when nothing came between it and the new
     message. Results and long arguments are cut to `cap` characters and only
     the last FAILED_TURN_TRACE_CALLS calls ride along; the note says how many
     were left out. A call that was still running when the turn died was never
     saved, so the note says that too.
     """
-    plain = [{"role": r["role"], "content": r["content"]} for r in rows]
+    plain = _plain(rows)
     if (len(rows) < 2 or rows[-1]["role"] != "user" or rows[-2]["role"] != "assistant"
             or not is_failed_turn(rows[-2]["content"])):
         return plain
@@ -334,7 +473,7 @@ async def _with_failed_turn(db: aiosqlite.Connection, conversation_id: int,
         result = c["result"] or ""
         if len(result) > cap:
             result = f"{result[:cap]}… [+{len(result) - cap} chars]"
-        trace += _call_messages(c, _trim_args(c["args"], cap), result)
+        trace += turnrecord.call_messages(c, turnrecord.trim_args(c["args"], cap), result)
     if not shown:
         steps = "It had saved no tool calls."
     else:

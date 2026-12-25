@@ -102,7 +102,7 @@ async def test_nothing_waits_or_runs_the_row_is_as_it_was():
         assert await wait_for(lambda: srv.asked("/api/notifications") >= 1)
         await pilot.pause(0.3)
         assert "waiting" not in right(app) and "running" not in right(app)
-        assert "ctrl+x leader" in right(app)
+        assert "ctrl+x more" in right(app)
 
 
 async def test_a_server_without_the_routes_shows_no_counts():
