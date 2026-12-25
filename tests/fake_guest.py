@@ -94,6 +94,7 @@ class Guest:
         owns = budget_mod.get(op_id) is None
         if owns:
             budget_mod.register(op_id, budget_mod.current() or budget_mod.Budget(10**9, 10**9))
+        envelope.granted = frozenset(names)         # as the real one does
         broker.register_turn(envelope)
         run = asyncio.create_task(self.pick(g)(g))
         run.add_done_callback(lambda _: g.events.put_nowait(None))

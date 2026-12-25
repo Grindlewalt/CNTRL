@@ -381,7 +381,7 @@ async def test_siblings_share_the_start_of_their_prompt(chat, monkeypatch):
     guest = Guest(monkeypatch, lambda g: _ok)
     await chat.agents("batch", context="The repo uses tabs.", wait=True, tasks=[
         {"task": "a", "prompt": "You are the first."}, {"task": "b", "prompt": "You are the second."}])
-    a, b = (t.system for t in guest.turns)
+    a, b = (t.system for t in sorted(guest.turns, key=lambda t: t.cid))
     same = next(i for i, (x, y) in enumerate(zip(a, b)) if x != y)
     assert "The repo uses tabs." in a[:same] and "Working unattended" in a[:same]
     assert "first" in a[same:same + 40] and same > 0.8 * len(a)
@@ -452,6 +452,46 @@ async def test_stopping_a_single_spawn_tells_its_parent(chat, monkeypatch):
     broker.cancel_conversations({guest.turns[0].cid})
     out = await asyncio.wait_for(call, 5)
     assert out.startswith("[solo] was stopped by the operator before it finished")
+
+
+async def test_every_stop_reaches_the_agents_of_a_chat_that_has_answered(chat, monkeypatch):
+    """The chat's turn is over, so nothing of it is left to stop but them: the stop of
+    the chat, of one agent, of what a device started (revoking its token too)."""
+    from backend import chat as chat_mod
+    guest = Guest(monkeypatch, lambda g: _hang)
+
+    async def start(who):
+        chat_mod._turn_actors[chat.cid] = who
+        ids = _ids(await chat.agents("batch", tasks=["a", "b"]))
+        chat_mod._turn_actors.pop(chat.cid)
+        await _until(lambda: guest.now == 2)
+        chat.end()
+        return ids
+
+    async def stopped(ids):
+        await _until(lambda: guest.now == 0)
+        await _settle()
+        rows = await _rows("SELECT status FROM agent_runs WHERE conversation_id IN (?, ?)", *ids)
+        assert [r["status"] for r in rows] == ["stopped"] * 2
+
+    ids = await start("device:7")
+    assert chat_mod._stoppable({"is_device": True, "device_id": 8}) == ([], [], [])
+    assert chat_mod._stoppable({"is_device": True, "device_id": 7}) == ([], ids, [])
+    assert chat_mod._stoppable({}) == ([], ids, [])
+    assert chat_mod.stop_actor_turns("device:8") == 0
+    assert chat_mod.stop_actor_turns("device:7") == 2
+    await stopped(ids)
+    chat.start()
+
+    ids = await start("session")
+    operator = {"username": "op"}
+    out = await chat_mod.stop_run(ids[0], None, operator)
+    assert out == {"stopped": True, "still_running": []}
+    await _until(lambda: guest.now == 1)
+    assert (await chat_mod.stop_run(chat.cid, None, operator))["stopped"]
+    await stopped(ids)
+    assert not (await chat_mod.stop_run(chat.cid, None, operator))["stopped"]
+    chat.start()
 
 
 # --- a parent that ends first ------------------------------------------------------------------
@@ -614,13 +654,25 @@ async def test_a_temporary_child_gets_no_tool_its_parents_definition_leaves_out(
                                 "tools_exclude: [run_code, web_read]\n---\nYou are narrow.\n")
 
     async def lead(g):
+        tried.append(await g.call("web_read", url="http://x"))
         await g.agents("batch", tasks=["leaf"], wait=True)
+        await g.call("spawn_temp_agent", prompt="You may do anything.", task="alone")
         return "ok"
-    guest = Guest(monkeypatch, lambda g: lead if g.task.startswith("lead") else _ok)
+
+    async def leaf(g):
+        # not in its list, and asking for it anyway gets it nothing
+        tried.append(await g.call("web_read", url="http://x"))
+        tried.append(await g.call("run_code", code="1"))
+        return "ok"
+    tried = []
+    guest = Guest(monkeypatch, lambda g: lead if g.task.startswith("lead") else leaf)
     out = await chat.agents("batch", tasks=[{"task": "lead", "agent": "narrow"}], wait=True)
     assert [r["status"] for r in results(out).values()] == ["done"]
-    leaf = guest.of("leaf")[0]
-    assert "write_file" in leaf.names and not leaf.names & {"run_code", "web_read"}
+    for child in (*guest.of("leaf"), *guest.of("alone")):
+        assert "write_file" in child.names and not child.names & {"run_code", "web_read"}
+    assert len(guest.turns) == 3 and len(tried) == 5
+    assert all("was not given the tool" in t for t in tried)
+    assert not broker.op_tainted(chat.op)
 
 
 async def test_batch_children_stop_nesting_at_the_cap(chat, monkeypatch):
@@ -635,7 +687,8 @@ async def test_batch_children_stop_nesting_at_the_cap(chat, monkeypatch):
     await asyncio.wait_for(chat.agents("batch", tasks=["deeper"], wait=True), 20)
     assert len(guest.turns) == autonomy.MAX_SPAWN_DEPTH
     ((n, offered, out),) = refused
-    assert n == autonomy.MAX_SPAWN_DEPTH and not offered and "too deep" in out
+    # the grant check comes first; agents_run.too_deep is behind it (test_spawn_depth)
+    assert n == autonomy.MAX_SPAWN_DEPTH and not offered and "was not given the tool" in out
 
 
 async def test_messages_between_a_parent_and_its_children(chat, monkeypatch):
@@ -664,7 +717,7 @@ async def test_deleting_the_chat_ends_its_agents(chat, monkeypatch):
     ids = _ids(await chat.agents("batch", tasks=["a", "b"]))
     await _until(lambda: guest.now == 2)
     chat.end()
-    await asyncio.wait_for(chat_mod.delete_conversation(chat.cid), 10)
+    await asyncio.wait_for(chat_mod.delete_conversation(chat.cid, actor={}), 10)
     assert guest.now == 0
     with contextlib.suppress(Exception):
         chat.start()

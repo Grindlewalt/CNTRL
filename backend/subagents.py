@@ -99,6 +99,7 @@ class Child:
     taint: broker.Detached
     copy_key: str | None = None   # its own copy of the project (agentcopies.py)
     copy_base: str | None = None
+    actor: str | None = None      # who started the chat turn at the top (chat._turn_actors)
     state: str = "queued"
     why: str | None = None
     doing: str = ""
@@ -248,6 +249,24 @@ def stop(ids, why: str | None = None) -> int:
 def stop_children(cid: int) -> int:
     """The run `cid` is over before its time: nobody is left to read them."""
     return sum(k.stop(WITH_PARENT) for k in list(_kids.values()) if cid in k.above)
+
+
+def left_at_work(ids=None, actor: str | None = None) -> list[int]:
+    """The agents still at work for a chat that has answered: no turn or run above
+    them is there to be stopped in their place. Optionally only those among `ids`,
+    or under a turn that `actor` started."""
+    from . import agents_run, chat
+    busy = {*chat._active_turns, *agents_run._active_runs, *_runs,
+            *(k.cid for k in _kids.values() if not k.over)}
+    return sorted(k.cid for k in _kids.values()
+                  if not k.over and not k.stopping and not k.above & busy
+                  and (ids is None or k.cid in ids) and actor in (None, k.actor))
+
+
+def _actor(above) -> str | None:
+    from . import chat
+    return next((a for c in above
+                 if (a := _kids[c].actor if c in _kids else chat._turn_actors.get(c))), None)
 
 
 def stop_reason(cid: int) -> str | None:
@@ -429,7 +448,8 @@ async def spawn(tasks, context: str = "", wait_for_all: bool = False) -> str:
                 task=task, shared=context or "", project=slug, schema=spec["schema"],
                 seconds=spec["seconds"], budget=Share(money, spec["tokens"]),
                 taint=broker.Detached(tainted=dirty, nav=broker._nav_tainted.get(op)),
-                copy_key=key, copy_base=bases.get(slug) if key else None))
+                copy_key=key, copy_base=bases.get(slug) if key else None,
+                actor=_actor(above)))
         opened.clear()
     finally:
         for cid in opened:             # cut off half way: say so on the ones already open
@@ -1144,7 +1164,7 @@ async def settle_lost() -> int:
     happened, on the run and to the chat that was waiting for it, and keep what a
     child had already changed in its own copy."""
     from . import agentcopies, agentmsg, agents_run
-    from .orchestrator import LOST
+    from .agenttree import LOST
     db = await get_db()
     try:
         async with db.execute(

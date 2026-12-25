@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import agentmsg, agenttree, autonomy, bus, compaction, gui, localexec, operator_ask, permissions, provider_balance, providers, runtime
+from . import agentmsg, agenttree, autonomy, bus, compaction, gui, localexec, operator_ask, permissions, provider_balance, providers, runtime, subagents
 from .agent import budget
 from .agent.model import model
 from . import narration
@@ -1932,7 +1932,12 @@ async def _stop_node(db, cid: int) -> bool:
     in flight and refuses its next call, which ends the loop; its parent gets an
     error for that call and carries on. The loop dies of an error too, so the
     marker a stopped chat leaves goes in first: it reads as stopped, not failed
-    (agents_run.record_failure keeps it)."""
+    (agents_run.record_failure keeps it).
+    An agent run that does have a task here, and the agents a chat left at work when
+    it answered, are stopped by that task and write the marker themselves."""
+    if subagents.stop({cid}):
+        vm_broker.cancel_conversations({cid})
+        return True
     ops = [e.op_id for e in vm_broker.live_turns() if e.conversation_id == cid]
     if ops:
         await db.execute(
@@ -2072,8 +2077,7 @@ async def answer_ask(conversation_id: int, body: AskAnswer,
 def _stop(conversation_id: int) -> bool:
     task = _active_turns.get(conversation_id)
     if task is None or task.done():
-        # it has answered, but agents it started may still be at work
-        return vm_broker.cancel_conversations({conversation_id}) > 0
+        return False
     task.cancel()
     # what the turn delegated (spawn_agent, deploy_agents, research) runs in the
     # gateway, not in this task: cancel it now rather than when the turn's own
@@ -2103,7 +2107,9 @@ def actor_key(actor: dict | None) -> str | None:
 def stop_actor_turns(key: str) -> int:
     """Cancel every in-flight turn `key` started, through the same path as
     /stop. Returns how many were cancelled."""
-    return sum(_stop(cid) for cid, who in list(_turn_actors.items()) if who == key)
+    left = subagents.left_at_work(actor=key)
+    subagents.stop(left)
+    return len(left) + sum(_stop(cid) for cid, who in list(_turn_actors.items()) if who == key)
 
 
 # Bulk stop (/stop-all and /stop-project in the cntrl TUI). A device token stops
@@ -2142,10 +2148,13 @@ def _stoppable(actor: dict, only: set[int] | None = None,
     turns = sorted(cid for cid, t in list(_active_turns.items())
                    if not t.done() and (only is None or cid in only)
                    and (full or _turn_actors.get(cid) == key))
+    # agents still at work for a chat that has answered: whoever started that chat's
+    # turn may stop them, and nothing else would
+    left = subagents.left_at_work(only, None if full else key)
     if not full:
-        return turns, [], []
-    runs = sorted(cid for cid, t in list(agents_run._active_runs.items())
-                  if not t.done() and (only is None or cid in only) and cid not in turns)
+        return turns, left, []
+    runs = left + sorted(cid for cid, t in list(agents_run._active_runs.items())
+                         if not t.done() and (only is None or cid in only) and cid not in turns)
     plans = sorted(s for s, t in list(plan_mod._runs.items())
                    if not t.done() and (slug is None or s == slug))
     return turns, runs, plans
@@ -2157,6 +2166,7 @@ def _live_within(ids: set[int], heads: dict[int, str]) -> tuple[list[int], list[
     turns = sorted(cid for cid, t in list(_active_turns.items()) if cid in ids and not t.done())
     runs = sorted(cid for cid, t in list(agents_run._active_runs.items())
                   if cid in ids and not t.done() and cid not in turns)
+    runs += subagents.left_at_work(ids)
     return turns, runs, sorted(slug for h, slug in heads.items() if h in ids)
 
 
