@@ -34,7 +34,9 @@ def _srv(seen=None, convs=None):
             return httpx.Response(200, json={"username": "operator"})
         if path == "/api/chat/options":
             return httpx.Response(200, json={"default": "deepseek/deepseek-flash",
-                                             "models": [], "projects": [], "agents": []})
+                                             "models": [], "projects": [],
+                                             "agents": [{"slug": "frontend",
+                                                         "name": "Frontend"}]})
         if path == "/api/conversations":
             return httpx.Response(200, json={"conversations": []})
         if path.startswith("/api/conversations/") and path.endswith("/messages"):
@@ -87,6 +89,7 @@ def test_parse_page_args_splits_args_from_a_trailing_panel():
     assert p("a b panel") == (["a", "b"], True)
     assert p("panel calls") == (["panel", "calls"], False)      # only the last word counts
     assert p("panelx") == (["panelx"], False)
+    assert p("calls tile") == (["calls"], True) and p("tile") == ([], True)     # its name now
 
 
 def test_the_registry_names_every_page_the_web_has():
@@ -95,12 +98,15 @@ def test_the_registry_names_every_page_the_web_has():
     assert {"memory", "settings", "logs", "schedules", "tools", "artifacts"} <= set(names)
     assert jav3.WEB_PAGES == ("memory", "settings", "logs", "schedules", "tools", "artifacts")
     assert all(jav3.PAGES[n].kind == "web" for n in jav3.WEB_PAGES)
-    assert jav3.PAGES["security"].hint == "[" + "|".join(jav3.SECURITY_TABS) + "]"
+    # the first tab is Waiting to whoever reads it, "queue" in the code
+    assert jav3.SECURITY_TABS[0] == "queue" and jav3.SECURITY_TAB_WORDS[0] == "waiting"
+    assert jav3.PAGES["security"].hint == "[" + "|".join(jav3.SECURITY_TAB_WORDS) + "]"
     assert jav3.PAGES["vms"].hint == "[boxes|images|catalogue]"
     assert jav3.PAGES["agents"].hint == "[finished]"
     assert jav3.PAGES["sessions"].hint == "[id]"
     msg = jav3.not_in_terminal("memory")
-    assert "not in the terminal yet" in msg and "/web memory" in msg
+    assert "not in the terminal yet" in msg and "opened it" in msg
+    assert "http://h:1/memory" in jav3.not_in_terminal("memory", "http://h:1/memory")
 
 
 def test_the_commands_table_carries_the_pages_with_their_hints():
@@ -122,7 +128,7 @@ def test_the_commands_table_carries_the_pages_with_their_hints():
     assert (cmds["agents"].leader, cmds["security"].leader, cmds["vms"].leader,
             cmds["sessions"].leader) == ("g", "v", "c", "l")
     # the argument menus: every tab, finished, `calls` and `rules` included
-    assert [v for v, _ in app.arg_options("security")] == list(jav3.SECURITY_TABS)
+    assert [v for v, _ in app.arg_options("security")] == list(jav3.SECURITY_TAB_WORDS)
     assert [v for v, _ in app.arg_options("vms")] == ["boxes", "images", "catalogue"]
     assert [v for v, _ in app.arg_options("agents")] == ["finished"]
     assert [v for v, _ in app.arg_options("web")] == list(jav3.WEB_PAGES)
@@ -248,25 +254,37 @@ async def test_a_trailing_panel_opens_the_page_in_a_new_panel_not_in_place():
         assert app.page.tab == "queue" and sorted(app.chats) == [1, 2]
 
 
-async def test_web_only_pages_say_where_they_live_and_leave_the_view_alone(monkeypatch):
+async def test_web_only_pages_open_in_the_browser_and_leave_the_view_alone(monkeypatch):
     pytest.importorskip("textual")
     opened = []
     monkeypatch.setattr("webbrowser.open", lambda url: opened.append(url))
+    monkeypatch.setenv("BROWSER", "true")      # one to open them in, wherever the tests run
     app = jav3.build_tui("http://h:1", SESSION, transport=_srv())
     async with app.run_test(size=(120, 36)) as pilot:
         await pilot.pause(0.3)
         for name in jav3.WEB_PAGES:
             app.dispatch(f"/{name}")
-            assert await _until(pilot, lambda n=name: f"/web {n} opens it" in _notes(app)), name
-        assert "not in the terminal yet" in _notes(app)
+            assert await _until(pilot, lambda n=name: f"/{n} is not in the terminal yet"
+                                in _notes(app)), name
+        assert opened == [f"http://h:1/{n}" for n in jav3.WEB_PAGES]
+        assert "opened it in your browser" in _notes(app)
+        opened.clear()
         assert _name(app) == "ChatPage" and not app.paged
         assert "/details" in str(next(n.render() for n in app.query("Note")
                                       if "/tools" in str(n.render())))
-        # the answer is true: /web <page> opens it
+        # /web <page> is the same
         app.dispatch("/web memory")
         assert await _until(pilot, lambda: opened == ["http://h:1/memory"])
         app.dispatch("/web")
         assert await _until(pilot, lambda: len(opened) == 2 and opened[1] == "http://h:1/")
+        # with no browser to look at (over ssh) nothing is opened: the address is the answer
+        monkeypatch.delenv("BROWSER")
+        monkeypatch.setenv("SSH_CONNECTION", "10.0.0.2 1 10.0.0.1 22")
+        app.dispatch("/logs")
+        assert await _until(pilot, lambda: "open http://h:1/logs in a browser" in _notes(app))
+        app.dispatch("/web")
+        assert await _until(pilot, lambda: "open http://h:1/ in a browser" in _notes(app))
+        assert len(opened) == 2
         # over a page the note cannot be seen in the chat: it comes as a toast too
         await _go(pilot, app, "/vms", "VmsPage")
         app.dispatch("/memory")

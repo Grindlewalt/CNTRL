@@ -51,7 +51,7 @@ async def test_help_dialog_uses_most_of_the_terminal():
     srv, app = make_app()
     async with app.run_test(size=(160, 40)) as pilot:
         await pilot.pause(0.3)
-        app.dispatch("/help")
+        app.dispatch("/help all")
         assert await wait_for(lambda: top(app) == "Help")
         await pilot.pause(0.2)
         assert app.screen.query_one("#dialog").size.width >= 100
@@ -168,7 +168,7 @@ async def test_picker_hint_stays_visible_on_24_rows():
             return None
         app.run_worker(app.pick("Models", model_rows(), None, hint="enter pins the model",
                                 actions={"space": ("on/off", noop),
-                                         "d": ("make default", noop)}))
+                                         "ctrl+s": ("make default", noop)}))
         assert await wait_for(lambda: top(app) == "Picker")
         await pilot.pause(0.2)
         dlg, hint = app.screen.query_one("#dialog"), app.screen.query_one("#dialog-hint")
