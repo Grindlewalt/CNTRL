@@ -202,6 +202,45 @@ async def test_scope_is_chosen_at_login_and_fixed(clients):
     assert (await dev.get("/api/devices/whoami", headers=hdr)).status_code == 401
 
 
+async def test_a_code_made_for_an_agent_gives_only_an_agent_token(clients):
+    """Settings → Devices → Add agent. The code decides, whatever the client asks
+    for: `cntrl login` always asks for cli."""
+    op, dev = clients
+
+    async def agent_code():
+        r = await op.post(MINT, json={"scope": "agent"})
+        assert r.status_code == 200 and r.json()["scope"] == "agent"
+        return r.json()["code"]
+    assert (await _mint(op))["scope"] == "cli"
+    ids = []
+    for asked in ({}, {"scope": "cli"}, {"scope": "agent"}):
+        r = await _redeem(dev, await agent_code(), **asked)
+        assert r.status_code == 200 and r.json()["scope"] == "agent"
+        ids.append(r.json()["device_id"])
+    hdr = {"Authorization": f"Bearer {r.json()['token']}"}
+    assert (await dev.get("/api/devices/whoami", headers=hdr)).json()["scope"] == "agent"
+    assert (await dev.get("/api/conversations", headers=hdr)).status_code == 200
+    listed = {d["id"]: d["scope"] for d in (await op.get("/api/devices")).json()["devices"]}
+    assert listed == dict.fromkeys(ids, "agent")
+    for asked in ("desk", "browser"):
+        r = await _redeem(dev, await agent_code(), scope=asked)
+        assert r.status_code == 403 and "Add computer" in r.json()["detail"]
+    # asking for less than the code allows is fine, and still less
+    r = await _redeem(dev, (await _mint(op))["code"], scope="agent")
+    assert r.json()["scope"] == "agent"
+
+
+async def test_only_a_full_login_makes_an_agent_code(clients):
+    op, dev = clients
+    assert (await op.post(MINT, json={"scope": "desk"})).status_code == 422
+    for scope in ("cli", "agent"):
+        raw, _ = await devicetokens.mint("x", by="operator", scope=scope)
+        for want in ("cli", "agent"):
+            r = await dev.post(MINT, json={"scope": want},
+                               headers={"Authorization": f"Bearer {raw}"})
+            assert r.status_code == 401, (scope, want)
+
+
 async def test_mint_rejects_unknown_scope(tmp_env):
     await init_db()
     with pytest.raises(ValueError):

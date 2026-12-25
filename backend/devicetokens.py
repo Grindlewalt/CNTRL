@@ -15,6 +15,11 @@ All four look the same to the caller: no row, one 401.
 Every token has a SCOPE, fixed at minting:
 - `cli`  operator-equivalent reach on the routes that opt into
          `auth.require_actor` (chat); refused on /api/desk/ws.
+- `agent` a program or another agent driving CNTRL. The same routes as `cli`,
+         except that it never answers a permission ask, never loosens a permission
+         mode, and stops, messages or changes only runs it started or their
+         descendants (auth.require_own_run). A code minted for an agent gives this
+         scope whatever the client asks for.
 - `desk` the computer-use client (`clients/cntrl-desk`): accepted ONLY on
          /api/desk/ws, refused by `require_actor`. A leaked CLI token must not
          be able to pose as a desk and feed forged screenshots into a turn,
@@ -32,7 +37,7 @@ from .config import settings
 from .db import get_db
 
 PREFIX = "jvd_"
-SCOPES = ("cli", "desk", "browser")
+SCOPES = ("cli", "agent", "desk", "browser")
 # last_used_at is written at most this often: verify runs on every CLI
 # request, and the idle clock only needs minute resolution.
 TOUCH_EVERY_SECONDS = 60
@@ -117,6 +122,18 @@ async def list_tokens() -> list[dict]:
                  f"-{int(settings.device_token_idle_days)} days")) as cur:
             rows = await cur.fetchall()
         return [dict(r) for r in rows]
+    finally:
+        await db.close()
+
+
+async def scope_of(token_id: int) -> str | None:
+    """A token's scope, revoked or not."""
+    db = await get_db()
+    try:
+        async with db.execute("SELECT scope FROM device_tokens WHERE id = ?",
+                              (token_id,)) as cur:
+            row = await cur.fetchone()
+        return row["scope"] if row else None
     finally:
         await db.close()
 
