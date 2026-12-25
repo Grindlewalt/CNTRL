@@ -625,7 +625,7 @@ async def test_after_a_restart_lost_runs_are_failed_and_the_chat_is_told(chat, m
     async def said() -> bool:       # the leads speak once their children are started
         db = await get_db()
         try:
-            return all(await agentresults.last_words(db, i) for i in ids)
+            return all([await agentresults.last_words(db, i) for i in ids])
         finally:
             await db.close()
     for _ in range(250):
