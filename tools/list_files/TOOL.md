@@ -1,7 +1,7 @@
 ---
 name: list_files
-description: List all files in the active project.
-when_to_use: To see what exists before reading, editing or running anything.
+description: List the project's files, your edits included. A big project shows folders with file counts.
+when_to_use: To see what exists.
 enabled: true
 section: files
 core: true
@@ -9,7 +9,11 @@ requires_project: true
 read_only: true
 parameters:
   type: object
-  properties: {}
+  properties:
+    path:
+      type: string
+      description: Only this folder.
+    glob:
+      type: string
+      description: Only these files, e.g. "*.py".
 ---
-Paths are relative to the project root. Your writes apply immediately, so
-the listing always reflects your latest edits.

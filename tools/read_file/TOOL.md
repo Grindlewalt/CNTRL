@@ -1,6 +1,6 @@
 ---
 name: read_file
-description: Read a file from the active project (your own edits this turn included).
+description: Read a file from the active project (your edits included).
 when_to_use: Before editing a file, or to check contents.
 enabled: true
 section: files
@@ -12,12 +12,12 @@ parameters:
   properties:
     path:
       type: string
-      description: File path relative to the project root.
+      description: Project-relative path.
     offset:
       type: integer
-      description: 1-based line number to start reading from. Omit to read the whole file.
+      description: 1-based line to start at. Omit to read the whole file.
     limit:
       type: integer
-      description: Number of lines to return, starting at offset. Use with offset to read a big file in slices.
+      description: Number of lines from offset, for a slice of a big file.
   required: [path]
 ---

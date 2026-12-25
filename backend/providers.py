@@ -780,7 +780,11 @@ async def _one_token(client, p: dict, base: str, key: str | None) -> dict:
     return {"ok": False, "detail": _short(r, key), "models_found": []}
 
 
-async def _probe(client, p: dict, base: str, key: str | None) -> dict:
+NO_FREE_CHECK = {"ok": None, "models_found": [], "detail": "this provider has no "
+                 "free way to check a key (a real call would be billed)"}
+
+
+async def _probe(client, p: dict, base: str, key: str | None, free: bool = False) -> dict:
     kind = p["kind"]
     headers = auth_headers(p, key)
     if kind == "ollama":
@@ -792,7 +796,7 @@ async def _probe(client, p: dict, base: str, key: str | None) -> dict:
         return {"ok": True, "detail": f"reachable, {len(found)} local models",
                 "models_found": found}
     if not p.get("lists_models", True):
-        return await _one_token(client, p, base, key)
+        return dict(NO_FREE_CHECK) if free else await _one_token(client, p, base, key)
     if p["id"] == "openrouter":
         # its /models is public, so only /key proves the key
         r = await client.get(f"{base}/key", headers=headers)
@@ -801,8 +805,8 @@ async def _probe(client, p: dict, base: str, key: str | None) -> dict:
     params = {"limit": 1000} if kind == "anthropic" else \
         {"pageSize": 1000} if kind == "google" else None
     r = await client.get(f"{base}/models", params=params, headers=headers)
-    if r.status_code in (404, 405):
-        return await _one_token(client, p, base, key)   # listing unsupported, not a bad key
+    if r.status_code in (404, 405):                     # listing unsupported, not a bad key
+        return dict(NO_FREE_CHECK) if free else await _one_token(client, p, base, key)
     if r.status_code != 200:
         return {"ok": False, "detail": _short(r, key), "models_found": []}
     body = r.json()
@@ -818,12 +822,14 @@ async def _probe(client, p: dict, base: str, key: str | None) -> dict:
 
 
 async def test_provider(pid: str, api_key: str | None = None,
-                        base_url: str | None = None) -> dict:
+                        base_url: str | None = None, free: bool = False) -> dict:
     """One cheap call proving the key/endpoint work: list models where the API
     supports it, else a 1-token completion. {ok, detail, models_found}; the key
     is never echoed. A listing from the provider's configured endpoint is kept
     as "discovered" models. The STORED key is only ever sent to the configured
-    endpoint — testing an ad-hoc base_url needs the key in the request."""
+    endpoint — testing an ad-hoc base_url needs the key in the request.
+    `free` (the doctor's) never makes a billed call and stores nothing: ok is
+    None where only the 1-token completion could tell."""
     import httpx
     p = provider(pid)
     st = _load_state()
@@ -840,7 +846,7 @@ async def test_provider(pid: str, api_key: str | None = None,
     try:
         async with httpx.AsyncClient(timeout=TEST_TIMEOUT,
                                      transport=HTTP_TRANSPORT) as client:
-            res = await _probe(client, p, target, key)
+            res = await _probe(client, p, target, key, free)
     except httpx.TimeoutException:
         return {"ok": False, "detail": f"Can't reach {urlsplit(target).hostname} "
                 f"(timed out after {TEST_TIMEOUT:.0f}s)", "models_found": []}
@@ -849,7 +855,7 @@ async def test_provider(pid: str, api_key: str | None = None,
                 f"({type(e).__name__})", "models_found": []}
     except (ValueError, KeyError, TypeError, AttributeError):
         return {"ok": False, "detail": "unexpected response shape", "models_found": []}
-    if res["ok"] and res["models_found"] and target == configured:
+    if res["ok"] and res["models_found"] and target == configured and not free:
         record_discovered(p["id"], res["models_found"])
     return res
 

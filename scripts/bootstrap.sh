@@ -6,21 +6,24 @@
 #
 # Any arguments are passed through to install.sh unchanged. Environment:
 #   CNTRL_REPO   git URL to clone      (default: the GitHub origin below)
-#   CNTRL_REF    branch or tag         (default: the repo's default branch)
-#   CNTRL_DIR    where to put it       (default: ~/cntrl, or an existing
-#                checkout at ~/jarvis from before the rename, updated in place)
+#   CNTRL_REF    branch or tag         (default: the repo's default branch; an
+#                existing checkout stays on the branch it is on)
+#   CNTRL_DIR    where to put it       (default: a checkout that is already
+#                there, updated in place: the one you are in, ~/cntrl,
+#                ~/projects/cntrl, or ~/jarvis from before the rename. Else a
+#                new one at ~/cntrl)
 # Each also answers to its old name (JARVIS_REPO, JARVIS_REF, JARVIS_DIR).
 #
 # --dev (docs/DEV-INSTALL.md) is for developers and testers: the `dev` branch
 # instead of the default one (CNTRL_REF still wins), a checkout of its own at
-# ~/cntrl-dev (CNTRL_DIR still wins) so a stable checkout at ~/cntrl is never
-# switched, and an existing checkout there is moved onto that branch first.
+# ~/cntrl-dev (CNTRL_DIR still wins) so a stable checkout is never switched, and
+# an existing checkout there is moved onto that branch first.
 # The flag goes on to install.sh, which adds the dev-agent project.
 #
 # Run it as the user the server will run as, not root: the checkout, the venv
 # and the systemd --user unit all belong to that user. The few steps that need
-# root stay in install.sh's --root-phase, and install.sh prints that one sudo
-# command when it is still owed. If git itself is missing this script installs
+# root stay in install.sh's --root-phase, which install.sh offers to run through
+# sudo in a terminal and prints otherwise. If git itself is missing this script installs
 # it (as root, or through sudo, which asks for a password on the terminal).
 #
 # Everything is inside main(), and the call is wrapped in `{ ...; }`: a
@@ -28,6 +31,20 @@
 # where a bare `main` would still have run with its arguments dropped — is a
 # syntax error that runs nothing (tests/sr5/bootstrap_truncation.sh).
 set -eu
+
+# Is $1 a checkout of this project, of any age? (.git is a file in a worktree)
+is_checkout() { [ -e "$1/.git" ] && [ -f "$1/backend/main.py" ]; }
+
+# The arguments as they have to be typed, without the ones that only look.
+typed() {
+  for a in "$@"; do
+    case "$a" in
+      --check|--json) ;;
+      *[!A-Za-z0-9_./:@=~+-]*|"") printf " '%s'" "$(printf '%s' "$a" | sed "s/'/'\\\\''/g")" ;;
+      *) printf ' %s' "$a" ;;
+    esac
+  done
+}
 
 main() {
   dev=0
@@ -39,8 +56,15 @@ main() {
   if [ -z "$dir" ] && [ "$dev" = 1 ]; then
     dir="$HOME/cntrl-dev"
   elif [ -z "$dir" ]; then
-    dir="$HOME/cntrl"
-    [ -e "$dir" ] || [ ! -d "$HOME/jarvis/.git" ] || dir="$HOME/jarvis"
+    here="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+    for d in "$here" "$HOME/cntrl" "$HOME/projects/cntrl"; do
+      if [ -n "$d" ] && is_checkout "$d"; then dir="$d"; break; fi
+    done
+    found="$dir"
+    if [ -z "$dir" ]; then
+      dir="$HOME/cntrl"
+      [ -e "$dir" ] || [ ! -d "$HOME/jarvis/.git" ] || dir="$HOME/jarvis"
+    fi
   fi
 
   say() { printf '== %s\n' "$*" >&2; }   # stderr: --check --json keeps stdout clean
@@ -69,14 +93,21 @@ main() {
     fi
   fi
 
-  if [ -d "$dir/.git" ]; then
-    say "updating $dir"
-    if [ "$dev" = 1 ] && [ "$(git -C "$dir" symbolic-ref --short -q HEAD || true)" != "$ref" ]; then
-      say "switching $dir to $ref"
-      git -C "$dir" fetch -q origin "$ref" || die "could not fetch $ref from $(git -C "$dir" remote get-url origin 2>/dev/null || echo origin)"
+  if [ -e "$dir/.git" ]; then
+    if [ -n "${found:-}" ]; then say "using the checkout already at $dir (CNTRL_DIR=<dir> picks another)"; fi
+    on="$(git -C "$dir" symbolic-ref --short -q HEAD || true)"
+    if [ -n "$ref" ] && [ "$on" != "$ref" ]; then
+      say "switching $dir from ${on:-a fixed version} to $ref"
+      git -C "$dir" fetch -q --tags origin "$ref" || die "could not fetch $ref from $(git -C "$dir" remote get-url origin 2>/dev/null || echo origin)"
       git -C "$dir" checkout -q "$ref" || die "could not switch $dir to $ref — it has local changes; sort them out, then re-run"
+      on="$(git -C "$dir" symbolic-ref --short -q HEAD || true)"
     fi
-    git -C "$dir" pull --ff-only -q || die "could not fast-forward $dir — it has local changes; sort them out, then re-run"
+    if [ -n "$on" ]; then
+      say "updating $dir ($on)"
+      git -C "$dir" pull --ff-only -q || die "could not fast-forward $dir — it has local changes or commits; sort them out, then re-run (or CNTRL_DIR=<dir> for a new checkout)"
+    else
+      say "$dir is at the fixed version $(git -C "$dir" describe --tags --always) — nothing to pull (CNTRL_REF=main follows the main branch)"
+    fi
   elif [ -e "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
     die "$dir exists and is not a checkout — move it aside or set CNTRL_DIR"
   else
@@ -92,10 +123,24 @@ main() {
   # stdin here is this script arriving through the pipe, so install.sh's
   # questions would read the pipe instead of the person. Give it the terminal;
   # with no terminal at all, answers come from --yes or not at all.
-  if [ -r /dev/tty ] && (: </dev/tty) 2>/dev/null; then
-    exec bash "$dir/scripts/install.sh" "$@" </dev/tty
+  answers=/dev/null
+  if [ -r /dev/tty ] && (: </dev/tty) 2>/dev/null; then answers=/dev/tty; fi
+  rc=0
+  bash "$dir/scripts/install.sh" "$@" <"$answers" || rc=$?
+
+  # the last line is always the next command
+  look=0
+  for a in "$@"; do
+    case "$a" in --check) look=1 ;; --target|--help|-h) return "$rc" ;; esac
+  done
+  if [ "$rc" = 0 ] && [ "$look" = 0 ]; then
+    say "next: cntrl"
+  elif [ "$rc" = 0 ]; then
+    say "next: bash $dir/scripts/install.sh$(typed "$@")"
+  else
+    say "next: do what is printed above, then: bash $dir/scripts/install.sh$(typed "$@")"
   fi
-  exec bash "$dir/scripts/install.sh" "$@" </dev/null
+  return "$rc"
 }
 
 { main "$@"; exit; }

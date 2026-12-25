@@ -21,10 +21,11 @@ import socket  # noqa: F401 -- tests patch gt.socket.socket
 from ..agent import budget as budget_mod
 from ..agent.budget import Budget
 from .. import runtime as _rt
-from .. import taintpaths
+from .. import compaction, taintpaths
 from ..worktrees import is_work_key, project_of
 from .. import turnstats
 from ..config import settings
+from ..memory import with_today
 from . import boxes, broker, deathnote, workspace_xfer
 from . import persist as persist_mod
 
@@ -252,7 +253,9 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
         spec = {
             "conversation_id": conversation_id,
             "system_prompt": system_prompt,
-            "history": history,
+            # today's date rides the last message, like the rules (and is left out
+            # with them: the voice local tier answers such text)
+            "history": with_today(history) if inject_rules else history,
             "rules": rules,
             "tool_specs": tool_specs or [],
             "read_only": list(read_only or []),
@@ -273,6 +276,9 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
             "inject_rules": inject_rules,
             "max_iterations": max_iterations,
             "config": config_snapshot(),
+            # the pressure knob above, less for a model with a small context. Its
+            # own key: the config is shared by every turn in the guest
+            "evict_chars": compaction.eviction_chars(model_name, base_url),
             "active_slug": active_slug,
             # WP5: whether this turn is addressable. On, the guest loop drains its
             # inbox over the broker between iterations; off, it never asks and pays

@@ -442,8 +442,13 @@ class Settings(BaseSettings):
     # (tool specs, rule injection, chars/4 estimate error). After
     # compact_failures_max consecutive summarize failures a conversation
     # falls back to the plain recent_message_limit window.
+    # A chat turn is sized by its own model: the provider catalogue's context,
+    # with this as the most any model gets (lower it to compact sooner).
     # v4-flash is a 1M-token window (input + output share it); 64k was v3's.
     model_context_window: int = 1_000_000
+    # ...and what a model the catalogue does not know is taken to have. A local
+    # server with a smaller window needs this lowered to match.
+    unknown_model_context: int = 64_000
     compact_buffer_tokens: int = 8_000
     compact_recent_fraction: float = 0.3
     compact_failures_max: int = 3
@@ -499,11 +504,17 @@ class Settings(BaseSettings):
     # research instead of reading pages itself. 0 disables.
     web_handroll_nudge: int = 6
 
-    # Transient model-API failures (connect errors, 5xx) retry with exponential
-    # backoff — but only if no tokens have streamed to the client yet, so a
-    # retry can never duplicate visible output.
+    # Transient model-API failures (connect errors, dropped streams, 5xx) retry
+    # with exponential backoff; a retry event voids what had already streamed.
     model_retries: int = 2
     model_retry_backoff_seconds: float = 0.5
+    # A provider that refuses calls for a while (429, 529, 503) is waited out
+    # instead: Retry-After when it sends one, else a backoff that starts at
+    # `backoff` and doubles up to a minute. `wait` is the most ONE model call waits
+    # in total before its turn fails (0 = do not wait). Agents on the same model
+    # wait together. Host only: the guest never retries (agent/adapters.py).
+    model_busy_wait_seconds: float = 600
+    model_busy_backoff_seconds: float = 2.0
 
     # Token budget (chars/4 estimate) for the active-project block of the
     # system prompt: project.md plus the operator-ticked context files. Files
@@ -712,6 +723,11 @@ class Settings(BaseSettings):
     # a call's arguments, is cut to this many characters; the last 30 calls
     # are kept (compaction.FAILED_TURN_TRACE_CALLS). 0 turns the replay off.
     failed_turn_trace_chars: int = 600
+    # Every other past turn that did something leaves a record in the model's
+    # history: files changed, commands and how they ended, failures
+    # (backend/turnrecord.py), in about this many characters (~300 tokens); the
+    # older turns get a third. 0 turns the records off.
+    turn_trace_chars: int = 1_200
     # Sampling for the local tier only (never sent to DeepSeek). A 4B with a
     # prose-heavy history loops on its own last phrasing; a small presence
     # penalty is the cheap half of the fix. The token cap is a runaway guard —

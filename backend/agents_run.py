@@ -377,6 +377,7 @@ async def _run_headless(agent: dict, task: str, active=_USE_DB, *,
     under a job, and `extra_tools` grants internal (`enabled: false`) tools."""
     from . import runtime
     db = await get_db()
+    conversation_id = rec = None
     try:
         # take the RESOLVED slug back: _project_autonomy below binds `active`
         # as an SQL parameter, and the raw _USE_DB object() crashes aiosqlite
@@ -437,8 +438,31 @@ async def _run_headless(agent: dict, task: str, active=_USE_DB, *,
                 # names only a budget stop, so the loop's own turn_stats row
                 # is where a hit round cap is recorded
                 "ended": ended, "rounds": rounds, "cap": cap}
+    except (Exception, asyncio.CancelledError) as e:
+        if conversation_id is not None:
+            await record_failure(db, conversation_id, e, rec)
+        raise
     finally:
         await db.close()
+
+
+async def record_failure(db, conversation_id: int, e: BaseException, rec=None) -> None:
+    """The last row of a run nobody watched that raised: the same one a chat turn
+    leaves when it dies, or the stop marker. Without it the run has no answer
+    and no reason, which is what one still running looks like."""
+    from .chat import _persist_failure
+    if not isinstance(e, asyncio.CancelledError):
+        await _persist_failure(db, conversation_id, str(e) or type(e).__name__, None, None, rec)
+        return
+    try:
+        cur = await db.execute(
+            "INSERT INTO messages (conversation_id, role, content) VALUES (?, 'assistant', ?)",
+            (conversation_id, INTERRUPTED_MARKER))
+        await db.commit()
+        if rec is not None:
+            await rec.link(cur.lastrowid)
+    except Exception:  # noqa: BLE001 — the marker is best-effort
+        pass
 
 
 async def turn_outcome(db, conversation_id: int, stop, final_content: str):
@@ -624,6 +648,8 @@ async def _run_interactive(conversation_id: int, agent: dict, task: str,
         raise
     except Exception as e:  # noqa: BLE001 — surface to the GUI, don't 500 mid-stream
         error = str(e) or repr(e)              # a timeout's str() is "" (ROBUST-09)
+        if db is not None:
+            await record_failure(db, conversation_id, e, rec)
         bus.publish(chan, {"type": "error", "message": error})
     finally:
         # the notice fires however the run ended — an agent that died after the

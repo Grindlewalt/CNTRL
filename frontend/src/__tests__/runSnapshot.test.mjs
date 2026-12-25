@@ -26,6 +26,14 @@ t('depth follows parents inside the job; rollups mark nodes done', () => {
   assert.ok(!ev.some((e) => e.type === 'job_final'))
 })
 
+t('a failed node is an error with its reason, not done', () => {
+  const ev = snapshotEvents(10, [row(10, null, { rollup: 'half', status: 'done' }),
+    row(11, 10, { rollup: 'error: no such module', status: 'failed', error: 'no such module' })])
+  assert.deepEqual(ev.filter((e) => e.node_id === 11 && e.type !== 'node_spawned'),
+                   [{ type: 'error', node_id: 11, message: 'no such module' }])
+  assert.equal(ev.at(-1).type, 'job_final')
+})
+
 t('a finished head ends the snapshot with job_final', () => {
   const ev = snapshotEvents(10, [row(10, null, { rollup: 'done' }), row(11, 10)])
   assert.deepEqual(ev.at(-1), { type: 'job_final', job_id: J, root_id: 10 })

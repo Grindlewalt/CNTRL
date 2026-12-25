@@ -14,6 +14,7 @@ import re
 import shlex
 import time
 from collections import OrderedDict
+from contextlib import aclosing
 from typing import AsyncIterator
 
 from ..config import settings
@@ -45,6 +46,21 @@ _TRUST_NOTE = ("\n\n[system note: this is a delegated result — trust it and "
 # dozens of one-page web_reads where one research call was the right move).
 WEB_HANDROLLED = frozenset({"web_search", "web_read", "read_and_summarize"})
 
+# Read-only tools whose answer moves on its own: asking again with the same
+# arguments is how they are used, never a duplicate call.
+LIVE_TOOLS = frozenset({"service_logs", "service_status", "plan_status", "call_log",
+                        "git_status", "git_diff", "music_status", "projector_status"})
+
+# Tools that run a command, and what each edit tool's file can be run with.
+SHELLS = frozenset({"run_code", "local_shell", "desk_shell"})
+_RUNS_WITH = {"edit_file": "run_code", "write_file": "run_code",
+              "local_edit_file": "local_shell", "local_write_file": "local_shell"}
+# Any of these after an edit (or a browser_ or desk_ tool) counts as having checked it.
+_CHECKS = SHELLS | {"screenshot", "headless_browser", "service_request", "service_logs",
+                    "service_status", "spawn_agent", "spawn_temp_agent", "deploy_agents"}
+_RUNNABLE = frozenset(".py .js .mjs .cjs .ts .tsx .jsx .sh .rb .go .rs .c .cc .cpp .java "
+                      ".php".split())
+
 # conversation_id -> project paths the model has read (read_file, or a plain
 # cat/sed -n/head/tail/nl in run_code) or written (write_file) there — the
 # read-before-edit guard. In-memory and bounded; a restart just costs one extra
@@ -60,6 +76,12 @@ def _note_seen(conversation_id: int, path: str) -> None:
     _files_seen.move_to_end(conversation_id)
     while len(_files_seen) > _FILES_SEEN_MAX_CONVOS:
         _files_seen.popitem(last=False)
+
+
+# read_file found the file by its bare name and says which one it read, or says which
+# lines a slice really holds (it can hold fewer than were asked for)
+_READ_AS = re.compile(r"\(read '([^'\n]+)' — the only file matching")
+_READ_LINES = re.compile(r"(?:\(read '[^\n]*\n)?\(lines (\d+)-(\d+) of \d+ — [^\n]*\n")
 
 
 def _triage_note(tool_names: set[str]) -> str:
@@ -206,10 +228,12 @@ def _guard_blind_edit(conversation_id: int, name: str, args: dict,
     seen = _files_seen.get(conversation_id, set())
     if path in seen or posixpath.normpath(path) in seen:
         return None
-    find = args.get("find")
-    if (messages and isinstance(find, str) and len(find.strip()) >= _MIN_FIND_SEEN
-            and any(m.get("role") == "tool" and isinstance(m.get("content"), str)
-                    and find in m["content"] for m in messages)):
+    # every edit of the call: the further ones ride in `more`
+    more = args.get("more") or []
+    finds = [args.get("find"), *(e.get("find") if isinstance(e, dict) else None for e in more)]
+    if messages and all(isinstance(find, str) and len(find.strip()) >= _MIN_FIND_SEEN
+                        and any(m.get("role") == "tool" and isinstance(m.get("content"), str)
+                                and find in m["content"] for m in messages) for find in finds):
         return None
     return (f"error: you haven't read '{path}' in this conversation. Call "
             "read_file on it first so 'find' matches the current text, then "
@@ -313,6 +337,33 @@ _TOOL_MARKUP = re.compile(r"<｜+\s*DSML\s*｜+")
 _MAX_CUTS = 2
 _CUT_NOTE = "\n\n(the reply was cut off at the model's output limit)"
 
+# A model that answers with nothing, twice in a row.
+_BLANK_NOTE = ("(the model sent an empty reply twice, so there is no answer to show. What the "
+               "tools did in this turn still stands; send a message to go on.)")
+# Rounds that must be left for "run what you changed": run it, fix it, answer.
+_CHECK_ROUNDS = 3
+_RULES_WAIT_S = 10           # the longest single wait the rules pass sits through
+
+
+def _said(final: dict, content: str) -> dict:
+    """The model's reply as the history keeps it when the turn goes on without a tool
+    call. DeepSeek wants the reasoning of every reply in the turn back with it; the
+    other providers' replay state belongs to replies with calls only."""
+    blocks = final.get("provider_blocks") or {}
+    return {"role": "assistant", "content": content,
+            **({"provider_blocks": blocks} if blocks.get("kind") == "deepseek" else {})}
+
+
+def _run_tool(name: str, path, offered) -> str:
+    """The tool that could run the file this call edited: a shell for code, a browser
+    for a page. "" when it is neither, or the turn holds no such tool."""
+    if name not in _RUNS_WITH or not isinstance(path, str):
+        return ""
+    ext = posixpath.splitext(path)[1].lower()
+    if ext in (".html", ".htm"):
+        return next((t for t in ("headless_browser", "screenshot") if t in offered), "")
+    return _RUNS_WITH[name] if ext in _RUNNABLE and _RUNS_WITH[name] in offered else ""
+
 
 def has_tool_markup(content: str) -> bool:
     return bool(content) and _TOOL_MARKUP.search(content) is not None
@@ -355,7 +406,8 @@ async def _force_conclusion(messages: list[dict], conversation_id: int,
                  "unknown.")
     if conclusion.strip():
         if rules and rewrite_rules:
-            conclusion = await _enforce_rules(conclusion, rules, conversation_id)
+            conclusion = await _enforce_rules(conclusion, rules, conversation_id,
+                                              model_name, base_url)
         yield {"type": "final", "content": conclusion}
     else:
         yield {"type": "final", "content":
@@ -382,30 +434,36 @@ def _note(messages: list[dict], text: str) -> None:
 def _steer(messages: list[dict], i: int, n_iter: int, err_streak: int,
            can_delegate: bool, has_todo: bool = False) -> bool:
     """Mid-flight nudges appended to the last tool result (adjacent to the
-    failure). Three axes: a dead-end breaker on consecutive failed/empty
-    results (with a one-line course-correct on the FIRST failure, before a
-    streak forms), delegation/wrap-up pressure as the round budget runs down,
-    and a periodic plan re-check so the next call follows the plan instead of
+    failure). Three axes: a dead-end breaker on consecutive failed/empty rounds
+    (`err_streak`: rounds in which every call failed, however many ran side by
+    side) with a one-line course-correct on the FIRST one, before a streak
+    forms; delegation/wrap-up pressure as the round budget runs down; and a
+    periodic plan re-check so the next call follows the plan instead of
     free-associating. Returns True if the breaker tripped this round — the
-    caller withdraws tools next round."""
+    caller withdraws tools next round. The round before that always carries the
+    warning, whatever the two settings say."""
     force = False
     noted = False
-    if err_streak >= settings.dead_end_force_answer:
+    limit = max(settings.dead_end_force_answer, 2)
+    if err_streak >= limit:
         force = noted = True
         _note(messages,
-            f"\n\n[system note: {err_streak} consecutive tool "
-            "calls failed or returned nothing — tools are now "
+            f"\n\n[system note: in {err_streak} rounds in a row every tool "
+            "call failed or returned nothing — tools are now "
             "disabled. Summarize what you tried, what failed, "
             "and what you could not determine. If the thing "
             "you're looking for may simply not exist, say so.]")
-    elif err_streak >= settings.dead_end_error_streak:
+    elif err_streak >= min(settings.dead_end_error_streak, limit - 1):
         noted = True
+        left = limit - err_streak
         _note(messages,
-            f"\n\n[system note: {err_streak} consecutive tool "
-            "calls failed or returned nothing. Diagnose why "
+            f"\n\n[system note: in {err_streak} rounds in a row every tool "
+            "call failed or returned nothing. Diagnose why "
             "before retrying: change strategy, delegate "
             "(research / spawn_agent), or report honestly what "
-            "can't be found. Do not repeat similar calls.]")
+            "can't be found. Do not repeat similar calls. After "
+            f"{left} more such round{'s' if left != 1 else ''} your tools are "
+            "withdrawn for this turn.]")
     elif err_streak == 1:
         # first failure of a streak: one cheap line so the next call is a
         # deliberate correction, not a shrug-and-move-on
@@ -477,6 +535,217 @@ def _rounds_low_note(left: int, plan_item: bool) -> str:
             "have, and say plainly what you could not determine.]")
 
 
+# --- a command that keeps failing the same way ---------------------------------
+
+_SAME_FAILURE = 3        # identical failures of one command before the model is told
+_EXIT = re.compile(r"exit (\S+)")
+# what differs between two runs that failed identically: durations, clock times,
+# dates, addresses, random temp names
+_NOISE = re.compile(r"\b\d+(?:\.\d+)?\s?(?:ms|s|sec|secs|seconds)\b|\b\d{1,2}:\d\d(?::\d\d(?:\.\d+)?)?\b"
+                    r"|\b\d{4}-\d\d-\d\d\b|0x[0-9a-fA-F]+|/tmp/\S+")
+
+
+class _Runs:
+    """The turn's shell commands: how often each has now failed in exactly the same
+    way, and whether anything changed since its last run. A non-zero exit is a
+    normal result (a red test in an edit-test cycle), so it is not a failed call;
+    the same one again and again is what needs saying."""
+
+    def __init__(self):
+        self.last: dict[tuple, list] = {}     # command -> [failure, times, changes after it]
+        self.changes = 0
+
+    def note(self, name: str, args: dict, result: str) -> tuple[str, bool]:
+        """(what to tell the model or "", whether this run was pointless: repeated
+        with nothing changed in between)."""
+        if name not in SHELLS:
+            return "", False
+        key = (name, json.dumps({k: v for k, v in args.items() if "timeout" not in k},
+                                sort_keys=True))
+        if result.startswith("error:"):
+            return "", False                  # a failed call: err_streak has it
+        before = self.changes
+        self.changes += 1                     # it ran: anything may have changed
+        code = _EXIT.match(result)
+        if code is None or code.group(1) == "0":
+            self.last.pop(key, None)
+            return "", False
+        failure = _NOISE.sub("#", result)
+        prev = self.last.get(key)
+        if prev is None or prev[0] != failure:
+            self.last[key] = [failure, 1, self.changes]
+            return "", False
+        same = prev[2] == before
+        prev[1:] = [prev[1] + 1, self.changes]
+        n = prev[1]
+        if n < _SAME_FAILURE:
+            return "", False
+        return (f"\n\n[system note: this exact command has failed the same way {n} times"
+                + (" and nothing changed in between, so expect the same again. Read the "
+                   "error above, then change the command or the code, or report what blocks "
+                   "you.]" if same else
+                   "; the changes in between did not affect it. The cause is probably "
+                   "somewhere else: read the error again and follow it to where it starts.]")
+                ), same
+
+
+# --- results cut to size ---------------------------------------------------------
+
+def _rest_hint(name: str, params, offered) -> str:
+    """How to get what a cut result left out, naming only what this tool (or one the
+    turn holds) can really do."""
+    if "offset" in params and "limit" in params:
+        return f"Call {name} again with offset and limit for the part you need."
+    if name in SHELLS:
+        return ("Run it again with the output in a file (`cmd > /tmp/out.txt 2>&1`) and read "
+                "that in parts (`sed -n '200,400p' /tmp/out.txt`).")
+    if "lines" in params:
+        return (f"Call {name} again with fewer lines to see the newest ones whole; older "
+                "ones cannot be paged.")
+    narrow = [p for p in ("path", "query", "subdir", "item", "depth", "section", "extract")
+              if p in params]
+    if narrow:
+        return f"Call {name} again with a narrower {' or '.join(narrow)}."
+    if name == "list_files" and "run_code" in offered:
+        return "List one directory at a time with run_code (`ls -la <dir>`)."
+    return "There is no way to page it: work from these two ends."
+
+
+def _ends(text: str, head: int, tail: int, note) -> str:
+    """The first `head` and last `tail` characters of `text`, cut at a line where one
+    is near, with note(chars left out) between them."""
+    a, b = text[:head], text[len(text) - tail:]
+    nl = a.rfind("\n")
+    if nl > head - 300:
+        a = a[:nl]
+    nl = b.find("\n")
+    if 0 <= nl < min(300, tail - 1):
+        b = b[nl + 1:]
+    return f"{a}\n{note(len(text) - len(a) - len(b))}\n{b}"
+
+
+def _cap_result(name: str, result: str, spec: dict | None = None, offered=()) -> str:
+    """A tool result rides every remaining iteration of the turn, so what enters the
+    message list is capped (the DB copy is truncated separately). A long one keeps
+    its head and its tail. The file readers cap themselves and say how to read on,
+    so what they return is kept whole; run_code caps each stream itself too, so its
+    room is what that comes to, and the tail (the end of stderr, the timeout and
+    network notes) gets most of it."""
+    cap = settings.tool_result_max_chars
+    if name in ("read_file", "local_read_file"):
+        cap = max(cap, settings.read_file_max_chars + 2_000)     # its header and notes
+    elif name == "run_code":
+        cap = cap * 5 // 3
+    if len(result) <= cap:
+        return result
+    tail = cap * 3 // 4 if name in SHELLS or name == "service_logs" else cap * 2 // 5
+    hint = _rest_hint(name, toolsections._props(spec or {}), offered)
+    return _ends(result, cap - tail, tail, lambda left: (
+        f"...[truncated: {len(result):,} chars total, {left:,} left out here. {hint}]..."))
+
+
+# --- a context the provider says is full -------------------------------------------
+
+# what providers answer when the request does not fit the model's window (the error
+# reaches the guest as text only)
+_FULL = re.compile(
+    r"context_length_exceeded|exceed_context_size|request_too_large"
+    r"|maximum (?:context|prompt) length|context window"
+    r"|prompt (?:is )?too long|input is too long|exceeds? (?:the )?(?:available |model'?s? )?"
+    r"(?:context|maximum number of (?:input )?tokens)|exceeds the maximum number of tokens",
+    re.I)
+
+
+def _context_full(e: Exception) -> bool:
+    text = str(e)
+    # a rate limit counts tokens too, and more room in the request does not lift it
+    return "API 429" not in text and _FULL.search(text) is not None
+
+
+def _slim_args(raw: str, keep: int) -> str:
+    """A call's arguments with every long string cut, still valid JSON."""
+    def cut(v):
+        if isinstance(v, str) and len(v) > keep:
+            return f"{v[:keep]}... [{len(v) - keep:,} more chars dropped from the context]"
+        if isinstance(v, dict):
+            return {k: cut(x) for k, x in v.items()}
+        return [cut(x) for x in v] if isinstance(v, list) else v
+    try:
+        return json.dumps(cut(json.loads(raw)), ensure_ascii=False)
+    except ValueError:
+        return raw
+
+
+def _shrink_context(messages: list[dict], tool_msgs: list[dict], image_msgs: list[dict],
+                    turn_start: int) -> tuple[list[dict], int]:
+    """Bring a context the provider refused as too long down to about half its size,
+    in place, giving up what the model needs least first: old tool results, old
+    screenshots, the bulk of old commands' output and written files, the conversation
+    before this turn, and only then parts of the newest round. The latest user message
+    stays. Returns (the tool results dropped, how many messages went), so the caller
+    can keep its indexes; nothing changed when the size did not."""
+    target = _context_chars(messages) // 2
+    newest = max((t["round"] for t in tool_msgs), default=0)
+    old = [t for t in tool_msgs if t["round"] < newest and not t.get("evicted")]
+    dropped = []
+
+    def over() -> bool:
+        return _context_chars(messages) > target
+
+    for t in old:
+        content = messages[t["idx"]]["content"]
+        if not over():
+            break
+        if t["name"] not in WRITE_PINNED and isinstance(content, str) and len(content) > 1_000:
+            messages[t["idx"]] = {**messages[t["idx"]], "content": _stub(t, content)}
+            t["evicted"] = True
+            dropped.append(t)
+    if over():
+        _drop_images(messages, [m for m in image_msgs if not m.get("evicted")][:-1])
+    first_new = min((t["idx"] for t in tool_msgs if t["round"] == newest), default=len(messages))
+    for k in range(turn_start, first_new - 1):
+        if not over():
+            break
+        m = messages[k]
+        if m["role"] == "tool" and isinstance(m["content"], str) and len(m["content"]) > 2_000:
+            messages[k] = {**m, "content": _ends(m["content"], 600, 1_000, lambda left: (
+                f"...[{left:,} chars dropped to keep context small]..."))}
+        elif m.get("tool_calls") and (m.get("provider_blocks") or {}).get(
+                "kind") in (None, "deepseek"):
+            # (Anthropic and Gemini replay their own blocks, not these arguments)
+            messages[k] = {**m, "tool_calls": [{**tc, "function": {
+                **tc["function"], "arguments": _slim_args(tc["function"]["arguments"], 400)}}
+                for tc in m["tool_calls"]]}
+    gone = 0
+    if over():
+        # cut before a user message, so no tool result loses its call
+        cuts = [k for k in range(2, turn_start) if messages[k]["role"] == "user"]
+        for k in cuts:
+            if k == cuts[-1] or _context_chars(messages[k:]) <= target:
+                gone = k - 2
+                messages[1:k] = [{"role": "user", "content": (
+                    f"[The first {k - 1} messages of this conversation were dropped: the "
+                    "model's context is full. What they said is not known here; ask, or look "
+                    "at the files, if it matters.]")}]
+                break
+    for t in (*tool_msgs, *image_msgs):
+        t["idx"] -= gone
+    if over():
+        # what is left is the newest round itself (ten files read side by side): a
+        # fair share of each, and the call may be made again for the rest
+        last = [t for t in tool_msgs if t["round"] == newest]
+        room = max(2_000, target // max(len(last), 1))
+        for t in last:
+            m = messages[t["idx"]]
+            if isinstance(m["content"], str) and len(m["content"]) > room + 400:
+                messages[t["idx"]] = {**m, "content": _ends(
+                    m["content"], room // 2, room // 2, lambda left: (
+                        f"...[{left:,} chars dropped: the model's context is full. Call "
+                        f"{t['name']} again on its own, for a smaller part.]..."))}
+                t["evicted"] = True
+    return dropped, gone
+
+
 def new_stats() -> dict:
     """What one turn did that the operator cannot otherwise see (RUNS-08): the
     loop's own recoveries and cut-offs, counted per turn."""
@@ -527,6 +796,7 @@ async def _run_turn(
     rewrite_rules: bool = True,
     inject_rules: bool = True,
     inbox: bool = False,
+    evict_chars: int | None = None,
     stats: dict | None = None,
 ) -> AsyncIterator[dict]:
     stats = stats if stats is not None else new_stats()
@@ -569,6 +839,12 @@ async def _run_turn(
     carry: list[str] = []        # the cut-off text of the answer being continued
     truncated = False            # the answer is still cut off after the continues
     edited: dict[str, int] = {}  # project path -> round of its last edit/write
+    runs = _Runs()               # the turn's shell commands and how they failed
+    blanks = 0                   # empty replies since the last round that did something
+    unchecked = check_tool = ""  # a file edited since anything was last run, and what runs it
+    check_asked = False          # the one nudge about it has been given
+    reported = False             # a plan_report went through
+    turn_start = len(messages)   # where this turn's own messages begin
     low_at = _rounds_low_round(n_iter)
     rounds_nudged = False        # the one rounds-left note has ridden a result
     evicted_spans: list[tuple] = []   # (path, first line, last line) of dropped reads
@@ -596,24 +872,45 @@ async def _run_turn(
                 call_tools, report_only = report, True
         final: dict | None = None
         t_call = time.monotonic()
-        try:
-            async for event in model.complete(
-                messages, tools=call_tools, conversation_id=conversation_id,
-                model_name=model_name, base_url=base_url,
-            ):
-                if event["type"] in ("token", "think", "retry"):
-                    yield event       # retry: the stream dropped, the text so far is void
-                else:
-                    final = event
-        except BudgetExceeded as e:
-            # "stop" names why the turn ended without an answer, for a caller
-            # that must not mistake it for a failed attempt (plan._settle)
-            yield {"type": "final", "content": f"(stopped: {e})", "stop": "budget"}
-            return
+        shrunk = False
+        while final is None:
+            try:
+                async for event in model.complete(
+                    messages, tools=call_tools, conversation_id=conversation_id,
+                    model_name=model_name, base_url=base_url,
+                ):
+                    if event["type"] in ("token", "think", "retry"):
+                        if event["type"] == "retry":
+                            # what was lost, or waited for, is not the reply's time
+                            t_call = time.monotonic() + (event.get("wait_s") or 0)
+                        yield event   # retry: the text so far is void
+                    else:
+                        final = event
+                assert final is not None
+            except BudgetExceeded as e:
+                # "stop" names why the turn ended without an answer, for a caller
+                # that must not mistake it for a failed attempt (plan._settle)
+                yield {"type": "final", "content": f"(stopped: {e})", "stop": "budget"}
+                return
+            except Exception as e:  # noqa: BLE001 — only a full context is handled
+                # the request does not fit the model's window: make room once and
+                # ask again, instead of losing the turn and all it did
+                if shrunk or not _context_full(e):
+                    raise
+                shrunk = True
+                before = _context_chars(messages)
+                dropped, gone = _shrink_context(messages, tool_msgs, image_msgs, turn_start)
+                if _context_chars(messages) >= before:
+                    raise
+                turn_start -= gone
+                stats["evictions"] += len(dropped)
+                evicted_spans += [(t["path"], t["span"]) for t in dropped if "span" in t]
+                yield {"type": "retry", "kind": "context", "reason": (
+                    "the model's context is full: older results were dropped, asking again")}
 
-        assert final is not None
         stats["rounds"] += 1
-        uev = usage_event(final.get("usage"), (time.monotonic() - t_call) * 1000, model_name)
+        uev = usage_event(final.get("usage"), max(0.0, time.monotonic() - t_call) * 1000,
+                          model_name)
         if uev:
             yield uev     # the terminal shows ↑ ↓ and tok/s; the web app ignores it
         # the gateway's DSML recovery names the calls it rebuilt dsml_N
@@ -627,8 +924,7 @@ async def _run_turn(
         if cut and final["tool_calls"]:
             if i < n_iter - 1 and cuts < _MAX_CUTS:
                 cuts += 1
-                messages.append({"role": "assistant",
-                                 "content": final["content"] or "(cut off at the output limit)"})
+                messages.append(_said(final, final["content"] or "(cut off at the output limit)"))
                 messages.append({"role": "user", "content": (
                     "Harness note: your last reply hit the output limit in the "
                     "middle of a tool call, so nothing ran. Make the call again "
@@ -641,7 +937,7 @@ async def _run_turn(
             if i < n_iter - 1 and cuts < _MAX_CUTS:
                 cuts += 1
                 carry.append(final["content"])
-                messages.append({"role": "assistant", "content": final["content"]})
+                messages.append(_said(final, final["content"]))
                 messages.append({"role": "user", "content": (
                     "Harness note: your last reply was cut off at the output "
                     "limit. Continue from exactly where it stopped; do not "
@@ -656,11 +952,48 @@ async def _run_turn(
             if call_tools and markup_retries < 2 and has_tool_markup(content):
                 markup_retries += 1
                 stats["markup_retries"] = markup_retries
-                messages.append({"role": "assistant", "content": final["content"] or ""})
+                messages.append(_said(final, final["content"] or ""))
                 messages.append({"role": "user", "content": (
                     "Harness note: your last reply contained tool-call markup "
                     "as plain text, so nothing ran. Make the call again through "
                     "the tool-calling interface, not as text.")})
+                continue
+            canned = not content.strip()      # what is said then is the harness's own text
+            if canned:
+                if reported:
+                    # a plan item's answer is its report; there is nothing to add
+                    content = "(filed the plan report)"
+                elif i == n_iter - 1 or force_conclude:
+                    # no rounds or no tools left: ask for a summary of what there is
+                    stats["forced_conclusion"] += 1
+                    stats["stop"] = "dead_end" if force_conclude else "cap"
+                    stats["cap_hit"] = int(not force_conclude)
+                    async for ev in _force_conclusion(messages, conversation_id, model_name,
+                                                      base_url, rules, rewrite_rules):
+                        yield ev
+                    return
+                elif not blanks:
+                    blanks += 1
+                    messages.append({"role": "user", "content": (
+                        "Harness note: your last reply was empty: no text and no tool call. If "
+                        "work is left, make the next call. If you are done, write the answer.")})
+                    continue
+                else:
+                    content = _BLANK_NOTE
+            elif (unchecked and not check_asked and not reported and call_tools
+                    and rewrite_rules and n_iter - (i + 1) >= _CHECK_ROUNDS):
+                # code was changed and never run: ask once, while there are rounds to
+                # run it and fix it. (Not on a voice turn: the answer is already spoken.)
+                check_asked = True
+                messages.append(_said(final, final["content"] or content))
+                messages.append({"role": "user", "content": (
+                    f"Harness note: you changed {unchecked} and ran nothing after that. Run the "
+                    f"tests, or the code itself, once with {check_tool} and fix what it "
+                    "shows. Then give your complete final answer again: only the last one is "
+                    "shown. If it cannot be run here, say in the answer that it was not tested.")})
+                carry.clear()
+                yield {"type": "retry", "kind": "check",
+                       "reason": f"{unchecked} was changed and not run yet, checking it first"}
                 continue
             # Self-check: a no-tools pass reliably obeys the operator's rules
             # (tools are what break adherence), so it cleans up anything the
@@ -670,8 +1003,9 @@ async def _run_turn(
             # rewrite_rules=False (voice turns) skips only this second-pass
             # rewrite — the text was already SPOKEN as it streamed, so a
             # post-hoc rewrite would silently diverge from what was heard.
-            if rules and content.strip() and rewrite_rules:
-                content = await _enforce_rules(content, rules, conversation_id)
+            if rules and not canned and rewrite_rules:
+                content = await _enforce_rules(content, rules, conversation_id,
+                                               model_name, base_url)
             if force_conclude:
                 stats["stop"] = "dead_end"       # the breaker withdrew the tools
             elif i == n_iter - 1:
@@ -703,7 +1037,7 @@ async def _run_turn(
             turn["provider_blocks"] = final["provider_blocks"]
         messages.append(turn)
         carry.clear()
-        cuts = 0
+        cuts = blanks = 0
         parsed = []
         bad_json: dict[int, str] = {}    # id(tool call) -> why its arguments were refused
         # per call: (note for its result, error that replaces its dispatch),
@@ -757,7 +1091,7 @@ async def _run_turn(
                        or _guard_orchestrator_sleep(name, args, offered))
             if blocked is not None:
                 return blocked
-            if name in read_only:
+            if name in read_only and name not in LIVE_TOOLS:
                 prev = seen_calls.get((name, json.dumps(args, sort_keys=True)))
                 if prev is not None and not prev.get("evicted"):
                     # CC's re-read lesson: point at the earlier result instead
@@ -786,6 +1120,8 @@ async def _run_turn(
             if (name in ("read_file", "write_file") and isinstance(path, str)
                     and not result.startswith("error:")):
                 _note_seen(conversation_id, path)
+                if name == "read_file" and (m := _READ_AS.match(result)):
+                    _note_seen(conversation_id, m[1])   # the name an edit has to use
             elif (name == "run_code" and isinstance(args.get("command"), str)
                     and result.startswith("exit 0")):
                 # `cat src/a.py`, `sed -n 1,80p src/a.py`: the text came back,
@@ -807,6 +1143,7 @@ async def _run_turn(
         # DB writes + message appends stay sequential and ordered — the single
         # aiosqlite connection must never be used concurrently
         pending_images: list = []   # imageresult.Image per image a tool returned
+        n_calls = n_failed = 0
         for (tc, name, args), result in zip(parsed, results):
             # peel any screenshot off the result BEFORE persisting/capping, so
             # the ledger and the tool message stay text-only (bytes ride a
@@ -823,9 +1160,11 @@ async def _run_turn(
                         cv.reset(ctok)
             failed = (not result.strip() or result.startswith(
                 ("error:", "no matches", "note:", "duplicate call:")))
-            content = _cap_result(name, result)
+            content = _cap_result(name, result, view.by_name.get(name), offered)
             if name in DELEGATION_TOOLS and not failed:
                 content += _TRUST_NOTE
+            again, pointless = runs.note(name, args, result)
+            content += again
             messages.append({"role": "tool", "tool_call_id": tc["id"],
                              "content": content})
             entry = {"idx": len(messages) - 1, "round": i, "name": name}
@@ -847,12 +1186,27 @@ async def _run_turn(
             if view.is_meta(name):
                 continue             # loading tools changes nothing out there
             if name in read_only:
-                seen_calls[(name, json.dumps(args, sort_keys=True))] = tool_msgs[-1]
+                # what a later identical call is pointed at: a result that is still
+                # there to see. A call that failed may simply be made again.
+                if not result.startswith(("error:", "note:", "duplicate call:")) and result.strip():
+                    seen_calls[(name, json.dumps(args, sort_keys=True))] = tool_msgs[-1]
             elif mapped.get(id(tc), ("", None))[1] is None:
                 seen_calls.clear()   # a mutating call may invalidate any read
-            err_streak = err_streak + 1 if failed else 0
+                if not failed and name not in SHELLS:
+                    runs.changes += 1
+            n_calls += 1
+            n_failed += failed or pointless
             if name in WEB_HANDROLLED:
                 web_calls += 1
+            if name in _CHECKS or name.startswith(("browser_", "desk_")):
+                unchecked = ""
+            elif not failed and (runner := _run_tool(name, path, offered)):
+                unchecked, check_tool = path, runner
+            reported = reported or (name == "plan_report" and not failed)
+        # one round is one step of a streak, however many calls it made side by side,
+        # and any call that worked ends it
+        if n_calls:
+            err_streak = err_streak + 1 if n_failed == n_calls else 0
         # attach screenshots so the model can SEE them — DeepSeek accepts image
         # content only in a user message, never a tool one, so each rides its own
         for img in pending_images:
@@ -867,7 +1221,7 @@ async def _run_turn(
             yield {"type": "final", "content": (final["content"] or "").strip()
                    or "(filed the plan report at the round limit)"}
             return
-        for t in _evict_stale_results(messages, tool_msgs, i, edited):
+        for t in _evict_stale_results(messages, tool_msgs, i, edited, evict_chars):
             stats["evictions"] += 1
             if t["name"] == "read_file" and "path" in t:
                 evicted_spans.append((t["path"], t["span"]))
@@ -894,16 +1248,6 @@ async def _run_turn(
     stats["cap_hit"], stats["stop"] = 1, "cap"
     yield {"type": "final",
            "content": "(stopped: hit the ReAct iteration limit without finishing)"}
-
-
-def _cap_result(name: str, result: str) -> str:
-    """A tool result rides every remaining iteration of the turn, so what
-    enters the message list is capped (the DB copy is truncated separately)."""
-    cap = settings.tool_result_max_chars
-    if len(result) <= cap:
-        return result
-    return (result[:cap] + f"\n...(truncated: {len(result):,} chars total. "
-            f"Re-call {name} with a narrower target if you need the rest.)")
 
 
 _IMG_CAP = 4_500_000     # ~4.5MB ceiling; DeepSeek rejects oversized images
@@ -940,7 +1284,10 @@ def _evict_stale_images(messages: list[dict], image_msgs: list[dict]) -> None:
     of a browsing loop — the model only needs the CURRENT view."""
     keep = settings.screenshot_keep_recent
     live = [m for m in image_msgs if not m.get("evicted")]
-    stale = live if keep <= 0 else live[:-keep]
+    _drop_images(messages, live if keep <= 0 else live[:-keep])
+
+
+def _drop_images(messages: list[dict], stale: list[dict]) -> None:
     for m in stale:
         messages[m["idx"]] = {"role": "user", "content":
                               "[an earlier screenshot was dropped to keep "
@@ -999,6 +1346,8 @@ def _stub(t: dict, content: str) -> str:
     carries an outline of them."""
     if t["name"] == "read_file" and "path" in t:
         lo, hi = t["span"]
+        if m := _READ_LINES.match(content):
+            lo, hi, content = int(m[1]), int(m[2]), content[m.end():]
         rng = (f"lines {lo}-{int(hi)}" if hi != float("inf") else
                "whole file" if lo == 1 else f"from line {lo}")
         outline = _outline(content, lo)
@@ -1025,11 +1374,13 @@ def _context_chars(messages: list[dict]) -> int:
                      for p in c or ())
         for tc in m.get("tool_calls") or ():
             n += len((tc.get("function") or {}).get("arguments") or "")
+        n += len((m.get("provider_blocks") or {}).get("reasoning_content") or "")
     return n
 
 
 def _evict_stale_results(messages: list[dict], tool_msgs: list[dict],
-                         current_round: int, edited: dict | None = None) -> list[dict]:
+                         current_round: int, edited: dict | None = None,
+                         pressure: int | None = None) -> list[dict]:
     """Replace big tool results from older rounds with a stub (a read keeps an
     outline). Returns the tool_msgs entries it dropped.
 
@@ -1042,10 +1393,12 @@ def _evict_stale_results(messages: list[dict], tool_msgs: list[dict],
     rest by age, and last the reads of a file being edited that were taken after
     its last edit (the model is still working from them). With the setting at 0
     it is the old rule: every big result older than `tool_result_keep_recent`
-    rounds goes."""
+    rounds goes. `pressure` is the turn's own limit, sized by the host for the
+    model it runs on (compaction.eviction_chars); without one the setting holds."""
     horizon = current_round - settings.tool_result_keep_recent
     floor = settings.tool_result_evict_chars
-    pressure = getattr(settings, "tool_result_pressure_chars", 0)
+    if pressure is None:
+        pressure = getattr(settings, "tool_result_pressure_chars", 0)
     edited = edited or {}
     cands = []
     for t in tool_msgs:
@@ -1080,14 +1433,16 @@ def _evict_stale_results(messages: list[dict], tool_msgs: list[dict],
     return dropped
 
 
-async def _enforce_rules(content: str, rules: str,
-                         conversation_id: int | None = None) -> str:
+async def _enforce_rules(content: str, rules: str, conversation_id: int | None = None,
+                         model_name: str | None = None, base_url: str | None = None) -> str:
     """No-tools verification pass. flash obeys rules ~100% without tool schemas
     attached, so this reliably fixes violations the tool-laden turn let through.
     Preserves meaning and structure; only touches rule breaks. Falls back to the
     original text on any error so a failed check never blocks the reply — or on
     a rewrite the output cap cut off, which would replace a whole answer with
-    half of one. `conversation_id` attributes the call's cost to its chat."""
+    half of one, or on a busy provider: the answer is written, and polishing it is
+    not worth minutes of waiting. `conversation_id` attributes the call's cost to its
+    chat; the model is the chat's own."""
     prompt = [
         {"role": "system", "content":
             "You are a strict copy editor for another assistant's reply. Rewrite "
@@ -1100,10 +1455,15 @@ async def _enforce_rules(content: str, rules: str,
     try:
         revised = ""
         # temperature 0: this is a deterministic editing task, not creative
-        async for ev in model.complete(prompt, temperature=0.0,   # no tools -> reliably obeys
-                                       conversation_id=conversation_id):
-            if ev["type"] == "message":
-                revised = "" if ev.get("finish_reason") == "length" else ev["content"]
+        async with aclosing(model.complete(
+                prompt, temperature=0.0,             # no tools -> reliably obeys
+                conversation_id=conversation_id, model_name=model_name,
+                base_url=base_url)) as events:
+            async for ev in events:
+                if ev["type"] == "message":
+                    revised = "" if ev.get("finish_reason") == "length" else ev["content"]
+                elif (ev.get("wait_s") or 0) > _RULES_WAIT_S:
+                    return content
         return revised.strip() or content
     except Exception:  # noqa: BLE001 — never let the check block the answer
         return content

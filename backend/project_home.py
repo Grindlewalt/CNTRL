@@ -20,10 +20,10 @@ Nothing here is a new mechanism:
     refusal, the advisory diff gate, 0644) and deleted through apply_delete.
   * "Loaded into every prompt" is the always-loaded list (alwaysloaded.py): the
     operator's ticks in .context.json, changed only on this cookie session and
-    recorded as an info security event. memory._active_project_blocks inlines
-    project.md and then the list in order until project_context_budget_tokens is
-    spent; a file past the budget is named for the model to read on demand.
-    instructions.md is kept first on the list, so it is the last to be cut.
+    recorded as an info security event. memory.project_load fills
+    project_context_budget_tokens with instructions.md, then project.md (without
+    its oldest journal lines when it is too long), then the rest of the list in
+    order; a file past the budget is named for the model to read on demand.
   * Being on that list is also what holds a write by a turn that read untrusted
     content for the operator's approval, instead of letting it land.
 
@@ -47,7 +47,7 @@ from .db import get_db
 router = APIRouter(prefix="/api/projects/{slug}", tags=["project-home"],
                    dependencies=[Depends(require_user)])
 
-INSTRUCTIONS = "instructions.md"
+INSTRUCTIONS = memory.INSTRUCTIONS_MD
 CONTEXT_DIR = "context"
 # the always-loaded list's own cap on a file it will hold for approval; an upload
 # bigger than this could never be reviewed there, so it is refused here too
@@ -90,39 +90,22 @@ async def _set_list(slug: str, chosen: list[str]) -> None:
     await alwaysloaded.record_change(slug, added, removed)
 
 
-def _project_md_tokens(slug: str) -> int:
-    """project.md as memory._active_project_blocks puts it in the prompt."""
-    text, withheld = memory.strip_unverified(memory.read_project_md(slug))
-    if not text:
-        return 0
-    block = f"# Active project (loaded into central context): {slug}\n\n{text}"
-    return memory.estimate_tokens(block) + (40 if withheld else 0)
-
-
 def _loaded(slug: str) -> dict:
     """The always-loaded list as the prompt will see it: each ticked file, its
-    token estimate, and whether it fits in the budget (the same walk as
-    memory._active_project_blocks: project.md first, then the list in order)."""
-    budget = settings.project_context_budget_tokens
-    used = _project_md_tokens(slug)
-    md_tokens = used
+    token estimate, and whether it fits in the budget (memory.project_load, the
+    walk the prompt itself is built from)."""
+    load = memory.project_load(slug)
     tainted = set(taintpaths.paths(slug))
     rows = []
-    for rel in alwaysloaded.selection(slug):
-        if rel == alwaysloaded.PROJECT_MD:
-            continue
-        path = settings.projects_dir / slug / rel
-        text = _read(slug, rel)
-        tokens = memory.estimate_tokens(text) if text is not None else 0
-        inlined = text is not None and used + tokens <= budget
-        if inlined:
-            used += tokens
-        rows.append({"path": rel, "tokens": tokens, "inlined": inlined,
+    for f in load["files"]:
+        rel, path = f["path"], settings.projects_dir / slug / f["path"]
+        rows.append({"path": rel, "tokens": f["tokens"], "inlined": f["inlined"],
                      "missing": not path.is_file(),
-                     "binary": path.is_file() and text is None,
+                     "binary": path.is_file() and f["text"] is None,
                      "uploaded": rel.startswith(f"{CONTEXT_DIR}/"),
                      "tainted": rel in tainted})
-    return {"rows": rows, "budget": budget, "used": used, "project_md_tokens": md_tokens}
+    return {"rows": rows, "budget": load["budget"], "used": load["used"],
+            "project_md_tokens": load["project_md_tokens"]}
 
 
 def _instructions(slug: str, loaded: dict) -> dict:
@@ -369,6 +352,6 @@ async def project_memory(slug: str):
     proj = await _project(slug)
     journal = memory.read_project_md(slug)
     _, withheld = memory.strip_unverified(journal)
-    return {"journal": journal, "journal_tokens": _project_md_tokens(slug),
+    return {"journal": journal, "journal_tokens": memory.project_load(slug)["project_md_tokens"],
             "withheld": withheld, "notes": _mentions(slug, proj["name"]),
             "held": _held(slug)}

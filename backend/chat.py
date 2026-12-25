@@ -709,35 +709,36 @@ async def _project_autonomy(db, slug: str) -> str | None:
     return row["autonomy"] if row else None
 
 
-# how far back a conversation's tool calls keep their sections loaded
+# how far back a conversation's tool calls keep their sections loaded, and how
+# many are replayed to find the order the sections are listed in
 PRELOAD_RECENT_CALLS = 200
+PRELOAD_REPLAY_CALLS = 5000
 
 
 async def _preload_sections(db, conversation_id: int, specs: list[dict],
-                            active: str | None) -> set[str]:
-    """Tool sections to show from a turn's first round: the ones this
-    conversation already used (so a loaded section stays loaded from turn to
-    turn, and the tool list, part of the cached prefix, stays put), and git
-    when the project pushes to the host's Gitea. Only ever narrows what the
+                            active: str | None) -> dict[str, int]:
+    """Tool sections to show from a turn's first round, {section: recency} in the
+    order to list them: the ones this conversation already used, as its last
+    turn left them (so the tool list, part of the cached prefix, stays put), and
+    git when the project pushes to the host's Gitea. Only ever narrows what the
     model must ask for; the granted set is unchanged."""
-    names: set[str] = set()
+    calls: list[tuple[str, dict]] = []
     async with db.execute(
-            "SELECT tool, args FROM tool_calls WHERE conversation_id = ? "
-            "ORDER BY id DESC LIMIT ?", (conversation_id, PRELOAD_RECENT_CALLS)) as cur:
+            "SELECT tool, CASE WHEN tool = ? THEN args END AS args FROM tool_calls "
+            "WHERE conversation_id = ? ORDER BY id DESC LIMIT ?",
+            (toolsections.META, conversation_id, PRELOAD_REPLAY_CALLS)) as cur:
         for row in await cur.fetchall():
-            names.add(row["tool"])
-            if row["tool"] == toolsections.META:       # tools(section=...) rows
-                try:
-                    sec = json.loads(row["args"] or "{}").get("section")
-                except (ValueError, AttributeError):
-                    sec = None
-                names.update(s.strip() for s in str(sec or "").split(",") if s.strip())
-    secs = toolsections.sections_for(names, specs)
+            try:                                       # tools(section=...) rows
+                args = json.loads(row["args"] or "{}")
+            except ValueError:
+                args = {}
+            calls.append((row["tool"], args if isinstance(args, dict) else {}))
+    first = ()
     if active:
         from . import gitea
         if gitea.enabled():
-            secs.add("git")
-    return secs
+            first = ("git",)
+    return toolsections.carried(specs, reversed(calls), first, PRELOAD_RECENT_CALLS)
 
 
 async def _auto_journal(db, conversation_id: int, user_msg: str, final: str,
@@ -1024,13 +1025,17 @@ async def _run_chat_turn(conversation_id: int, ephemeral: bool,
         # which silently drops the front of the prompt, tool specs included.
         # The tool specs are measured, not guessed: they are the biggest and
         # most variable part of that budget, and they are right here.
-        # A turn that DIED right before this message gets its tool calls back
+        # Everything else is sized by the model this turn runs on.
+        # A past turn leaves a short record of its tool work (turn_trace), and
+        # one that DIED right before this message gets its tool calls back
         # (failed_trace) so "continue" resumes instead of rediscovering; the
         # guest takes this same history, so it needs nothing of its own.
         history = await compaction.assemble(
             db, conversation_id, system_prompt,
             tool_trace=settings.voice_local_tool_trace_chars if tools_only else 0,
             failed_trace=0 if voice else settings.failed_turn_trace_chars,
+            turn_trace=0 if voice else settings.turn_trace_chars,
+            model_name=model_name, base_url=base_url,
             window=(settings.voice_local_context_window
                     - settings.voice_local_max_tokens
                     - estimate_tokens(json.dumps(tools))
