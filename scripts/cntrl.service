@@ -14,6 +14,9 @@ WorkingDirectory=%h/cntrl
 ExecStart=%h/cntrl/.venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers --workers 1
 Restart=on-failure
 RestartSec=3
+# keeps trying, but slower and slower (3 s up to 1 min): systemd 254 and newer
+RestartSteps=5
+RestartMaxDelaySec=60
 
 [Install]
 WantedBy=default.target

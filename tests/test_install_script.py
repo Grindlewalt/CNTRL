@@ -290,10 +290,11 @@ def test_help_names_dev(tmp_path):
     assert "--dev" in out and "dev-agent" in out
 
 
-def test_the_dev_agent_step_comes_after_setup_gitea_and_docker():
+def test_docker_comes_before_setup_and_the_dev_agent_after_everything_it_uses():
+    # setup offers the runtimes that are there, so Docker has to be switched on first
     body = _fn("user_phase")
-    order = [body.index(s) for s in ("first_run_setup", "gitea_step", "docker_step",
-                                     "dev_agent_step")]
+    order = [body.index(s) for s in ("docker_step", "first_run_setup", "gitea_step",
+                                     "dev_agent_step", "install_client")]
     assert order == sorted(order)
     step = _fn("dev_agent_step")
     assert '[ "$DEV" = 1 ] || return 0' in step and "dev-agent-setup" in step
@@ -352,14 +353,15 @@ def _upstream(tmp_path) -> Path:
     return up
 
 
-def _bootstrap(tmp_path, up, *args):
+def _bootstrap(tmp_path, up, *args, cwd=None, **more):
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     env = {"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-           "CNTRL_REPO": str(up)}
+           "CNTRL_REPO": str(up), **more}
+    # never from this checkout: the bootstrap uses (and updates) the one it is run in
     return subprocess.run(["sh", str(ROOT / "scripts" / "bootstrap.sh"), *args],
                           capture_output=True, text=True, env=env, timeout=60,
-                          stdin=subprocess.DEVNULL)
+                          stdin=subprocess.DEVNULL, cwd=cwd or home)
 
 
 def _branch(d) -> str:
@@ -393,3 +395,86 @@ def test_bootstrap_without_dev_is_as_before(tmp_path):
     assert r.returncode == 0, r.stderr
     assert "ARGS:--no-image" in r.stdout and "BRANCH:main" in r.stdout
     assert not (tmp_path / "home" / "cntrl-dev").exists()
+
+
+# --- bootstrap: which checkout, which ref, and the last line -------------------------
+
+def _git(d, *args) -> str:
+    return subprocess.run(["git", "-C", str(d), "-c", "user.name=t", "-c", "user.email=t@x", *args],
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _cntrl_upstream(tmp_path) -> Path:
+    """_upstream, with the file that tells a checkout of this project from others,
+    a tag v1 on the first commit and one more commit on main."""
+    up = _upstream(tmp_path)
+    (up / "backend").mkdir()
+    (up / "backend" / "main.py").write_text("")
+    _git(up, "add", "-A")
+    _git(up, "commit", "-q", "-m", "app")
+    _git(up, "tag", "v1")
+    (up / "later").write_text("")
+    _git(up, "add", "-A")
+    _git(up, "commit", "-q", "-m", "later")
+    return up
+
+
+def _clone(up, d) -> Path:
+    d.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "clone", "-q", str(up), str(d)], check=True)
+    return d
+
+
+def test_bootstrap_reuses_the_checkout_in_projects_and_updates_it(tmp_path):
+    up = _cntrl_upstream(tmp_path)
+    old = _clone(up, tmp_path / "home" / "projects" / "cntrl")
+    _git(old, "reset", "-q", "--hard", "v1")
+    r = _bootstrap(tmp_path, up, "--yes")
+    assert r.returncode == 0, r.stderr
+    assert f"using the checkout already at {old}" in r.stderr
+    assert (old / "later").exists() and not (tmp_path / "home" / "cntrl").exists()
+    assert r.stderr.splitlines()[-1] == "== next: cntrl"
+
+
+def test_bootstrap_uses_the_checkout_it_is_run_in(tmp_path):
+    up = _cntrl_upstream(tmp_path)
+    here = _clone(up, tmp_path / "elsewhere")
+    _clone(up, tmp_path / "home" / "cntrl")
+    r = _bootstrap(tmp_path, up, cwd=here / "backend")
+    assert r.returncode == 0, r.stderr
+    assert f"using the checkout already at {here.resolve()}" in r.stderr
+    # another project's repo is not one of ours
+    other = tmp_path / "other"
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    r = _bootstrap(tmp_path, up, cwd=other)
+    assert "using the checkout already at " + str(tmp_path / "home" / "cntrl") in r.stderr
+    # and CNTRL_DIR beats what is found
+    r = _bootstrap(tmp_path, up, cwd=here, CNTRL_DIR=str(tmp_path / "new"))
+    assert (tmp_path / "new" / ".git").exists() and "using the checkout" not in r.stderr
+
+
+def test_bootstrap_honors_the_ref_on_an_existing_checkout(tmp_path):
+    up = _cntrl_upstream(tmp_path)
+    d = _clone(up, tmp_path / "home" / "cntrl")
+    r = _bootstrap(tmp_path, up, CNTRL_REF="dev")
+    assert r.returncode == 0, r.stderr
+    assert "from main to dev" in r.stderr and _branch(d) == "dev"
+    # without one it stays where it is
+    assert _bootstrap(tmp_path, up).returncode == 0 and _branch(d) == "dev"
+    # a tag is a fixed version: nothing to pull, and no error about local changes
+    r = _bootstrap(tmp_path, up, CNTRL_REF="v1")
+    assert r.returncode == 0, r.stderr
+    assert _git(d, "rev-parse", "HEAD") == _git(up, "rev-parse", "v1")
+    r = _bootstrap(tmp_path, up)
+    assert r.returncode == 0 and "fixed version v1" in r.stderr, r.stderr
+
+
+def test_bootstrap_ends_with_the_next_command_and_the_installers_exit_code(tmp_path):
+    up = _cntrl_upstream(tmp_path)
+    (up / "scripts" / "install.sh").write_text("exit 3\n")
+    _git(up, "commit", "-q", "-a", "-m", "fails")
+    r = _bootstrap(tmp_path, up, "--check", "--json", "--state-dir", "/srv/big disk")
+    assert r.returncode == 3 and r.stdout == ""          # stdout stays the installer's
+    d = tmp_path / "home" / "cntrl"
+    assert r.stderr.splitlines()[-1] == ("== next: do what is printed above, then: "
+                                         f"bash {d}/scripts/install.sh --state-dir '/srv/big disk'")
