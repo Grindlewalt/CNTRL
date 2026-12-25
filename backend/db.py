@@ -853,6 +853,7 @@ async def init_db() -> None:
         await _migrate_secrules(db)
         await _migrate_secruns(db)
         await _migrate_peer_trust(db)
+        await _migrate_agent_runs(db)
         await _migrate_narration(db)
         await _migrate_turnstats(db)
         await _migrate_calls(db)
@@ -907,6 +908,33 @@ async def _migrate_peer_trust(db: aiosqlite.Connection) -> None:
     if "trusted_peer" not in cols:
         await db.execute("ALTER TABLE agent_messages ADD COLUMN "
                          "trusted_peer INTEGER NOT NULL DEFAULT 0")
+
+
+async def _migrate_agent_runs(db: aiosqlite.Connection) -> None:
+    """One row per headless agent run (backend/subagents.py), beside its
+    conversation: how it stands, why it ended early, whether it read untrusted
+    content, and for a batch child its result and its own copy of the project. The
+    run itself is a task in this process; the row is what a restart, and a parent
+    that asks a day later, still find. Goes with its conversation (ids are
+    reused). Idempotent and additive: a run from before has no row."""
+    await db.execute(
+        "CREATE TABLE IF NOT EXISTS agent_runs ("
+        " conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,"
+        " parent_id INTEGER,"            # the conversation that started it, NULL = none
+        " batch TEXT,"                   # the batch spawn it belongs to, NULL = started alone
+        " name TEXT,"
+        " status TEXT NOT NULL,"         # queued | running | done | partial | failed | stopped
+        " why TEXT,"
+        " tainted INTEGER NOT NULL DEFAULT 0,"
+        " result TEXT,"                  # agentresults.py, as JSON
+        " copy_key TEXT,"                # worktrees.py work key of its own copy
+        " copy_base TEXT,"               # the commit the copy started from
+        " copy_tip TEXT,"                # ...and the one that holds its changes
+        " copy_state TEXT,"              # working | ready | merged | dropped | empty
+        " created_at TEXT NOT NULL DEFAULT (datetime('now')),"
+        " ended_at TEXT)")
+    await db.execute("CREATE INDEX IF NOT EXISTS idx_agent_runs_parent "
+                     "ON agent_runs(parent_id)")
 
 
 async def _migrate_turnstats(db: aiosqlite.Connection) -> None:

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from backend import agents_run, orchestrator
+from backend import agents_run, agentslots, orchestrator
 from backend import plan as plan_mod
 from backend.config import settings
 from backend.db import get_db, open_conversation
@@ -91,11 +91,14 @@ async def test_a_plan_that_is_too_big_is_refused_not_cut(client, monkeypatch):
 # --- many at once ------------------------------------------------------------------
 
 def test_the_default_concurrency_follows_the_host(monkeypatch):
+    """One number for how many agents this server runs: agentslots.limit()."""
     f = plan_mod.default_concurrency
-    assert f(cpus=4, ram_mb=3_800) == 4 and f(cpus=1, ram_mb=1_000) == 3
-    assert f(cpus=16, ram_mb=64_000) == 32
+    monkeypatch.setattr(agentslots, "auto_limit", lambda: 7)
+    assert f() == 7 and plan_mod.empty_plan()["max_concurrent"] == 7
+    monkeypatch.setattr(settings, "agents_max_working", 12)
+    assert f() == 12
     monkeypatch.setattr(settings, "plan_max_concurrent", 5)
-    assert f(cpus=16, ram_mb=64_000) == 5
+    assert f() == 5
 
 
 async def test_fifty_items_finish_many_at_once(client, monkeypatch):

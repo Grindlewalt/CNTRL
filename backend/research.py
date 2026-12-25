@@ -43,9 +43,8 @@ MAX_URLS_PER_READER = 4
 MIN_ONTOPIC_SOURCES = 3
 
 
-# pages being fetched and summarized at once, over every research run. Not
-# orchestrator.agent_slot: a worker that calls research holds a place there
-# while it waits here
+# pages being fetched and summarized at once, over every research run. Not a place
+# in agentslots.py: those are for agent loops, and a page is one short model call
 MAX_PAGES_AT_ONCE = 12
 PAGE_PARTS = 3              # slices of a long page that go into its one summary call
 ROLLUP_CHARS = 3_000        # of a reader's notes on its node; the file has them all

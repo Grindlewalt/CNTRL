@@ -49,8 +49,15 @@ _STAGE = {
     # is the cheap half of not duplicating work.
     "send_message",
 }
-_GATED = {
-    "research", "spawn_agent", "spawn_temp_agent", "deploy_agents", "orchestrate",
+# Running other agents: starting one, starting many, and following the ones you
+# started (backend/subagents.py). They come and go together: a turn that may not
+# spawn has no child to wait for.
+SPAWN_TOOLS = frozenset({
+    "spawn_agent", "spawn_temp_agent", "spawn_batch", "agents_wait", "agents_status",
+    "agents_read", "agents_cancel", "agents_copy",
+})
+_GATED = SPAWN_TOOLS | {
+    "research", "deploy_agents", "orchestrate",
     # code execution: contained in the no-key/no-net guest, but running code
     # is still more than file edits — gated tier
     "run_code",
@@ -63,16 +70,15 @@ _COMMIT = {"git_commit_request", "git_remote_request", "git_push_request"}
 # decision. Enforced where subagent/worker tool sets are built
 # (agents_run._agent_tools, deploy_agents); deploy_agents' own _in_funnel
 # contextvar is a second, whole-subtree fence.
-NON_DELEGABLE = frozenset({
-    "spawn_agent", "spawn_temp_agent", "deploy_agents", "create_agent",
-    "schedule_update",
+NON_DELEGABLE = SPAWN_TOOLS | frozenset({
+    "deploy_agents", "create_agent", "schedule_update",
     # a plan run is a team; only the operator or central CNTRL starts one — a
     # plan item that could launch a plan is the fork bomb with extra steps
     "orchestrate",
 })
 
 # the spawn tools alone nest, capped (2026-07-23 operator ask): an agent at
-# spawn depth d < MAX_SPAWN_DEPTH gets spawn_agent/spawn_temp_agent back
+# spawn depth d < MAX_SPAWN_DEPTH gets the SPAWN_TOOLS back
 # (head chat = depth 0, so CNTRL -> agent -> agent, then leaf). The cap is
 # the fork-bomb fence; the shared per-op Budget fences total cost. Funnel
 # workers (deploy_agents, runs_api) keep the full NON_DELEGABLE set — the

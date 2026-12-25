@@ -45,7 +45,6 @@ from .writes import apply_write
 MAX_DEPTH = 2      # head=0 -> leader=1 -> subagent=2 (terminal)
 MAX_NODES = 24     # total nodes per job
 MAX_FANOUT = 6     # children per decomposing node
-MAX_WORKING = 8    # nodes doing work at once, over every job (agent_slot)
 RETRY_WAIT_S = 15.0         # before the one retry of a transient failure
 
 # Sizes in characters. A worker's brief and what it is told about the whole job
@@ -149,24 +148,20 @@ async def once_more(call, on_retry=None):
 
 # --- the server-wide limit ---------------------------------------------------
 
-_gate: tuple | None = None      # (event loop, limit, Semaphore)
-
-
 @contextlib.asynccontextmanager
 async def agent_slot(cid: int):
     """Hold one of the server's places for a working agent while node `cid` runs
-    its loop. The one function that decides how many run at once: point it at a
-    shared queue and every job follows.
+    its loop (agentslots.py, the one queue of jobs, plans, spawned agents and
+    schedules). Its turn takes this place, not a second one.
 
     Only a node that does work takes a place, never a lead that waits for its
-    workers. A shared queue must keep that: if the turn that called
-    deploy_agents holds a place while it waits here, enough of those at once
-    leave no place for any worker."""
-    global _gate
-    loop = asyncio.get_running_loop()
-    if _gate is None or _gate[0] is not loop or _gate[1] != MAX_WORKING:
-        _gate = (loop, MAX_WORKING, asyncio.Semaphore(MAX_WORKING))
-    async with _gate[2]:
+    workers. The turn that called deploy_agents gives its own up while it waits
+    (broker._WAITING_TOOLS)."""
+    from . import agentslots
+    from .vm.turn import say_queued
+    op = f"guest:{cid}"
+    async with agentslots.held(op, budget_mod.active_op_id.get() or op,
+                               lambda why: say_queued(cid, why)):
         yield
 
 
