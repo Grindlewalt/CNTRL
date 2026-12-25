@@ -34,6 +34,10 @@ one:
 - **Cancellable.** `cancel(by)` drops a user's live codes — Settings calls it
   when the operator dismisses the code.
 
+One more way in: `python -m backend.cli link`, run on the server machine as its own
+user, leaves its ticket as a file (backend/locallink.py says why that is safe).
+`redeem` looks there when memory has no such code; the caller sees no difference.
+
 State is in memory. A restart forgets every outstanding code, which is right
 for a ten-minute thing. It also means ONE process: a second worker would hold
 a different ticket store and throttle (main.py refuses WEB_CONCURRENCY > 1).
@@ -149,10 +153,18 @@ def redeem(code: str | None, now: float | None = None) -> Ticket | None:
     if not isinstance(code, str) or not _CODE_RE.fullmatch(code):
         return None
     d = _digest(code)
-    t = _tickets.pop(d, None)
+    t = _tickets.pop(d, None) or _from_file(d)
     if t is None or not _secrets.compare_digest(t.digest, d) or t.expired(now):
         return None
     return t
+
+
+def _from_file(digest: str) -> Ticket | None:
+    """A ticket `backend.cli link` left on disk, spent by this look."""
+    from . import locallink
+    f = locallink.take(digest)
+    return f and Ticket(digest=digest, name="", by=f["by"], created=f["mono"],
+                        expires=f["mono"] + TTL_SECONDS)
 
 
 def cancel(by: str, now: float | None = None) -> int:
