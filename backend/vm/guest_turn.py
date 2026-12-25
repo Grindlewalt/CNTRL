@@ -206,8 +206,9 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
     # runs one project's turns at a time so its egress is attributed to the right
     # project; nothing awaits between the box and bind_op below, so neither the slot
     # nor the box can be taken in between.
-    box_key = boxes.turn_key(proj, conversation_id, getattr(envelope, "parent_op", None),
-                             getattr(envelope, "artifact_slug", None))
+    box_key = proj or getattr(getattr(envelope, "detached", None), "box", None) or boxes.turn_key(
+        proj, conversation_id, getattr(envelope, "parent_op", None),
+        getattr(envelope, "artifact_slug", None))
     waited = False
     async with contextlib.aclosing(boxes.turn_box(box_key)) as room:   # a stop leaves the queue
         async for what, got in room:

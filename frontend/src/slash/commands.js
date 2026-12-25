@@ -414,7 +414,7 @@ export const COMMANDS = [
     },
   },
   {
-    name: 'orchestration', aliases: ['orchestrate'], usage: '[project]',
+    name: 'orchestration', aliases: ['orchestrate', 'plan'], usage: '[project]',
     help: 'brain-dump a problem; an orchestrator sends agents at it',
     args: (env) => projectOptions(env.host),
     run: (arg, env) => {
@@ -426,11 +426,11 @@ export const COMMANDS = [
     },
   },
   {
-    name: 'security', aliases: ['review'], usage: '[queue|network|logs|secrets]', busyOk: true,
+    name: 'security', aliases: ['review', 'waiting'], usage: '[queue|network|logs|secrets]', busyOk: true,
     help: 'the Security area: queue, network, logs, secrets',
     args: () => SECURITY_TABS.map(([value, meta]) => ({ value, label: value, meta })),
     run: (arg, env) => {
-      const tab = (arg || 'queue').toLowerCase()
+      const tab = (arg || 'queue').toLowerCase().replace(/^waiting$/, 'queue')
       need(SECURITY_TABS.some(([t]) => t === tab), `no Security tab “${arg}”`)
       env.navigate(tab === 'queue' ? '/security' : `/security/${tab}`)
     },

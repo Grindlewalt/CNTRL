@@ -358,7 +358,7 @@ async def test_the_node_budget_running_out_never_leaves_an_empty_node(env):
 # --- the server-wide limit ------------------------------------------------------------
 
 async def test_no_more_agents_work_at_once_than_the_limit_across_jobs(env):
-    env.setattr(orchestrator, "MAX_WORKING", 2)
+    env.setattr(settings, "agents_max_working", 2)
     now = {"n": 0, "max": 0}
 
     async def work():
@@ -376,7 +376,7 @@ async def test_no_more_agents_work_at_once_than_the_limit_across_jobs(env):
 
 
 async def test_leaders_do_not_hold_a_place_while_their_workers_wait(env):
-    env.setattr(orchestrator, "MAX_WORKING", 1)
+    env.setattr(settings, "agents_max_working", 1)
 
     async def fake(system, user, *a, **kw):
         if "head planner" in system:

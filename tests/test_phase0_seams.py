@@ -206,9 +206,11 @@ def test_summarize_reexports_the_one_complete_text():
 
 
 def test_non_delegable_is_the_single_source(tmp_env):
-    assert autonomy.NON_DELEGABLE == frozenset(
-        {"spawn_agent", "spawn_temp_agent", "deploy_agents", "create_agent",
-         "schedule_update", "orchestrate"})
+    assert autonomy.SPAWN_TOOLS == frozenset(
+        {"spawn_agent", "spawn_temp_agent", "spawn_batch", "agents_wait",
+         "agents_status", "agents_read", "agents_cancel", "agents_copy"})
+    assert autonomy.NON_DELEGABLE == autonomy.SPAWN_TOOLS | frozenset(
+        {"deploy_agents", "create_agent", "schedule_update", "orchestrate"})
     # the subagent tool build references it: infra tools never reach a
     # delegate; the spawn tools alone are handed back below MAX_SPAWN_DEPTH
     # (depth-capped nesting, 2026-07-23) and drop out at the cap
@@ -216,7 +218,7 @@ def test_non_delegable_is_the_single_source(tmp_env):
     from backend.agents_run import _agent_tools
     names = {s["function"]["name"] for s in _agent_tools({})}
     assert names.isdisjoint(
-        autonomy.NON_DELEGABLE - {"spawn_agent", "spawn_temp_agent"})
+        autonomy.NON_DELEGABLE - autonomy.SPAWN_TOOLS)
     assert "spawn_agent" in names
     tok = runtime.spawn_depth.set(autonomy.MAX_SPAWN_DEPTH)
     try:

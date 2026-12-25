@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import agentmsg, agenttree, autonomy, bus, compaction, gui, localexec, operator_ask, permissions, provider_balance, providers, runtime
+from . import agentmsg, agenttree, autonomy, bus, compaction, gui, localexec, operator_ask, permissions, provider_balance, providers, runtime, subagents
 from .agent import budget
 from .agent.model import model
 from . import narration
@@ -225,6 +225,8 @@ async def delete_conversation(conversation_id: int, actor: dict = Depends(requir
             raise HTTPException(
                 status_code=409,
                 detail="turn_in_progress: stop the running agent first")
+        from . import subagents
+        await subagents.gone(conversation_id)
         return await _delete_conversation(conversation_id)
     finally:
         _posting.discard(conversation_id)
@@ -1071,7 +1073,8 @@ async def _run_chat_turn(conversation_id: int, ephemeral: bool,
             artifact_slug=(f"chat-{conversation_id}" if atoken is not None else None),
             web_session=runtime.web_session.get(), ephemeral=ephemeral,
             event_chan=chan,
-            memory_slug=_memory_slug(agent_def) if agent_def else None)
+            memory_slug=_memory_slug(agent_def) if agent_def else None,
+            denied=frozenset(agent_exclusions(agent_def)) if agent_def else frozenset())
         source = guest_turn(conversation_id, system_prompt, history,
                             rules=standing_rules_tail(), tool_specs=tools,
                             read_only=list(read_only_names(entries)),
@@ -1934,7 +1937,12 @@ async def _stop_node(db, cid: int) -> bool:
     in flight and refuses its next call, which ends the loop; its parent gets an
     error for that call and carries on. The loop dies of an error too, so the
     marker a stopped chat leaves goes in first: it reads as stopped, not failed
-    (agents_run.record_failure keeps it)."""
+    (agents_run.record_failure keeps it).
+    An agent run that does have a task here, and the agents a chat left at work when
+    it answered, are stopped by that task and write the marker themselves."""
+    if subagents.stop({cid}):
+        vm_broker.cancel_conversations({cid})
+        return True
     ops = [e.op_id for e in vm_broker.live_turns() if e.conversation_id == cid]
     if ops:
         await db.execute(
@@ -2113,7 +2121,9 @@ def actor_key(actor: dict | None) -> str | None:
 def stop_actor_turns(key: str) -> int:
     """Cancel every in-flight turn `key` started, through the same path as
     /stop. Returns how many were cancelled."""
-    return sum(_stop(cid) for cid, who in list(_turn_actors.items()) if who == key)
+    left = subagents.left_at_work(actor=key)
+    subagents.stop(left)
+    return len(left) + sum(_stop(cid) for cid, who in list(_turn_actors.items()) if who == key)
 
 
 # Bulk stop (/stop-all and /stop-project in the cntrl TUI). A device token stops
@@ -2152,10 +2162,13 @@ def _stoppable(actor: dict, only: set[int] | None = None,
     turns = sorted(cid for cid, t in list(_active_turns.items())
                    if not t.done() and (only is None or cid in only)
                    and (full or _turn_actors.get(cid) == key))
+    # agents still at work for a chat that has answered: whoever started that chat's
+    # turn may stop them, and nothing else would
+    left = subagents.left_at_work(only, None if full else key)
     if not full:
-        return turns, [], []
-    runs = sorted(cid for cid, t in list(agents_run._active_runs.items())
-                  if not t.done() and (only is None or cid in only) and cid not in turns)
+        return turns, left, []
+    runs = left + sorted(cid for cid, t in list(agents_run._active_runs.items())
+                         if not t.done() and (only is None or cid in only) and cid not in turns)
     plans = sorted(s for s, t in list(plan_mod._runs.items())
                    if not t.done() and (slug is None or s == slug))
     return turns, runs, plans
@@ -2167,6 +2180,7 @@ def _live_within(ids: set[int], heads: dict[int, str]) -> tuple[list[int], list[
     turns = sorted(cid for cid, t in list(_active_turns.items()) if cid in ids and not t.done())
     runs = sorted(cid for cid, t in list(agents_run._active_runs.items())
                   if cid in ids and not t.done() and cid not in turns)
+    runs += subagents.left_at_work(ids)
     return turns, runs, sorted(slug for h, slug in heads.items() if h in ids)
 
 

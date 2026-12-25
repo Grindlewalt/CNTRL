@@ -5,6 +5,9 @@ from backend.db import get_db
 
 async def run(agent: str, task: str, model: str | None = None,
               max_rounds: int | None = None) -> str:
+    refused = agents_run.too_deep()
+    if refused:
+        return refused
     from fastapi import HTTPException
     from backend import providers
     if model:

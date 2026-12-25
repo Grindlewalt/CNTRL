@@ -1,6 +1,9 @@
 # The versions the test suite is known green with: the Mac dev venv's freeze
 # (2026-11-10). Used as pip constraints (-c), so it pins only what gets
-# installed. scripts/test_on_linux.sh and the CI workflow install with it.
+# installed. scripts/install.sh, scripts/test_on_linux.sh and the CI workflow
+# install with it. The installer builds nothing from source: every version here
+# needs a wheel for Python 3.11 to 3.14 on x86_64 and arm64 Linux, and whatever
+# requirements.txt pulls in has to be listed (checked 2026-12-24, all of them).
 aiosqlite==0.22.1
 annotated_doc==0.0.5
 annotated_types==0.8.0

@@ -24,9 +24,9 @@ const SECRETS = 'Include secrets (encrypted)'
 
 const errText = (e) => e?.detail || String(e)
 
-// the server's hint is prose with a URL in it ("see https://…"); the URL
-// is the useful part, so it becomes the link and the prose is dropped
-const hintUrl = (h) => String(h || '').match(/https?:\/\/\S+/)?.[0] || null
+// the server's hint is one line with a URL in it: the URL becomes a link
+const linked = (h) => String(h || '').split(/(https?:\/\/\S+)/).map((part, i) => (
+  i % 2 ? <a key={i} href={part} target="_blank" rel="noreferrer">{part}</a> : part))
 
 export default function BackupPanel() {
   const [st, setSt] = useState(null)
@@ -114,11 +114,9 @@ export default function BackupPanel() {
         {!st ? <p className="dim small settings-note">loading…</p>
           : !st.rclone?.available ? (
             <p className="small settings-note">
-              <span className="warn">rclone is not installed on the server.</span>
-              {hintUrl(st.rclone?.install_hint) ? (
-                <>{' '}<a href={hintUrl(st.rclone.install_hint)} target="_blank"
-                          rel="noreferrer">How to install rclone</a></>
-              ) : st.rclone?.install_hint && <span className="dim"> {st.rclone.install_hint}</span>}
+              <span className="warn">rclone is not installed on the server, and backups need it.</span>
+              {st.rclone?.install_hint && (
+                <span className="dim"> To get it: {linked(st.rclone.install_hint)}</span>)}
             </p>
           ) : <StatusRow st={st} running={running} />}
 

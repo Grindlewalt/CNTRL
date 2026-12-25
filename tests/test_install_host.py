@@ -1,13 +1,16 @@
 """scripts/install.sh from start to end on a made-up machine: Arch, Docker, no KVM,
-other programs on the usual ports. Every command the script runs is a stand-in on
+other programs on the usual ports, and mirrors that have moved on. Every command the script runs is a stand-in on
 a PATH that holds nothing else, /dev and /proc are a directory (CNTRL_TEST_ROOT),
 and each call is logged, so the root phase and the whole install run for real
 here without root, without a network and without touching this computer."""
+import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -30,8 +33,8 @@ def _bash() -> str | None:
 BASH = _bash()
 pytestmark = pytest.mark.skipif(BASH is None, reason="no bash >= 4")
 
-REAL = ("awk basename cat chmod cp cut dirname env expr grep head ln ls mkdir mktemp mv "
-        "rm rmdir sed seq sh sort tail touch tr true false").split()
+REAL = ("awk basename cat chmod cp cut dirname env expr grep gzip head ln ls mkdir mktemp mv "
+        "rm rmdir sed seq sh sha256sum sort tail tar tee touch tr true false").split()
 
 # Stand-ins, by name. $T is the machine's directory, $T/state what it is like.
 STUBS = {
@@ -93,7 +96,10 @@ esac''',
 case "$*" in
   */api/health*) [ ! -f "$T/state/server-broken" ] ;;
   */p/install-probe/*) [ -f "$T/state/pages-broken" ] || printf 'HTTP/1.1 404\r\nContent-Security-Policy: sandbox\r\n' ;;
-  *) echo "curl $*" >> "$T/state/net"; exit 7 ;;
+  *) for url; do :; done                      # a download: what $T/www has, else no network
+     echo "$url" >> "$T/state/net"
+     while [ "$1" != -o ]; do shift; done
+     cp "$T/www/${url##*/}" "$2" 2>/dev/null || exit 22 ;;
 esac''',
     "git": "exit 0", "rsync": "exit 0",
     "pacman": r'''
@@ -103,6 +109,14 @@ case "$1" in
   -Q) have "$2" ;;
   -Sp) shift 3; for p; do echo "$p"; done; cat "$T/state/would-upgrade" ;;
   -S) log pacman "$@"; shift 2
+      for p; do
+        if grep -qx "$p" "$T/state/gone"; then
+          for mirror in one two; do
+            echo "error: failed retrieving file '$p-9.9-1-x86_64.pkg.tar.zst' from $mirror.example : The requested URL returned error: 404"
+          done
+          echo "error: failed to commit transaction (failed to retrieve some files)"; exit 1
+        fi
+      done
       for p; do echo "$p" >> "$T/state/packages"
                 [ ! -d "$T/repo/$p" ] || cp "$T/repo/$p"/* "$T/bin/"; done ;;
 esac''',
@@ -110,12 +124,20 @@ esac''',
 }
 # What a package brings, once `pacman -S` has installed it.
 BRINGS = {
+    # its version is in state/python: is it one of the tested ones?
     "python": {"python3": r'''
-[ "$1 $2" = "-m venv" ] || exit 0
-for d; do :; done
-mkdir -p "$d/bin"; cp "$T/venv-python" "$d/bin/python"; cp "$T/venv-pip" "$d/bin/pip"'''},
-    "nodejs": {"node": "echo v24.0.0"},
-    "npm": {"npm": 'log npm "$@"; mkdir -p dist node_modules; echo ok > dist/index.html'},
+case "$1 $2" in
+  "-m venv") for d; do :; done
+     mkdir -p "$d/bin"; cp "$T/venv-python" "$d/bin/python"; cp "$T/venv-pip" "$d/bin/pip"
+     echo "home = ${0%/*}" > "$d/pyvenv.cfg" ;;
+  "-c "*version_info*) case "$(cat "$T/state/python")" in 3.1[1-4]) ;; *) exit 3 ;; esac ;;
+  "-V ") echo "Python $(cat "$T/state/python")" ;;
+esac'''},
+    "nodejs": {"node": 'cat "$T/state/node"'},
+    "npm": {"npm": r'''
+[ "$1" != -v ] || { echo 11.0.0; exit 0; }
+case "$(command -v node)" in "$T"/bin/*) who=system ;; */.private/node/bin/node) who=private ;; esac
+log npm "$@" "with the $who node"; mkdir -p dist node_modules; echo ok > dist/index.html'''},
     "rclone": {"rclone": "exit 0"},
     "docker": {},                  # filled in below
     "docker-buildx": {"docker-buildx": "exit 0"},
@@ -123,6 +145,8 @@ mkdir -p "$d/bin"; cp "$T/venv-python" "$d/bin/python"; cp "$T/venv-pip" "$d/bin
             "getfacl": 'cat "$T/state/acl" 2>/dev/null'},
 }
 BRINGS["docker"]["docker"] = STUBS["docker"]
+NODE_TGZ = "node-v24.24.0-linux-x64.tar.gz"
+PYTHON_TGZ = "cpython-3.13.18%2B20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
 VENV_PYTHON = r'''
 case "$1 $2" in
   "clients/cntrl/cntrl login") log client login "$(cat)"; mkdir -p "$HOME/.config/cntrl"
@@ -171,7 +195,8 @@ class Machine:
         self.stub(tmp / "venv-pip", 'log pip "$@"')
         self.set(groups="tester wheel", **{
             "login-groups": "tester wheel", "linger": "no\n", "modprobe-rc": "0", "klog": "",
-            "packages": "git\ncurl\nrsync\nabseil-cpp\n", "would-upgrade": "",
+            "packages": "git\ncurl\nrsync\nabseil-cpp\n", "would-upgrade": "", "gone": "",
+            "python": "3.14", "node": "v24.0.0\n",
             "free-mb": "28000", "manager-pid": "900\n", "restarts": "0\n",
             # what the real server has on the usual ports, each with its process id
             "ports": "".join(f"{p} 77\n" for p in (3000, 3001, 8081, 8090, 8788, 9001, 11434))})
@@ -181,7 +206,10 @@ class Machine:
         (sys / "proc" / "900" / "status").write_text("Name:\tsystemd\nGroups:\t998 1000 \n")
         (sys / "run" / "docker.sock").touch()
         (sys / "etc" / "os-release").write_text('PRETTY_NAME="Arch Linux"\n')
-        for rel in ("scripts", "clients/cntrl/install.sh", "backend/version.py", "requirements.txt"):
+        (tmp / "www").mkdir()
+        (self.checkout / "tests").mkdir()
+        for rel in ("scripts", "clients/cntrl/install.sh", "backend/version.py", "requirements.txt",
+                    "tests/constraints.txt"):
             src = ROOT / rel
             (shutil.copytree if src.is_dir() else shutil.copy)(src, self.checkout / rel)
         (self.checkout / "clients" / "cntrl" / "cntrl").write_text("# the client\n")
@@ -205,8 +233,40 @@ class Machine:
                 shutil.copy(src, self.bin / src.name)
         return self
 
+    def publish(self, *names, good=True) -> "Machine":
+        """nodejs.org and the Python builds: "node", "python". Their real files are
+        pinned by checksum, so the checkout gets the stand-ins' checksums (unless not
+        `good`: then what is served is not what was pinned)."""
+        script = self.checkout / "scripts" / "install.sh"
+        for name in names:
+            top, tgz, var = {"node": (NODE_TGZ.removesuffix(".tar.gz"), NODE_TGZ, "NODE_SHA256"),
+                             "python": ("python", PYTHON_TGZ, "PY_SHA256")}[name]
+            files = ({"bin/node": "echo v24.24.0", "bin/npm": BRINGS["npm"]["npm"], "lib/x": "",
+                      "LICENSE": "", "include/node.h": ""} if name == "node" else
+                     {"bin/python3": BRINGS["python"]["python3"].replace(
+                         '"$(cat "$T/state/python")"', "3.13")})
+            with tarfile.open(self.t / "www" / tgz, "w:gz") as tar:
+                for rel, body in files.items():
+                    self.stub(self.t / "one", body)
+                    info = tarfile.TarInfo(f"{top}/{rel}")
+                    data = (self.t / "one").read_bytes()
+                    info.size, info.mode = len(data), 0o755
+                    tar.addfile(info, io.BytesIO(data))
+            if good:
+                digest = hashlib.sha256((self.t / "www" / tgz).read_bytes()).hexdigest()
+                text = script.read_text()
+                script.write_text(re.sub(rf"^( +{var})=\w+", rf"\g<1>={digest}", text, count=1, flags=re.M))
+        return self
+
+    def downloads(self) -> list[str]:
+        net = self.state / "net"
+        return net.read_text().splitlines() if net.exists() else []
+
+    def private(self, name="") -> Path:
+        return self.checkout / ".private" / name
+
     def root_done(self) -> "Machine":
-        """As after a root phase and a reboot."""
+        """As after a root phase and a reboot, on a machine that has a Node too."""
         self.have("python", "nodejs", "npm", "rclone", "acl")
         return self.set(groups="tester wheel docker", linger="yes\n",
                         **{"login-groups": "tester wheel docker", "manager-pid": "0\n"})
@@ -255,7 +315,7 @@ def test_docker_without_kvm_is_not_blocked_and_owes_nothing_of_qemu(m):
     assert d["runtime"] == "docker" and d["kvm"] is False
     assert d["blocked"] == [] and d["conflict"] == []
     assert set(d["missing_root"]) == {"docker-group", "packages", "linger"}
-    assert d["missing_packages"] == ["python", "nodejs", "npm", "rclone", "acl"]
+    assert d["missing_packages"] == ["python", "acl"]
     text = json.dumps(d["problems"]).lower()
     for word in ("vsock", "qemu", "firmware", "golden", "bios"):
         assert word not in text, word
@@ -264,6 +324,16 @@ def test_docker_without_kvm_is_not_blocked_and_owes_nothing_of_qemu(m):
     assert d["root_command"] == (f"sudo bash {m.checkout}/scripts/install.sh --root-phase "
                                  "--user tester --docker-group")
     assert not m.calls                                   # --check changed nothing
+
+
+def test_the_steps_by_hand_are_the_ones_that_are_owed(tmp_path):
+    m = Machine(tmp_path, cpuinfo="flags\t\t: fpu vmx\n").have("python", "acl")
+    m.set(linger="yes\n")
+    with open(m.state / "packages", "a") as f:
+        f.write("qemu-base\n")                       # one that is installed is never named
+    out = m.run("--check").stdout
+    assert "sudo pacman -S qemu-img edk2-ovmf libisoburn" in out
+    assert "qemu-base" not in out and "linger" not in out.split("One step needs root")[1]
 
 
 def test_the_weaker_isolation_is_said_once(m):
@@ -291,7 +361,7 @@ def test_without_docker_the_root_step_offers_to_install_it(tmp_path):
     assert d["root_command"].endswith("--user tester --install-docker --docker-group")
     # run without that word, the root phase does not install it
     r = m.run("--root-phase", "--user", "tester", root=True)
-    assert "pacman -S --noconfirm python nodejs npm rclone acl" in m.calls
+    assert "pacman -S --noconfirm python" in m.calls and "pacman -S --noconfirm acl" in m.calls
     assert "Docker is not installed" in r.stdout and not (m.bin / "docker").exists()
     m.set(**{"docker-down": ""})                 # Arch installs it without starting it
     r = m.run("--root-phase", "--user", "tester", "--install-docker", "--docker-group", root=True)
@@ -365,7 +435,9 @@ def test_an_installed_server_does_not_move_to_another_port(m):
 def test_root_phase_on_a_docker_only_machine(m):
     r = m.run("--root-phase", "--user", "tester", "--docker-group", "--port", "8780", root=True)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "pacman -S --noconfirm python nodejs npm rclone acl" in m.calls
+    # each on its own, and nothing for the web app's build or for backups
+    assert [c for c in m.calls if c.startswith("pacman")] == [
+        "pacman -S --noconfirm python", "pacman -S --noconfirm acl"]
     assert "usermod -aG docker tester" in m.calls and "loginctl enable-linger tester" in m.calls
     # open for the login and the service manager that are running now
     assert f"setfacl -m u:tester:rw {m.t}/sys/run/docker.sock" in m.calls
@@ -400,7 +472,7 @@ def test_a_manager_that_cannot_be_reached_gets_the_exact_restart_and_its_price(m
 
 
 def test_the_whole_way_without_docker_in_one_go(tmp_path):
-    m = Machine(tmp_path, docker=False)
+    m = Machine(tmp_path, docker=False).publish("node")
     m.set(**{"docker-down": ""})                 # installed is not yet started
     r = m.run("--root-phase", "--user", "tester", "--install-docker", "--docker-group", root=True)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -426,7 +498,7 @@ def test_a_module_that_does_not_load_only_fails_a_machine_without_docker(tmp_pat
 def test_an_agent_without_the_root_part_is_told_the_next_command(m):
     r = m.run("--yes", "--port", "8780")
     assert r.returncode == 1
-    assert "a python that can make a venv and npm" in r.stderr
+    assert "without a python that can make a venv, which" in r.stderr
     assert f"bash {m.checkout}/scripts/install.sh --port 8780 --yes" in r.stderr.replace("--yes --port 8780", "--port 8780 --yes")
     assert m.calls == [] and not m.cfg.exists()
 
@@ -563,6 +635,7 @@ def test_a_second_instance_leaves_server_json_to_the_first(m, tmp_path):
 def test_one_command_in_a_terminal_from_nothing_to_running(m):
     """The person's whole part: one Y (and sudo's password), then setup's questions."""
     import pexpect
+    m.publish("node")
     p = pexpect.spawn(str(m.bin / "bash"), [str(m.checkout / "scripts/install.sh"), "--port", "8780"],
                       env=m.env(), cwd=str(m.home), encoding="utf-8", timeout=60)
     p.expect("become root on this machine")
@@ -582,6 +655,161 @@ def test_one_command_in_a_terminal_from_nothing_to_running(m):
     assert ("http://192.168.1.5:8780/api/link#once  (signs you in, once; "
             "later: http://192.168.1.5:8780/)") in out
     assert m.env_file()["CNTRL_LAN_PORT"] == "8780"
+
+
+# --- what the system lacks -------------------------------------------------------------------
+
+def test_no_node_means_a_private_one_and_nothing_for_root(m):
+    m.root_done().publish("node")
+    for name in ("node", "npm"):
+        (m.bin / name).unlink()
+    d = check(m)
+    assert d["node"] == "private" and d["missing_root"] == [] and d["missing_packages"] == []
+    assert not m.downloads()                                 # --check only says so
+    r = m.run("--yes")
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, out
+    assert m.downloads() == [f"https://nodejs.org/dist/v24.24.0/{NODE_TGZ}"]
+    npm = [c for c in m.calls if c.startswith("npm ")]
+    assert npm[0].startswith("npm ci ") and npm[1].startswith("npm run build ")
+    assert all(c.endswith("with the private node") for c in npm)
+    # the unpacked copy stays, without the C headers; the download does not
+    assert sorted(p.name for p in m.private().iterdir()) == ["node"]
+    assert sorted(p.name for p in m.private("node").iterdir()) == [".sha256", "LICENSE", "bin", "lib"]
+    # on nobody's PATH, and said
+    assert ".private" not in m.unit() + (m.home / ".local/bin/cntrl").read_text()
+    assert not (m.home / ".bashrc").exists() and f"a private copy of Node, in {m.private('node')}" in out
+    assert not any(c.startswith(("pacman", "sudo")) for c in m.calls)
+    # an upgrade finds it there
+    assert m.run("--yes").returncode == 0 and len(m.downloads()) == 1
+
+
+@pytest.mark.parametrize("version,who", [("v16.20.2", "private"), ("v19.9.0", "private"),
+                                         ("", "private"), ("v18.19.0", "system"), ("v26.1.0", "system")])
+def test_an_old_or_broken_node_is_left_alone_and_a_good_one_used(m, version, who):
+    m.root_done().publish("node").set(node=version)          # "": it does not run at all
+    assert check(m)["node"] == who
+    assert m.run("--yes").returncode == 0
+    assert next(c for c in m.calls if c.startswith("npm ci")).endswith(f"with the {who} node")
+    assert len(m.downloads()) == (who == "private")
+
+
+def test_a_wrong_checksum_unpacks_nothing_and_stops(m):
+    m.root_done().publish("node", good=False).set(node="v16.20.2")
+    r = m.run("--yes")
+    assert r.returncode == 1
+    assert "wrong checksum" in r.stderr and "no Node to build the web app" in r.stderr
+    assert "--no-build" in r.stderr
+    assert list(m.private().iterdir()) == []
+    assert not any(c.startswith(("npm", "systemctl", "cli")) for c in m.calls)
+    # a good copy that is there is not harmed by a bad new one
+    m.publish("node")
+    assert m.run("--yes").returncode == 0
+    script = m.checkout / "scripts/install.sh"
+    script.write_text(re.sub(r"( NODE_SHA256)=\w+", r"\1=" + "0" * 64, script.read_text()))
+    assert m.run("--yes").returncode == 1 and (m.private("node/bin/node")).exists()
+
+
+def test_the_private_copies_are_checked_for_room_first(m):
+    m.root_done().publish("node").set(node="", **{"free-mb": "5600"})
+    r = m.run("--yes")                                       # enough without them
+    assert r.returncode == 1 and "a private Node" in r.stdout and not m.downloads()
+
+
+def test_without_the_web_app_no_node_is_looked_for(m):
+    m.root_done().set(node="")
+    assert check(m, "--no-build")["node"] == "none"
+    assert m.run("--yes", "--no-build").returncode == 0 and not m.downloads()
+
+
+def test_backups_are_one_line_until_a_remote_is_set(m):
+    m.root_done()
+    (m.bin / "rclone").unlink()
+    d = check(m)
+    assert d["missing_root"] == [] and not any("rclone" in w for w in d["warnings"])
+    assert m.run("--check").stdout.count("rclone") == 1
+    r = m.run("--yes")
+    assert r.returncode == 0 and "Backups are off" in r.stdout
+    (m.cfg / "backup.json").write_text(json.dumps({"remote": "r:bk"}, indent=2))
+    assert any("nothing is backed up" in w for w in check(m)["warnings"])
+    assert "NOT running: rclone is not installed" in m.run("--yes").stdout
+    m.have("rclone")
+    assert "rclone" not in m.run("--yes").stdout
+    assert not any("rclone" in c for c in m.calls)           # and never installed
+
+
+def test_a_404_on_an_optional_package_stops_nothing(tmp_path):
+    # with KVM, setfacl only saves a new login
+    m = Machine(tmp_path, cpuinfo="flags\t\t: fpu vmx\n").set(gone="acl\n")
+    d = check(m)
+    assert "acl" in d["missing_packages"] and not any("acl" in p["message"] for p in d["problems"])
+    r = m.run("--root-phase", "--user", "tester", root=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "acl-9.9-1-x86_64.pkg.tar.zst (404)" in r.stderr and "not installed: acl" in r.stdout
+    assert "pacman -S --noconfirm python" in m.calls
+    assert any(c.startswith("pacman -S --noconfirm qemu-base ") for c in m.calls)
+    assert "root phase done" in r.stdout
+
+
+def test_a_404_on_python_names_it_and_both_ways_out(m):
+    m.set(gone="python\n").publish("node", "python")
+    r = m.run("--root-phase", "--user", "tester", "--docker-group", "--port", "8780", root=True)
+    assert r.returncode == 1
+    private = f"bash {m.checkout}/scripts/install.sh --private-python --port 8780"
+    assert r.stderr.count("python-9.9-1-x86_64.pkg.tar.zst (404)") == 1        # once, not per mirror
+    assert "sudo pacman -Syu" in r.stderr and private in r.stdout
+    # nothing else waited for it
+    assert "pacman -S --noconfirm acl" in m.calls and "loginctl enable-linger tester" in m.calls
+    assert "usermod -aG docker tester" in m.calls
+    # an agent gets the same choice from the install itself
+    r = m.run("--yes", "--port", "8780")
+    assert r.returncode == 1 and private.replace("--port", "--yes --port") in r.stderr
+    # and that way works: no upgrade, no root, and nothing left for the root step
+    calls = len(m.calls)
+    r = m.run("--yes", "--port", "8780", "--private-python")
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, out
+    assert f"CNTRL runs on its own copy of Python, in {m.private('python')}" in out
+    assert str(m.private("python/bin")) in (m.checkout / ".venv/pyvenv.cfg").read_text()
+    assert not any(c.startswith(("pacman", "sudo")) for c in m.calls[calls:])
+    # remembered without the flag
+    d = check(m)
+    assert d["python"] == "private" and d["missing_root"] == []
+
+
+def test_the_private_python_is_one_question_in_a_terminal(m):
+    import pexpect
+    m.set(gone="python\n").publish("node", "python")
+    p = pexpect.spawn(str(m.bin / "bash"), [str(m.checkout / "scripts/install.sh")],
+                      env=m.env(), cwd=str(m.home), encoding="utf-8", timeout=60)
+    p.expect(re.escape("Run it now?"))
+    p.sendline("")
+    p.expect(re.escape("Use a private copy? [Y/n]"))
+    assert "404" in p.before
+    p.sendline("")
+    p.expect(pexpect.EOF)
+    p.close()
+    assert p.exitstatus == 0, p.before
+    assert m.calls.count("cli setup") == 1 and "is running" in p.before
+
+
+@pytest.mark.parametrize("version", ["3.10", "3.15"])
+def test_a_python_the_libraries_have_no_builds_for_is_left_alone(m, version):
+    m.root_done().publish("python").set(python=version)
+    d = check(m)
+    assert d["python"] == "private" and d["missing_root"] == [] and d["missing_packages"] == []
+    r = m.run("--yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert str(m.private("python/bin")) in (m.checkout / ".venv/pyvenv.cfg").read_text()
+
+
+def test_the_libraries_are_the_tested_versions_and_never_compiled(m):
+    m.root_done()
+    assert m.run("--yes").returncode == 0
+    pip = [c for c in m.calls if c.startswith("pip ")]
+    assert len(pip) == 2                                     # the server's, the client's
+    for c in pip:
+        assert "-c tests/constraints.txt" in c and "--only-binary :all:" in c and "--upgrade" not in c
 
 
 # --- another machine --------------------------------------------------------------------------

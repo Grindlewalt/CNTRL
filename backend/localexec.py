@@ -43,7 +43,7 @@ import json
 import re
 import uuid
 
-from . import bus, runtime
+from . import autonomy, bus, runtime
 
 LOCAL_TOOLS = frozenset({"local_read_file", "local_write_file", "local_edit_file",
                          "local_list_files", "local_search", "local_shell"})
@@ -63,10 +63,10 @@ _SANDBOX_TOOLS = frozenset({"read_file", "write_file", "edit_file", "list_files"
                             "dashboard", "todo_update", "load_project",
                             "workspace_panel", "journal_update", "git_status",
                             "git_diff", "git_commit_request", "git_remote_request", "git_push_request",
-                            "deploy_agents", "orchestrate", "research",
-                            # a child turn runs in the guest with the sandbox
-                            # tools and would report guest paths as if local
-                            "spawn_agent", "spawn_temp_agent"})
+                            "deploy_agents", "orchestrate", "research"}
+                           # a child turn runs in the guest with the sandbox
+                           # tools and would report guest paths as if local
+                           | autonomy.SPAWN_TOOLS)
 
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 
