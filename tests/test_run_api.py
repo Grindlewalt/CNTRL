@@ -398,23 +398,29 @@ async def test_asks_lists_questions_and_permission_asks(client, cli, agent):
 def replies(monkeypatch):
     async def turn(cid, system_prompt, history, **kw):
         yield {"type": "final", "content": "the reply"}
+    real = chat_mod.start_turn
 
-    async def no_naming(*a):
-        pass
+    def start_turn(*a, **kw):
+        _started.append(real(*a, **kw))
+        return _started[-1]
+    _started.clear()
+    monkeypatch.setattr(chat_mod, "start_turn", start_turn)
     monkeypatch.setattr(chat_mod, "guest_turn", turn)
-    monkeypatch.setattr(chat_mod, "_name_conversation", no_naming)
+    # naming the chat and its journal line are model calls made after the answer
+    monkeypatch.setattr(chat_mod, "_spawn_background", lambda coro: coro.close())
 
 
-async def _settle(cid):
-    while t := chat_mod._active_turns.get(cid):
-        await asyncio.gather(t, return_exceptions=True)
-        await asyncio.sleep(0)
+_started: list = []
+
+
+async def _settle():
+    """Let the turns end for good: the answer goes out before a turn is done."""
+    await asyncio.gather(*_started, return_exceptions=True)
 
 
 async def _post(c, **body):
     r = await c.post("/api/chat", json={"message": "hi", **body})
-    if r.status_code == 200:
-        await _settle(int(r.headers["X-Conversation-Id"]))
+    await _settle()
     return r
 
 
@@ -428,7 +434,7 @@ async def test_post_chat_names_the_conversation_in_a_header(client, replies):
     await _sql("INSERT INTO messages (conversation_id, role, content) "
                "VALUES (?, 'assistant', '(turn failed: boom)')", (cid,))
     r = await client.post(f"/api/chat/{cid}/resume")
-    await _settle(cid)
+    await _settle()
     assert r.status_code == 200 and r.headers["X-Conversation-Id"] == str(cid)
 
 
@@ -613,7 +619,7 @@ async def test_an_agent_token_changes_only_its_own_runs(agent, cli, client, repl
                 ("delete", "DELETE", f"/api/conversations/{cid}", None)):
             r = await c.request(method, path, json=body)
             out[name] = r
-            await _settle(cid)
+            await _settle()
         return out
 
     refused = await each(agent, theirs)
