@@ -132,6 +132,14 @@ async def test_each_chat_has_a_small_box_of_its_own(db):
     assert await boxes.for_project("chat-41") is a
 
 
+async def test_setup_can_ask_where_a_chat_runs(monkeypatch):
+    here = placement.for_chat()
+    assert (here["mode"], here["runtime"]) == ("own", "docker")
+    assert await placement.effective("chat-41") == placement.for_chat("chat-41")
+    monkeypatch.setattr(boxes, "docker_only", lambda: False)
+    assert placement.for_chat()["mode"] == "shared"
+
+
 def test_which_box_a_turn_outside_a_project_uses():
     key = boxes.turn_key
     assert key("alpha", 7) == "alpha"

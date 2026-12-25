@@ -234,8 +234,12 @@ async def _handle(loop, conn) -> None:
             return
         if mode == "pull":
             slug = spec.get("active_slug")
-            await send({"type": "staged", "slug": slug,
-                        "tar_b64": _pack_staging(slug) if slug else ""})
+            try:
+                tar_b64 = _pack_staging(slug) if slug else ""
+            except Exception as e:  # noqa: BLE001 — hanging up would read as "no edits"
+                await send({"type": "error", "error": _why(e)})
+                return
+            await send({"type": "staged", "slug": slug, "tar_b64": tar_b64})
             return
 
         # process-global config knobs (identical every turn); the per-turn state

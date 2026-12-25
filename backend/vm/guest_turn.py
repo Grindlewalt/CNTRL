@@ -664,7 +664,11 @@ async def hold_workspace(slug: str, on_wait=None):
             # last out sweeps the shared buffer; with others still on the copy, theirs do
             if held and release_workspace(slug) and arrived:
                 try:
-                    await pull_writes(slug)
+                    res = await pull_writes(slug) or {}
+                    if res.get("failed"):
+                        raise WorkspaceError(workspace_xfer.describe_unapplied(res).strip())
+                    if note := workspace_xfer.describe_unapplied(res).strip():
+                        log.warning("a job's edits in %s: %s", slug, note)   # refused, held
                 except Exception as e:  # noqa: BLE001
                     why = f"{type(e).__name__}: {e}"
                     log.warning("could not bring a job's edits home for %s: %s", slug, why)
@@ -680,16 +684,19 @@ async def hold_workspace(slug: str, on_wait=None):
             boxes.unbind_op(op)
 
 
-async def pull_writes(slug: str, op_id: str | None = None) -> dict | None:
+async def pull_writes(slug: str, op_id: str | None = None) -> dict:
     """Pull the operation's accumulated guest write buffer and apply it host-side
     (secret refusal + advisory diff gate) — the counterpart to prime_workspace.
-    Returns what apply_guest_writes did, or None when the guest had nothing."""
+    Returns what apply_guest_writes did. Raises when the guest did not hand the buffer
+    over: a guest that hung up while packing it looked like one with nothing to give."""
     ev = await _pinned_rpc({"mode": "pull", "active_slug": slug},
                            await boxes.for_project(project_of(slug)))
-    if ev and ev.get("type") == "staged":
-        return await workspace_xfer.apply_guest_writes(
-            slug, base64.b64decode(ev.get("tar_b64") or ""), op_id)
-    return None
+    if not isinstance(ev, dict) or ev.get("type") != "staged":
+        why = ev.get("error") if isinstance(ev, dict) else None
+        raise WorkspaceError(f"the guest did not hand over the edits in {slug}: "
+                             f"{why or 'it hung up'}"[:500])
+    return await workspace_xfer.apply_guest_writes(
+        slug, base64.b64decode(ev.get("tar_b64") or ""), op_id)
 
 
 # What one push_files call may carry: a file the host just wrote and told the

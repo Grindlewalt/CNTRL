@@ -201,17 +201,24 @@ async def load_setting(slug: str) -> dict | None:
         await db.close()
 
 
+def for_chat(slug: str = boxes.SCRATCH) -> dict:
+    """Where a chat outside a project runs on this host, in resolve()'s shape: the shared
+    box, or a small Docker box of its own where there is no KVM. No database, so setup and
+    the doctor can ask it too: what this names (KVM, or Docker) is what such a chat needs."""
+    if boxes.docker_only():
+        return {"mode": "own", "source": "chat", "box_id": f"p-{slug}", "runtime": "docker",
+                "image": "main", "mem_mb": settings.docker_chat_box_mem_mb, "owner": slug}
+    return {"mode": "shared", "source": "chat", "box_id": boxes.SHARED_ID,
+            "runtime": None, "image": None, "mem_mb": None, "owner": None}
+
+
 async def effective(slug: str) -> dict:
     """Where the project's next turn runs (setting > profile default). A
     chat-<id> store always runs in the shared box (boxes.for_project), so it
     answers that (source "chat") rather than what its profile would pick; without
     KVM, in a small Docker box of its own."""
-    if boxes.is_chat_store(slug) and boxes.docker_only():
-        return {"mode": "own", "source": "chat", "box_id": f"p-{slug}", "runtime": "docker",
-                "image": "main", "mem_mb": settings.docker_chat_box_mem_mb, "owner": slug}
     if boxes.is_chat_store(slug):
-        return {"mode": "shared", "source": "chat", "box_id": boxes.SHARED_ID,
-                "runtime": None, "image": None, "mem_mb": None, "owner": None}
+        return for_chat(slug)
     prof = await boxes.project_profile(slug)
     return resolve(await load_setting(slug), prof, slug)
 

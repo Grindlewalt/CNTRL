@@ -108,12 +108,17 @@ async def test_a_copy_that_did_not_arrive_fails_the_job(box, rpcs, reply):
     assert "alpha" not in gt._ws_holds and box.ctl.pins == 0
 
 
-async def test_edits_that_cannot_come_back_fail_the_job(box, rpcs):
-    _, replies = rpcs
-    replies["pull"] = ConnectionRefusedError("no guest")
+@pytest.mark.parametrize("reply", [
+    ConnectionRefusedError("no guest"), None,
+    {"type": "error", "error": "OSError: [Errno 28] No space left on device"}])
+async def test_edits_that_cannot_come_back_fail_the_job(box, rpcs, reply):
+    """A guest that hung up while packing them (None) read as "nothing to bring back"."""
+    seen, replies = rpcs
+    replies["pull"] = reply
     with pytest.raises(Exception, match="(?i)could not be brought back"):
         async with orchestrator.job_workspace("alpha", top_level=True):
             pass
+    assert ("drop", "p-alpha") not in seen
     assert "alpha" not in gt._ws_holds and box.ctl.pins == 0
 
 
