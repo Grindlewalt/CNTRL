@@ -244,8 +244,8 @@ LOCAL_SERVERS = {
     "llamacpp": {"start": "llama-server --port 8080 --jinja -m MODEL.gguf",
                  "get": "llama-server --port 8080 --jinja -m MODEL.gguf"},
 }
-WEAK_LOCAL = ("small local models are weak agents: they lose the thread and misuse "
-              "tools. A hosted model does far better work")
+WEAK_LOCAL = ("Small local models are weak agents: they lose the thread and misuse "
+              "tools. A hosted model does far better work.")
 _LOCAL_PROBE_SECONDS = 2.0
 _NOT_A_CHAT_MODEL = re.compile(r"embed|rerank|whisper|(?:^|[/_-])bge|minilm", re.I)
 

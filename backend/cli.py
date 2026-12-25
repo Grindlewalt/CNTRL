@@ -368,7 +368,7 @@ def _choose_provider(setup_api) -> str:
     here = asyncio.run(setup_api.local_servers())
     print("\n2. Connect a model provider")
     if here:
-        print(f"   note: {setup_api.WEAK_LOCAL}.")
+        print(f"   {setup_api.WEAK_LOCAL}")
     ids = [s["id"] for s in here]
     menu = [(s["id"], f"{s['label']}: running on this machine, " + (
         f"{len(s['models'])} model{'' if len(s['models']) == 1 else 's'}"
