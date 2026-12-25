@@ -234,3 +234,23 @@ async def test_a_failed_node_is_failed_in_the_tree_and_the_replayed_stream(clien
     body = (await client.get(f"/api/runs/{head}/stream")).text
     assert '"type": "error", "node_id": %d, "message": "no such module"' % kid in body
     assert '"type": "node_done", "node_id": %d' % kid not in body
+
+
+async def test_a_funnel_runs_in_the_project_it_names_with_the_workers_own_tools(client, monkeypatch):
+    # it took whichever project was loaded, and handed its workers every tool
+    from backend import bus, runs_api
+    for name in ("Demo", "Other"):
+        await client.post("/api/projects", json={"name": name})
+    await client.post("/api/projects/demo/load")
+    seen = {}
+
+    async def run_job(job_id, brief, project, **kw):
+        seen.update(project=project, kw=kw)
+        bus.publish(job_id, {"type": "job_final", "job_id": job_id})
+        bus.close_job(job_id)
+    monkeypatch.setattr(runs_api.orchestrator, "run_job", run_job)
+    r = await client.post("/api/runs/funnel", json={"brief": "map it", "project": "other"})
+    assert r.status_code == 200 and seen["project"] == "other"
+    assert not seen["kw"].get("leaf_tools")          # orchestrator.worker_tools decides
+    r = await client.post("/api/runs/funnel", json={"brief": "map it", "project": "nope"})
+    assert r.status_code == 404
