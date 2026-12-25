@@ -4,7 +4,9 @@ The lighter, weaker alternative to a KVM guest: "a lot lighter, less secure,
 but people may not always care". Chosen explicitly per security profile
 (`box_runtime: "docker"`), and only while `settings.docker_enabled` is on
 (default off). With it off, `boxes.allocate` refuses runtime docker, and
-nothing in this document runs.
+nothing in this document runs. On a host without KVM it is the only runtime: every
+project and every chat outside a project then runs in a Docker box of its own,
+whatever the profile says (docs/boxes-contract.md, A).
 
 Code: `backend/vm/docker_runtime.py` (controller, run spec, daemon probe,
 availability), `backend/vm/transport_unix.py` (checked AF_UNIX transport,
@@ -77,11 +79,13 @@ listener (below).
   has AppArmor.
 - `--read-only` rootfs. Capped tmpfs: `/tmp` (`docker_tmpfs_mb`,
   noexec,nosuid,nodev), `/run` (8 MB, noexec), `/home/jav3` (64 MB),
-  `/opt/jarvis` (half of the box memory; the pushed package and the workspace
-  copy; exec allowed because run_code needs it; nosuid,nodev).
+  `/opt/jarvis` (half of the box memory, two thirds from 2 GB up; the pushed package
+  and the workspace copies, one per plan item that works on its own branch, deleted
+  when the item's edits are home; exec allowed because run_code needs it; nosuid,nodev).
   `--shm-size 16m`.
 - `--pids-limit docker_box_pids`, `--memory` = `--memory-swap` (no swap),
-  `--cpus docker_box_cpus`, `--ulimit core=0 nofile=1024:4096`,
+  `--cpus docker_box_cpus`, `--cpu-shares 512` (half the usual weight, so other
+  programs on a busy machine go first), `--ulimit core=0 nofile=4096:8192`,
   `--oom-score-adj 500` (on a 4 GB Pi the box dies before the app does).
   Inside it, what the agent runs (run_code, screenshot) takes oom_score_adj 1000
   (`backend/memguard.py`; the container is not root and its cgroup tree is
@@ -99,6 +103,13 @@ listener (below).
 - Forbidden outright: `--privileged`, `--cap-add`, `--device`, `-p/--publish/-P`,
   `--volumes-from`, `--link`, `--add-host`, `--network-alias`, `--group-add`,
   `--sysctl`, `--gpus`, `--device-cgroup-rule`.
+
+**What one box carries.** All agents of a project share its box. The guest server is
+one process of about 30 MB, and an agent loop adds about 2 MB with a 100,000-token
+history (30 loops peaked at 101 MB, 50 at 133 MB, one gateway connection each; measured
+2026-12-24 with a stand-in model, not in a container). The commands the agents run and
+the workspace copies are what fills a box. `run_code` sets no `RLIMIT_NPROC` in a
+container: the kernel counts it per user across all boxes, so `--pids-limit` is the cap.
 
 ## 3. The socket directory
 
@@ -168,7 +179,8 @@ visible yet, so WP5 only needs to parse its file into that dict.
 Nothing builds a Docker image of a variant (`desktop`, `dev`, ...): variants are
 KVM layers. A docker box whose image is not `main` checks for the image before it
 starts anything and, when there is none, refuses with a message that says to run
-the project in a KVM box or use `main` (`no_variant_image_message`). It does not
+the project in a KVM box or use `main` (`no_variant_image_message`; without KVM, only
+the second). It does not
 fall back to `main`: a box that quietly lacks chromium and Xvfb sends the model, and
 the `screenshot` tool's own "set the profile's image to desktop", round in a circle.
 
@@ -177,11 +189,11 @@ the `screenshot` tool's own "set the profile's image to desktop", round in a cir
 | Risk | Why it is weaker | Mitigation here |
 |---|---|---|
 | **Shared kernel** | A KVM guest attacks QEMU/KVM's small device and hypercall surface through a separate guest kernel. A container makes syscalls straight into the host kernel. Any reachable kernel bug (a netfilter, io_uring, eBPF, overlayfs or cgroup CVE) is host code execution. | Default seccomp (about 44 syscalls blocked, including `bpf`, `keyctl`, `userfaultfd`, `perf_event_open`, mount and `unshare` without caps), no caps, no-new-privileges, and gVisor when installed (the syscall surface becomes the Sentry). Without gVisor this is the dominant risk and cannot be closed. |
-| Escape lands as a host uid | A kernel escape runs as the container's host uid: rootful without userns means uid 10001, or root if it also escalates. | Rootless/userns-remap puts the uid in a subordinate range with no host files. Without either, the `docker_weak_isolation` event is raised on every boot, and `docker_require_userns` refuses. |
+| Escape lands as a host uid | A kernel escape runs as the container's host uid: rootful without userns means uid 10001, or root if it also escalates. | Rootless/userns-remap puts the uid in a subordinate range with no host files. Without either, the `docker_weak_isolation` event is raised (once per box, once a day for all chats outside a project), and `docker_require_userns` refuses. |
 | The Docker daemon is in the TCB | Rootful dockerd is root, and a bug in its API or in runc (CVE-2019-5736, CVE-2024-21626 "leaky vessels") is a host compromise. | The socket is never mounted. Only the CNTRL service talks to dockerd, always with an argv that has passed `validate_spec`. Keep runc current. Rootless shrinks the daemon's authority to one user. |
 | Shared page cache and side channels | The container shares the host kernel's page cache, scheduler and caches. That allows cache and timing side channels, and memory pressure on the host (the tmpfs counts against the cgroup, but kernel memory is shared). | Memory, swap, pids and CPU are capped. `--oom-score-adj 500`. |
 | /proc and /sys info leak | Host kernel version, CPU and uptime are visible, as are some `/sys` paths that Docker's masked-paths list does not cover. | Docker's default masked and read-only paths, plus `--read-only`. gVisor synthesizes its own /proc. |
-| Workspace copy lives in tmpfs | The same as KVM (a copy is pushed and writes come back through the host gates), but it is RAM on the host kernel. | Capped at half the box's memory. |
+| Workspace copy lives in tmpfs | The same as KVM (a copy is pushed and writes come back through the host gates), but it is RAM on the host kernel. | Capped at half the box's memory (two thirds from 2 GB up). |
 | Image builds use Docker's build network | `docker build` for variants fetches packages outside the egress proxy. | Only operator-approved packages, argv-built with names validated. Recommended follow-up: build variants in a builder box, or through the proxy. |
 | Guest-writable socket dir | The guest can create files in `<vm_dir>/sock/<cid>`. | 0700 plus a single ACL entry. Emptied on each boot. Host connects only after the lstat and peer-uid check. Host listeners are recreated by the host. |
 | No DNS inside the box | This limits functionality, not security. | Tools go through the proxy, which resolves names itself. |

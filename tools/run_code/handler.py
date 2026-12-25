@@ -95,9 +95,15 @@ def _limits(cpu_seconds: int) -> None:
     # tracks the run's own wall-clock timeout (times a few cores of headroom) so
     # a legitimate long build isn't SIGXCPU'd early while a runaway still can't
     # outlast its deadline.
+    #
+    # No process limit in a Docker box: the kernel counts this one per user on the
+    # whole host, and every box runs as the same user, so twenty agents' commands
+    # failed with "Resource temporarily unavailable" together. The container has its
+    # own (--pids-limit).
+    nproc = () if os.environ.get("JAV3_TRANSPORT") == "unix" else ((resource.RLIMIT_NPROC, 512),)
     for limit, val in (
         (resource.RLIMIT_CPU, cpu_seconds),
-        (resource.RLIMIT_NPROC, 512),
+        *nproc,
         (resource.RLIMIT_FSIZE, FSIZE_LIMIT),
     ):
         try:
@@ -433,23 +439,31 @@ async def run(code: str = "", command: str = "", timeout_seconds: int = 0) -> st
     tasks = {asyncio.ensure_future(drain(proc.stdout, "out")),
              asyncio.ensure_future(drain(proc.stderr, "err"))}
 
-    timed_out = False
-    delay = 0.005
-    while proc.returncode is None:
-        if time.monotonic() - t0 >= timeout:
-            timed_out = True
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
-            break
-        await asyncio.sleep(delay)
-        delay = min(delay * 2, 0.1)
-    if script:
+    def kill() -> None:
         try:
-            os.unlink(script)
+            os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             pass
+
+    timed_out = False
+    delay = 0.005
+    try:
+        while proc.returncode is None:
+            if time.monotonic() - t0 >= timeout:
+                timed_out = True
+                kill()
+                break
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 0.1)
+    except asyncio.CancelledError:
+        kill()                  # nobody waits for it any more (server.py `check`)
+        raise
+    finally:
+        if script:
+            try:
+                os.unlink(script)
+            except OSError:
+                pass
     _done, pending = await asyncio.wait(tasks, timeout=PIPE_GRACE)
     detached = ""
     if pending:

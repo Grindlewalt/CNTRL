@@ -47,7 +47,7 @@ class ChatRequest(BaseModel):
     project: str | None = None
     # same tri-state as AssignProject.mode. Omitted it keeps the old shape: a
     # slug pins, no slug follows the globally-loaded project.
-    project_mode: Literal["follow", "none", "pin"] | None = None
+    project_mode: Literal["follow", "none", "pin", "own"] | None = None
     # run this NEW conversation as an agent (agents/<slug>/AGENT.md) instead of
     # as central CNTRL. Like `project`, it binds at creation and is ignored for
     # an existing conversation: a thread's identity is what its transcript is
@@ -2390,14 +2390,18 @@ async def _post_chat(body: ChatRequest, actor: dict):
                 # a local chat works in the client's directory, never in a
                 # project: pinned to none, so no project's tools or files
                 mode, body.project = "none", None
-            if (agent_def is not None and local_spec is None and body.project_mode is None
-                    and not body.project):
+            # "own": the agent's own project, or none. What a run beside others asks for:
+            # it never follows the project somebody has open
+            if (agent_def is not None and local_spec is None
+                    and body.project_mode in (None, "own") and not body.project):
                 # precedence: request > the definition's `project` > follow.
                 # An agent that lives in a project opens its threads there.
                 from .agents_run import bound_project
                 bound = await bound_project(db, agent_def)
                 if bound:
                     mode, body.project = "pin", bound
+            if mode == "own":
+                mode = "pin" if body.project else "none"
             if mode == "pin" and body.project:
                 async with db.execute(
                     "SELECT 1 FROM projects WHERE slug = ? AND deleted_at IS NULL",

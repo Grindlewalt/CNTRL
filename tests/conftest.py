@@ -31,6 +31,25 @@ def no_node_naming(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def a_host_with_kvm(monkeypatch):
+    """Whether /dev/kvm exists decides which box a turn runs in (boxes.docker_only), so
+    a test would pass on one machine and fail on the next. Every test gets a host with
+    KVM; one about a host without it sets boxes.docker_only itself."""
+    from backend.vm import boxes
+    monkeypatch.setattr(boxes, "docker_only", lambda: False)
+    boxes._waiting.clear()
+
+
+@pytest.fixture(autouse=True)
+def pi_sized_box_caps(monkeypatch):
+    """The box caps follow the machine's RAM and CPUs (config.box_defaults): every test
+    gets the Raspberry Pi's, whatever it runs on. test_box_caps covers the rest."""
+    from backend.config import Settings, box_defaults
+    for name in box_defaults(None, None):
+        monkeypatch.setattr(settings, name, Settings.model_fields[name].default)
+
+
+@pytest.fixture(autouse=True)
 def fresh_gitea_checks():
     """gitea.ensure_remote_repo trusts a full check of a repo for 15 minutes, in the
     process: a test's fake Gitea must not inherit the previous test's checks."""

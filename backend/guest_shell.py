@@ -56,13 +56,21 @@ class _LineSock:
             pass
 
 
-async def _connect_guest(port: int) -> _LineSock:
+async def _connect_guest(port: int, box=None) -> _LineSock:
     """A line-framed vsock connection to the guest, retried briefly (the PTY
     listener comes up a beat after the run-turn one on a fresh boot). Blocking
-    connect in an executor — uvloop's sock_connect chokes on an AF_VSOCK tuple."""
+    connect in an executor — uvloop's sock_connect chokes on an AF_VSOCK tuple.
+    `box`: a Docker box, reached over its own sockets."""
     loop = asyncio.get_running_loop()
     last = None
     for _ in range(20):
+        if box is not None:
+            try:
+                return _LineSock(await box.transport.connect(port))
+            except OSError as e:
+                last = e
+                await asyncio.sleep(0.5)
+            continue
         s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
         try:
             await loop.run_in_executor(
@@ -72,19 +80,23 @@ async def _connect_guest(port: int) -> _LineSock:
             last = e
             s.close()
             await asyncio.sleep(0.5)
-    raise ConnectionError(f"guest shell unreachable on vsock :{port}: {last}")
+    raise ConnectionError(f"guest shell unreachable on port {port}: {last}")
 
 
-async def _prime_project(slug: str) -> None:
+async def _prime_project(slug: str, box=None) -> None:
     """Push the project's workspace into the guest (reusing the run-turn
     server's `prime` mode) so the shell sees the same files the file tools do.
-    Best-effort: a shell still opens if this fails."""
-    from .vm.guest_turn import GUEST_RUNTURN_PORT
+    Best-effort: a shell still opens if this fails. Not while an agent works on the
+    copy: a new one would wipe the edits it has not handed back yet."""
+    from .vm.guest_turn import GUEST_RUNTURN_PORT, _ws_holds
     from .vm import workspace_xfer
     import base64
+    if _ws_holds.get(slug):
+        return
     try:
-        tar_b64 = base64.b64encode(workspace_xfer.build_merged_tar(slug)).decode()
-        conn = await _connect_guest(GUEST_RUNTURN_PORT)
+        tar_b64 = base64.b64encode(
+            await asyncio.to_thread(workspace_xfer.build_merged_tar, slug)).decode()
+        conn = await _connect_guest(GUEST_RUNTURN_PORT, *([box] if box else []))
     except (ConnectionError, OSError):
         return
     try:
@@ -102,20 +114,25 @@ async def _session(client_recv, client_send, slug: str | None):
     """Pin the guest, bridge frames between a front door and the guest PTY,
     release on exit. `client_recv` awaits one JSON line (str) or None at EOF;
     `client_send` takes one JSON line (str)."""
+    from .vm import boxes
     from .vm.lifecycle import vm, VMError
     if not settings.guest_shell_enabled:
         await client_send(json.dumps({"type": "o",
             "data": _b64("guest shell is disabled (CNTRL_GUEST_SHELL_ENABLED)\r\n")}))
         return
+    where = ()                 # no KVM here: the project's (or a scratch) Docker box
     try:
+        if boxes.enabled() and boxes.docker_only():
+            box = await boxes.for_project(slug)
+            vm, where = boxes.controller(box), (box,)
         await vm.acquire()                          # boots if needed + pins
-    except VMError as e:
+    except (VMError, boxes.BoxError) as e:
         await client_send(json.dumps({"type": "o", "data": _b64(f"{e}\r\n")}))
         return
     try:
         if slug:
-            await _prime_project(slug)
-        conn = await _connect_guest(settings.vm_shell_port)
+            await _prime_project(slug, *where)
+        conn = await _connect_guest(settings.vm_shell_port, *where)
     except (ConnectionError, OSError) as e:
         await client_send(json.dumps({"type": "o", "data": _b64(f"{e}\r\n")}))
         vm.release()

@@ -9,11 +9,15 @@ Run as: python3 -m backend.server
 """
 import asyncio
 import base64
+import contextlib
+import errno
 import io
 import json
 import shutil
 import socket
 import tarfile
+import weakref
+from pathlib import Path
 
 from . import boxinfo
 from . import config as guest_config
@@ -36,14 +40,94 @@ _known: dict[str, set[str]] = {}
 DELETED_MEMBER = ".staging/deleted.json"
 
 
+# slug -> the host's checks that run in its copy right now, and who may start one or
+# replace the copy next. A copy stays as it is while a check runs in it: the command
+# would go on in a directory that is gone, or in another attempt's files.
+_checks: dict[str, set[asyncio.Task]] = {}
+_copy_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
+
+
+def _copy_lock(slug) -> asyncio.Lock:
+    lock = _copy_locks.get(slug)
+    if lock is None:
+        lock = _copy_locks[slug] = asyncio.Lock()
+    return lock
+
+
+@contextlib.asynccontextmanager
+async def _copy_to_itself(slug):
+    """For whoever swaps or drops the copy: its checks have ended, and none starts."""
+    async with _copy_lock(slug):
+        while running := _checks.get(slug):
+            await asyncio.wait(running)
+        yield
+
+
+def _copy_dir(slug) -> Path:
+    """The workspace copy's directory for a host-named slug (a project, or an
+    orchestrator item's work key). One plain name: never a path out of projects/."""
+    if not isinstance(slug, str) or slug in ("", ".", "..") or "/" in slug or "\0" in slug:
+        raise ValueError("not a workspace name")
+    return guest_config.settings.projects_dir / slug
+
+
 def _unpack_workspace(slug: str, tar_b64: str) -> None:
-    dest = guest_config.settings.projects_dir / slug
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(tar_b64)), mode="r:gz") as t:
-        t.extractall(dest, filter="data")
-        _known[slug] = {m.name for m in t.getmembers() if m.isfile()}
+    """Replace the workspace copy with the one the host sent, or raise and leave
+    none. The new copy is extracted beside the old one and swapped in whole. When
+    both do not fit (a docker box's copies live in a capped tmpfs) the old one goes
+    first: the host sends a new copy only when no turn is left on the old one, so it
+    holds nothing the project does not.
+
+    A failure also forgets which files the host sent. The list used to survive it, so
+    every file that had not made it into the new copy was reported as deleted, and the
+    host deleted it."""
+    dest = _copy_dir(slug)
+    data = base64.b64decode(tar_b64)
+    fresh = dest.parent / f".new-{slug}"
+    _known.pop(slug, None)
+    # the old write buffer went home when its last turn ended: a pull that arrives while
+    # this unpacks must not hand it over again, over newer files
+    shutil.rmtree(dest / ".staging", ignore_errors=True)
+
+    def extract() -> set[str]:
+        shutil.rmtree(fresh, ignore_errors=True)
+        fresh.mkdir(parents=True)
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+            t.extractall(fresh, filter="data")
+            return {m.name for m in t.getmembers() if m.isfile()}
+
+    try:
+        try:
+            files = extract()
+        except OSError as e:
+            if e.errno not in (errno.ENOSPC, errno.EDQUOT) or not dest.exists():
+                raise
+            shutil.rmtree(fresh, ignore_errors=True)
+            shutil.rmtree(dest)
+            files = extract()
+        if dest.exists():
+            shutil.rmtree(dest)
+        fresh.rename(dest)
+    except BaseException:
+        shutil.rmtree(fresh, ignore_errors=True)
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    _known[slug] = files
+
+
+def _drop_workspace(slug) -> dict:
+    """Delete a copy the host is done with (a finished plan item's): each one is
+    held in the box's memory until then."""
+    try:
+        shutil.rmtree(_copy_dir(slug), ignore_errors=True)
+    except ValueError as e:
+        return {"type": "dropped", "ok": False, "error": str(e)}
+    _known.pop(slug, None)
+    return {"type": "dropped", "ok": True}
+
+
+def _why(e: BaseException) -> str:
+    return f"{type(e).__name__}: {e}"[:300]
 
 
 def _put_files(slug, files) -> dict:
@@ -81,7 +165,7 @@ def _pack_staging(slug: str) -> str:
     staging_dir = root / ".staging"
     buf = io.BytesIO()
     staged: set[str] = set()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tar:
         if staging_dir.is_dir():
             for p in sorted(staging_dir.rglob("*")):
                 if p.is_file():
@@ -111,10 +195,22 @@ async def _run_check(spec: dict) -> dict:
     slug, command = spec.get("active_slug"), spec.get("command")
     if not isinstance(slug, str) or not slug or not isinstance(command, str) or not command.strip():
         return {"type": "check", "ok": False, "error": "a check needs a project and a command"}
+    async with _copy_lock(slug):            # not while the copy is being swapped
+        me = asyncio.current_task()
+        _checks.setdefault(slug, set()).add(me)
+    try:
+        return await _check_in_copy(slug, command, spec.get("timeout"))
+    finally:
+        _checks[slug].discard(me)
+        if not _checks[slug]:
+            del _checks[slug]
+
+
+async def _check_in_copy(slug: str, command: str, timeout) -> dict:
     if not (guest_config.settings.projects_dir / slug).is_dir():
         return {"type": "check", "ok": False, "error": "no workspace for that project here"}
     from .agent.tools import registry
-    secs = max(1, min(int(spec.get("timeout") or 300), CHECK_MAX))
+    secs = max(1, min(int(timeout or 300), CHECK_MAX))
     tok, limit = turnctx.active_slug.set(slug), turnctx.run_limit.set(secs)
     try:
         run_code = registry._load_handler("run_code")
@@ -127,6 +223,21 @@ async def _run_check(spec: dict) -> dict:
     finally:
         turnctx.active_slug.reset(tok)
         turnctx.run_limit.reset(limit)
+
+
+async def _while_waited_for(loop, conn, work) -> dict | None:
+    """What `work` returns, or None with it cancelled when the host hangs up first (it
+    sends nothing after its request). A check nobody waits for would run on in a copy
+    that the next attempt is about to replace."""
+    task = asyncio.ensure_future(work)
+    gone = asyncio.ensure_future(loop.sock_recv(conn, 1))
+    try:
+        await asyncio.wait({task, gone}, return_when=asyncio.FIRST_COMPLETED)
+        return await task if task.done() else None
+    finally:
+        for t in (task, gone):
+            t.cancel()
+        await asyncio.gather(task, gone, return_exceptions=True)
 
 
 async def _handle(loop, conn) -> None:
@@ -150,10 +261,21 @@ async def _handle(loop, conn) -> None:
         # instead of each racing a fresh unpack.
         mode = spec.get("mode")
         if mode == "prime":
+            # in a thread: a big project must not stall the other turns' streams
             slug = spec.get("active_slug")
-            if slug and spec.get("workspace_tar_b64"):
-                _unpack_workspace(slug, spec["workspace_tar_b64"])
-            await send({"type": "primed"})
+            try:
+                if slug and spec.get("workspace_tar_b64"):
+                    async with _copy_to_itself(slug):
+                        await asyncio.to_thread(_unpack_workspace, slug, spec["workspace_tar_b64"])
+            except Exception as e:  # noqa: BLE001 — the host has to hear it: a job without files
+                await send({"type": "primed", "ok": False, "error": _why(e)})
+                return
+            await send({"type": "primed", "ok": True})
+            return
+        if mode == "drop":
+            async with _copy_to_itself(spec.get("active_slug")):
+                dropped = await asyncio.to_thread(_drop_workspace, spec.get("active_slug"))
+            await send(dropped)
             return
         # approved persistence: the host has just hot-plugged (or is about to
         # unplug) the project's /persist disk; mount/unmount it here. Blocking
@@ -198,12 +320,18 @@ async def _handle(loop, conn) -> None:
             await send(_put_files(spec.get("active_slug"), spec.get("files")))
             return
         if mode == "check":
-            await send(await _run_check(spec))
+            answer = await _while_waited_for(loop, conn, _run_check(spec))
+            if answer is not None:
+                await send(answer)
             return
         if mode == "pull":
             slug = spec.get("active_slug")
-            await send({"type": "staged", "slug": slug,
-                        "tar_b64": _pack_staging(slug) if slug else ""})
+            try:
+                tar_b64 = _pack_staging(slug) if slug else ""
+            except Exception as e:  # noqa: BLE001 — hanging up would read as "no edits"
+                await send({"type": "error", "error": _why(e)})
+                return
+            await send({"type": "staged", "slug": slug, "tar_b64": tar_b64})
             return
 
         # process-global config knobs (identical every turn); the per-turn state
@@ -219,7 +347,15 @@ async def _handle(loop, conn) -> None:
         slug = spec.get("active_slug")
         owns_workspace = bool(slug and spec.get("workspace_tar_b64"))
         if owns_workspace:
-            _unpack_workspace(slug, spec["workspace_tar_b64"])
+            # said out loud either way: the host lets the other turns on this project
+            # start once the copy is in, and ends this one when it could not be
+            try:
+                async with _copy_to_itself(slug):
+                    await asyncio.to_thread(_unpack_workspace, slug, spec["workspace_tar_b64"])
+            except Exception as e:  # noqa: BLE001
+                await send({"type": "workspace", "ok": False, "error": _why(e)})
+                return
+            await send({"type": "workspace", "ok": True})
         tokens = turnctx.enter(spec, slug)
 
         try:
@@ -346,7 +482,7 @@ async def serve() -> None:
     _detect_egress_proxy()
     loop = asyncio.get_running_loop()
     # vsock ANY:5556, or a docker box's /run/jav3/5556.sock (box.json)
-    s = boxinfo.listen("runturn", PORT)
+    s = boxinfo.listen("runturn", PORT, backlog=128)     # a plan's items connect at once
     b = boxinfo.load()
     if b:
         print(f"GUEST-BOX: {b.get('id')} kind={b.get('kind')} "

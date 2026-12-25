@@ -163,7 +163,7 @@ class UnixListener:
         try:
             s.bind(str(self.path))
             os.chmod(self.path, self.mode)
-            s.listen(16)
+            s.listen(128)      # dozens of loops in one box dial at once
             s.setblocking(False)
         except BaseException:
             s.close()

@@ -177,7 +177,9 @@ def attribute(box=None, peer: tuple | None = None) -> dict:
             att.update(project=e["project"], op_id=e["op_id"],
                        conversation_id=e["conversation_id"])
     elif box.kind == "project":
-        att["project"] = box.project
+        # (a chat outside a project has a box of its own where there is no KVM. It is
+        # still no project: the Default profile, no project's allowlist or secrets)
+        att["project"] = None if boxes.is_chat_store(box.project) else box.project
         e = egress.context_matching(
             lambda e: bool(e["op_id"]) and boxes.op_box(e["op_id"]) == box.id)
         if e:

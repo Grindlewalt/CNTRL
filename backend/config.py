@@ -136,6 +136,53 @@ def _default_state_dir() -> Path:
     return new
 
 
+def host_ram_mb() -> int | None:
+    """This machine's physical RAM in MB, or None where it can't be read."""
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (1024 * 1024)
+    except (ValueError, OSError, AttributeError):
+        return None
+
+
+BOX_SLOTS = 40                # project boxes the CID range holds (vm_cid_project_*)
+
+
+def box_defaults(ram_mb: int | None, cpus: int | None, docker_only: bool = False) -> dict:
+    """The box caps for a machine of this size. Pure. An explicit CNTRL_* setting wins
+    over each one (Settings._derive_box_caps).
+
+    A 4 GB Raspberry Pi 4 gets the numbers that were measured for it: a 2400 MB budget,
+    one project box at a time, 512 MB, 1 CPU and 256 processes per Docker box. A bigger
+    machine grows from there, and 40 % of its RAM always stays with everything else on
+    it (this app included). On 46 GB and 24 threads: a 28 GB budget, 3.75 GB and 8 CPUs
+    per project box, 1 GB per box of a chat outside a project.
+
+    `docker_only`: no KVM here. The budget then has no shared VM to keep room for and
+    every chat has a small box of its own, so RAM decides how many run at once, not a
+    count (four on 4 GB)."""
+    ram, n = int(ram_mb or 0), int(cpus or 1)
+
+    def size(mb: float, lo: int, hi: int) -> int:
+        return min(hi, max(lo, int(mb) // 256 * 256))
+    budget = max(2400, int(ram * 0.6))
+    box = size(ram / 12, 512, 16384)
+    if docker_only:
+        projects = min(BOX_SLOTS, budget // 512)
+    else:
+        projects = 1 if ram < 6144 else min(BOX_SLOTS, budget // 768)
+    return {
+        "vm_guest_ram_budget_mb": budget,
+        "vm_max_project_boxes": projects,
+        "vm_max_boxes": 2 * projects + 2,       # the shared one, and as many for services
+        "docker_box_mem_mb": box,
+        "docker_chat_box_mem_mb": size(ram / 40, 512, 2048),
+        # 20-30 agents share a project's box: a test run is 10-50 processes and threads
+        "docker_box_pids": min(8192, max(256, box // 2)),
+        "docker_box_cpus": float(max(1, n // 3)),
+        "docker_tmpfs_mb": max(256, box // 8),
+    }
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix=ENV_PREFIX,
@@ -582,18 +629,21 @@ class Settings(BaseSettings):
     # builder boxes, each with its own CID, tap, /30 and proxy listener. OFF,
     # everything is exactly the single shared guest above (`vm`), byte for byte.
     vm_boxes_enabled: bool = False
-    # Caps, sized for the 4 GB Pi 4 test box (~3 GB available): shared 768 +
-    # one project box 768 + a service box 384 = 1920 fits the 2250 budget with
-    # room for the host. A request over a cap is refused (BoxCapError), never
-    # squeezed in. `vm_max_boxes` counts every box including the shared one.
+    # Caps. These four and the docker_box_* sizes below are the 4 GB Pi 4's (~3 GB
+    # available) and only what a machine whose size can't be read gets: unless set, each
+    # is derived from this machine's RAM and CPUs (box_defaults above). A turn that
+    # needs a box over a cap waits for one to go idle, at most vm_box_wait_seconds, and
+    # says so; it is never squeezed in. `vm_max_boxes` counts every box, the shared one
+    # too (not on a host without KVM, where the shared VM cannot run).
     vm_max_boxes: int = 4
-    vm_max_project_boxes: int = 1        # extra project turn boxes at a time
+    vm_max_project_boxes: int = 1        # project turn boxes at a time
     # The budget counts REAL cost: mem_mb plus vm_kvm_box_overhead_mb per KVM
     # box (QEMU + two 64 MB pflash images; 125-145 MB measured on the Pi 4, so
     # a 512 MB box is ~530 MB RSS warm). Shared 768 + project 768 + service
     # 384 = 1920 guest MB = 2352 real, which 2400 fits; before the overhead
     # counted, the 2250 budget let ~2.8 GB real through.
     vm_guest_ram_budget_mb: int = 2400
+    vm_box_wait_seconds: int = 900       # 0 = refuse at once
     vm_kvm_box_overhead_mb: int = 144
     vm_project_box_mem_mb: int = 768     # profile box_mem_mb overrides
     vm_service_box_mem_mb: int = 384
@@ -641,7 +691,9 @@ class Settings(BaseSettings):
     docker_image_svc: str = "jav3-guest-svc:latest"
     docker_image_builder: str = "jav3-guest-builder:latest"
     docker_oci_runtime: str = ""          # "" = default runc; "runsc" = gVisor when installed
-    docker_box_mem_mb: int = 512
+    # (derived from this machine's size unless set, like the caps above)
+    docker_box_mem_mb: int = 512          # half of it holds the workspace copies
+    docker_chat_box_mem_mb: int = 512     # the box of a chat outside a project (no KVM here)
     docker_box_pids: int = 256
     docker_box_cpus: float = 1.0
     docker_tmpfs_mb: int = 256            # /tmp tmpfs on the read-only rootfs
@@ -927,6 +979,17 @@ class Settings(BaseSettings):
             self.model_base_url_allowlist = list(dict.fromkeys(
                 ["http://127.0.0.1:11434", "http://localhost:11434"]
                 + [f"http://{h}:{p}" for p in (11434, 11435, 11436)]))
+        return self
+
+    @model_validator(mode="after")
+    def _derive_box_caps(self):
+        """The box caps nobody set, for this machine (box_defaults)."""
+        docker_only = (self.docker_enabled and self.vm_boxes_enabled
+                       and not os.path.exists("/dev/kvm"))
+        for name, value in box_defaults(host_ram_mb(), os.cpu_count(), docker_only).items():
+            if name not in self.model_fields_set:
+                # not setattr: that would mark it as set by the operator
+                self.__dict__[name] = value
         return self
 
     # True when the state dir was empty but the repo checkout still held a
