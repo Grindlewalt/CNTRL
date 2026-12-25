@@ -2006,6 +2006,7 @@ class TurnState:
         self.round_thinks: list = []      # ThinkViews of this model round (a retry voids them)
         self.thought = 0.0                # seconds spent thinking over finished thoughts
         self.last_event = time.monotonic()   # any event but a keepalive
+        self.retry: tuple | None = None   # (what to say, wait in s, when): see asked_again
         self.pulse: dict | None = None    # the server's /pulse answer, once asked
         self.pulse_at = 0.0               # when it was last asked
         self.pulse_off = False            # an older server (404): don't ask again
@@ -2014,6 +2015,35 @@ class TurnState:
 
     def quiet_s(self) -> float:
         return time.monotonic() - self.last_event
+
+    def asked_again(self, ev: dict) -> None:
+        """A `retry` event: the model is asked once more. What the running line says until
+        it answers: the server's own sentence for a provider to wait for ("busy", repeated
+        while the wait lasts) and a full context, that it checks its work ("check"), or,
+        with no kind, that the reply broke off."""
+        why, kind = " ".join(str(ev.get("reason") or "").split()), ev.get("kind")
+        if kind == "check":
+            text = "checking its work" + (f": {why}" if why else "")
+        elif kind and why:
+            text = why
+        else:
+            text = "the reply broke off, asking again" + (f" ({why})" if why else "")
+        wait = ev.get("wait_s")
+        self.retry = (text, wait if type(wait) is int else 0, time.monotonic())
+
+    def retry_line(self, room: int = 200) -> str | None:
+        """asked_again's words, the seconds in them counted down. In a narrow row the end
+        stays whole: it says what happens next ("asking again in 12 s")."""
+        if self.retry is None:
+            return None
+        text, wait, at = self.retry
+        if wait:
+            left = round(wait - (time.monotonic() - at))
+            text = text.replace(f"in {wait} s", f"in {left} s" if left > 0 else "now")
+        head, sep, tail = text.rpartition(", ")
+        if len(text) > room and sep and len(tail) < room // 2:
+            return _short(head, room - len(tail) - 2) + sep + tail
+        return _short(text, room)
 
     def quiet_line(self, link: "Link | None" = None) -> tuple[str, str] | None:
         """(level, text) when the turn has said nothing for long: ("wait", "waiting for
@@ -11609,6 +11639,11 @@ def build_tui(base: str, token: str, **kw):
                        f"(try {max(1, lk.tries)}{nxt}) · esc gives up")
                 parts = [(msg, f"[$error]{_esc(msg)}[/]", 0)]
                 armed = False
+            elif t.retry is not None and not self.stop_requested \
+                    and t.quiet_s() < QUIET_WARN_S:
+                r = t.retry_line(max(30, self._status_width() - 4
+                                     - len(self._status_right()[0][0])))
+                parts = [(f"x {r}", f"{spin}[$warning]{_esc(r)}[/]", 0)]
             elif (q := t.quiet_line(lk)) is not None and not (
                     self.log_view.current_fold() is not None and self.log_view.current_fold().live):
                 parts = [(q[1], f"[$warning]{_esc(q[1])}[/]", 0)]
@@ -11719,6 +11754,11 @@ def build_tui(base: str, token: str, **kw):
             with self.in_chat(self.focused_chat):
                 self._status_row()
 
+        def _status_width(self) -> int:
+            """Both sides share one row: the width is the row's, not the left side's (which
+            changes when the right one does)."""
+            return self.query_one("#status").size.width or max(20, self.size.width - 6)
+
         def _status_row(self) -> None:
             left = self.query_one("#status-left", Static)
             right = self.query_one("#status-right", Static)
@@ -11739,10 +11779,7 @@ def build_tui(base: str, token: str, **kw):
                                        "[$text-muted]· ctrl+t new tile · ctrl+w close[/]")
                 self._set_status(right, "")
                 return
-            # both sides share one row: the width is the row's, not the left
-            # side's (which changes when the right one does)
-            total = self.query_one("#status").size.width or max(20, self.size.width - 6)
-            lm, rm = fit_row(self._status_parts(), self._status_right(), total,
+            lm, rm = fit_row(self._status_parts(), self._status_right(), self._status_width(),
                              markup_sep=" [$text-muted]·[/] ")
             self._set_status(left, lm, layout=False)
             self._set_status(right, rm)
@@ -12626,6 +12663,8 @@ def build_tui(base: str, token: str, **kw):
                 return True
             turn.last_event = time.monotonic()
             turn.pulse = None
+            if t != "retry":
+                turn.retry = None
             if t not in ("think", "retry"):
                 self._think_end(turn)
             if t == "start":
@@ -12668,15 +12707,28 @@ def build_tui(base: str, token: str, **kw):
             elif t == "usage":
                 turn.usage(ev)
             elif t == "retry":
-                # the model stream dropped mid-round and is re-asked: the text it
-                # had streamed is void, so the segment goes instead of showing twice
-                await self._think_void(turn)
+                # the model is re-asked: the text it had streamed is void, so the
+                # segment goes instead of showing twice. The running line says why
+                turn.asked_again(ev)
                 if turn.stream is not None:
                     await turn.stream.stop()
                     turn.stream = None
-                if turn.md is not None:
-                    await turn.md.remove()
-                turn.md, turn.seg = None, ""
+                draft, turn.md, turn.seg = turn.md, None, ""
+                if ev.get("kind") == "check":
+                    # an answer was there to read: a line takes its place in the same
+                    # frame and stays. What it thought is not void
+                    self._think_end(turn)
+                    turn.round_thinks.clear()
+                    why = " ".join(str(ev.get("reason") or "").split())
+                    with self.batch_update():
+                        await self.note("the agent is checking its work before it answers"
+                                        + (f": {why}" if why else ""))
+                        if draft is not None:
+                            await draft.remove()
+                else:
+                    await self._think_void(turn)
+                    if draft is not None:
+                        await draft.remove()
             elif t == "tool":
                 if turn.claim(ev):
                     return False

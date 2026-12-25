@@ -244,3 +244,83 @@ async def test_esc_in_an_ordinary_running_chat_still_needs_two_presses_to_interr
                       "conversation_id": 4})
         srv.feed.close()
         await wait_for(lambda: not app.busy)
+
+
+# --- the model is asked again (`retry` events) ---------------------------------------------------
+
+def status(app) -> str:
+    return str(app.query_one("#status-left").render())
+
+
+async def test_a_busy_provider_is_named_and_its_wait_counts_down():
+    srv = FakeServer()
+    app = jav3.build_tui("http://h:1", "jvd_x", transport=srv.transport())
+    async with app.run_test(size=(80, 24)) as pilot:
+        await open_chat(pilot, app, srv)
+        assert await wait_for(lambda: app.cid == 4)
+        srv.feed.put({"type": "retry", "kind": "busy", "attempt": 1, "wait_s": 40, "reason":
+                      "openrouter/some-long-model-name is limiting requests (429), asking again in "
+                      "40 s"})
+        assert await wait_for(lambda: "openrouter/some-long-model" in status(app))
+        assert await wait_for(lambda: "asking again in 39 s" in status(app))      # it moves
+        first = status(app)
+        assert await wait_for(lambda: status(app)[0] != first[0])                 # and spins
+        assert app.query_one("#status").region.height == 1
+        # a long wait is no silence: the server repeats the event while it lasts
+        app.turn.last_event -= jav3.QUIET_WAIT_S + 5
+        await pilot.pause(0.2)
+        assert "asking again in" in status(app) and "waiting for the model" not in status(app)
+        srv.feed.put({"type": "token", "text": "Here it is"})                     # it answered
+        assert await wait_for(lambda: "working" in status(app))
+        assert "asking again" not in status(app)
+        await finish(srv, app)
+
+
+async def test_a_full_context_and_a_reply_that_broke_off_say_so():
+    srv = FakeServer()
+    app = jav3.build_tui("http://h:1", "jvd_x", transport=srv.transport())
+    async with app.run_test(size=(140, 30)) as pilot:
+        await open_chat(pilot, app, srv)
+        assert await wait_for(lambda: app.cid == 4)
+        srv.feed.put({"type": "retry", "kind": "context", "reason": "the model's context is "
+                      "full: older results were dropped, asking again"})
+        assert await wait_for(lambda: "context is full: older results were dropped" in status(app))
+        # an older server, or a dropped stream: no kind. The text so far goes, as before
+        srv.feed.put({"type": "token", "text": "half an ans"})
+        assert await wait_for(lambda: any("half an ans" in t for _, t in log(app)))
+        srv.feed.put({"type": "retry", "attempt": 1, "reason": "ReadError: gone"})
+        assert await wait_for(lambda: "broke off, asking again (ReadError: gone)" in status(app))
+        assert not any("half an ans" in t for _, t in log(app))
+        srv.feed.put({"type": "retry", "attempt": 2})
+        assert await wait_for(lambda: "broke off, asking again" in status(app)
+                              and "ReadError" not in status(app))
+        await finish(srv, app)
+
+
+async def test_a_draft_taken_back_to_check_the_work_says_why():
+    srv = FakeServer()
+    app = jav3.build_tui("http://h:1", "jvd_x", transport=srv.transport())
+    async with app.run_test(size=(100, 30)) as pilot:
+        await open_chat(pilot, app, srv)
+        assert await wait_for(lambda: app.cid == 4)
+        srv.feed.put({"type": "think", "text": "I should"}, {"type": "token", "text": "All done."})
+        assert await wait_for(lambda: any("All done." in t for _, t in log(app)))
+        srv.feed.put({"type": "retry", "kind": "check",
+                      "reason": "a.py was changed and not run yet, checking it first"})
+        assert await wait_for(lambda: "checking its work" in status(app))
+        assert await wait_for(lambda: not any("All done." in t for _, t in log(app)))
+        said = [n for n in notes(app) if "checking its work" in n]
+        assert len(said) == 1 and "a.py was changed and not run yet" in said[0]
+        assert len(app.query("ThinkView")) == 1                 # what it thought still stands
+        srv.feed.put({"type": "tool", "id": "t1", "name": "run_code", "args": {"code": "x"}},
+                     {"type": "tool_result", "id": "t1", "name": "run_code", "ok": True,
+                      "result": "1 passed"},
+                     {"type": "token", "text": "All done, and it runs."})
+        assert await wait_for(lambda: any("it runs" in t for _, t in log(app)))
+        srv.feed.put({"type": "final", "content": "All done, and it runs.",
+                      "conversation_id": 4})
+        srv.feed.close()
+        assert await wait_for(lambda: not app.busy)
+        kinds = [k for k, _ in log(app)]
+        assert kinds.count("Reply") == 1 and app.last_reply == "All done, and it runs."
+        assert [t for t in [s for _, s in log(app)] if "checking its work" in t] == said   # it stays
