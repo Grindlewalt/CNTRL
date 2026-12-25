@@ -64,7 +64,7 @@ esac''',
     "docker": r'''
 allowed() { [ "${FAKE_UID:-1000}" = 0 ] || [ -s "$T/state/acl" ] || grep -qw docker "$T/state/login-groups"; }
 case "$1 $2" in
-  "info "*) if [ -f "$T/state/docker-down" ]; then echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2; exit 1; fi
+  "info "*) if [ -f "$T/state/docker-down" ] && ! grep -q "enable --now docker.service" "$T/calls"; then echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2; exit 1; fi
             allowed || { echo "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock" >&2; exit 1; }
             case "$*" in *DockerRootDir*) echo /var/lib/docker ;; *) echo 29.1.0 ;; esac ;;
   "image inspect") exit 1 ;;
@@ -117,17 +117,27 @@ mkdir -p "$d/bin"; cp "$T/venv-python" "$d/bin/python"; cp "$T/venv-pip" "$d/bin
     "nodejs": {"node": "echo v24.0.0"},
     "npm": {"npm": 'log npm "$@"; mkdir -p dist node_modules; echo ok > dist/index.html'},
     "rclone": {"rclone": "exit 0"},
+    "docker": {},                  # filled in below
+    "docker-buildx": {"docker-buildx": "exit 0"},
     "acl": {"setfacl": 'log setfacl "$@"; [ ! -f "$T/state/no-acl" ] && echo "user:tester:rw-" > "$T/state/acl"',
             "getfacl": 'cat "$T/state/acl" 2>/dev/null'},
 }
+BRINGS["docker"]["docker"] = STUBS["docker"]
 VENV_PYTHON = r'''
-[ "$1 $2" = "-m backend.cli" ] || exit 0
+case "$1 $2" in
+  "clients/cntrl/cntrl login") log client login "$(cat)"; mkdir -p "$HOME/.config/cntrl"
+     echo '{}' > "$HOME/.config/cntrl/credentials.json"; exit 0 ;;
+  "-m backend.cli") ;;
+  *) exit 0 ;;
+esac
 shift 2
 case "$*" in
   "setup --status") if [ -f "$T/state/login" ]; then echo done; q=""; rc=1; else echo needed; q="setup?token=abc"; rc=0; fi
      p="$(sed -n 's/^CNTRL_LAN_PORT=//p' "$CNTRL_CONFIG_DIR/env")"
      echo "http://cntrl.local:${p:-8000}/$q"; echo "http://192.168.1.5:${p:-8000}/$q"; log cli "$@"; exit $rc ;;
   setup) log cli "$@"; touch "$T/state/login" ;;
+  "link --browser --address "*) log cli "$@"; echo "{\"kind\": \"browser\", \"url\": \"${4%/}/api/link#once\", \"expires_in\": 600}" ;;
+  "link --address "*) log cli "$@"; echo "{\"kind\": \"terminal\", \"line\": \"address=$3 code=xyz\"}" ;;
   "paths vm_dir") echo "$HOME/.local/share/cntrl/data/vm" ;;
   docker-setup*) log cli "$@"; [ ! -f "$T/state/docker-setup-broken" ] || exit 1 ;;
   *) log cli "$@" ;;
@@ -270,9 +280,30 @@ def test_an_older_kernel_shows_the_flag_and_its_log_tells(tmp_path):
     assert check(m)["runtime"] == "docker"
 
 
-@pytest.mark.parametrize("docker,args", [(False, ()), (True, ("--no-docker",))])
-def test_neither_kvm_nor_docker_is_blocked_and_names_both_ways_out(tmp_path, docker, args):
-    d = check(Machine(tmp_path, docker=docker), *args)
+def test_without_docker_the_root_step_offers_to_install_it(tmp_path):
+    # the doctor sends a person whose machine has neither back to this script
+    m = Machine(tmp_path, docker=False)
+    d = check(m)
+    assert d["runtime"] == "docker" and d["docker"] is False and d["blocked"] == []
+    assert {"docker", "docker-group", "packages"} <= set(d["missing_root"])
+    assert d["missing_packages"][-2:] == ["docker", "docker-buildx"]
+    assert "qemu-base" not in d["missing_packages"]
+    assert d["root_command"].endswith("--user tester --install-docker --docker-group")
+    # run without that word, the root phase does not install it
+    r = m.run("--root-phase", "--user", "tester", root=True)
+    assert "pacman -S --noconfirm python nodejs npm rclone acl" in m.calls
+    assert "Docker is not installed" in r.stdout and not (m.bin / "docker").exists()
+    m.set(**{"docker-down": ""})                 # Arch installs it without starting it
+    r = m.run("--root-phase", "--user", "tester", "--install-docker", "--docker-group", root=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "pacman -S --noconfirm docker docker-buildx" in m.calls
+    assert "systemctl enable --now docker.service" in m.calls
+    assert "usermod -aG docker tester" in m.calls
+    assert "systemctl disable --now docker.service" in r.stdout          # how to undo it
+
+
+def test_neither_kvm_nor_docker_is_blocked_and_names_both_ways_out(m):
+    d = check(m, "--no-docker")
     assert d["runtime"] == "none"
     said = " ".join(d["blocked"])
     assert "BIOS" in said and "Install Docker" in said
@@ -368,6 +399,16 @@ def test_a_manager_that_cannot_be_reached_gets_the_exact_restart_and_its_price(m
     assert "stops every other background service" in r.stdout and "desktop session" in r.stdout
 
 
+def test_the_whole_way_without_docker_in_one_go(tmp_path):
+    m = Machine(tmp_path, docker=False)
+    m.set(**{"docker-down": ""})                 # installed is not yet started
+    r = m.run("--root-phase", "--user", "tester", "--install-docker", "--docker-group", root=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    r = m.run("--yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "cli docker-setup --yes" in m.calls and "agents cannot run yet" not in r.stdout
+
+
 def test_a_module_that_does_not_load_only_fails_a_machine_without_docker(tmp_path):
     for name, docker, rc in (("with", True, 0), ("without", False, 1)):
         d = tmp_path / name
@@ -432,6 +473,7 @@ def test_a_second_run_changes_no_setting_and_finds_no_conflict(m):
     assert r.returncode == 0, r.stdout + r.stderr
     assert (m.cfg / "env").read_text() == env
     assert "http://192.168.1.5:8000/\n" in r.stdout and "token" not in r.stdout
+    assert not any("link" in c or "client login" in c for c in m.calls)  # only right after setup
 
 
 def test_a_taken_web_port_is_recorded_for_the_unit_and_the_app(m):
@@ -534,7 +576,11 @@ def test_one_command_in_a_terminal_from_nothing_to_running(m):
     assert "Now run, as" not in out and "[y/N]" not in out          # it goes on by itself
     assert "cli docker-setup --yes" in m.calls and "cli setup" in m.calls
     assert m.calls.index("cli docker-setup --yes") < m.calls.index("cli setup")
-    assert "http://192.168.1.5:8780/\n" in out and "isolates agents less" not in out
+    assert "isolates agents less" not in out
+    # the login typed in setup is not asked for again, here or in a browser
+    assert "client login address=127.0.0.1:8780 code=xyz" in m.calls
+    assert ("http://192.168.1.5:8780/api/link#once  (signs you in, once; "
+            "later: http://192.168.1.5:8780/)") in out
     assert m.env_file()["CNTRL_LAN_PORT"] == "8780"
 
 

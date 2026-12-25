@@ -10,9 +10,9 @@
 # root part itself, through sudo; without one it prints that one command.
 #
 # WHERE AGENTS RUN is decided by the machine: in a KVM virtual machine when the
-# CPU's virtualization works, else in Docker containers when Docker is there
-# (then nothing of QEMU is installed or built). With neither, the server and its
-# web app run but agents cannot, and --check says what to do about it.
+# CPU's virtualization works, else in Docker containers (then nothing of QEMU is
+# installed or built). A machine with neither is offered Docker as part of the
+# root step.
 #
 # WHAT NEEDS ROOT, AND WHY (the list is deliberately short)
 #   packages          python, node, git, rsync, rclone (backups), acl; for KVM
@@ -21,7 +21,8 @@
 #   for KVM           the kvm and vhost_vsock modules, and the kvm group, so
 #                     rootless qemu can open /dev/kvm
 #   for Docker        the docker group, only when asked for (--docker-group):
-#                     whoever is in it can become root on this machine
+#                     whoever is in it can become root on this machine. And
+#                     Docker itself, only with --install-docker
 #
 # WHY IT IS SPLIT IN TWO
 # The old setup_pi.sh assumed passwordless sudo and `apt`. On the main server we
@@ -46,7 +47,7 @@ fi
 # ---------------------------------------------------------------- options ----
 DO_CHECK=0 DO_ROOT=0 DO_USER=1 BUILD_FRONTEND=1 BUILD_IMAGE=1 RENAME_ONLY=0
 FROM_HOST="" FORCE=0 ASSUME_YES=0 TARGET_HOST="" STATE_DIR_OPT="" PORT_OPT="" NAME_OPT="" CFG_DIR_OPT=""
-DO_GITEA=auto GITEA_DRY=0 DO_DOCKER=1 DOCKER_GROUP=0 JSON_OUT=0 DEV=0 NESTED=0
+DO_GITEA=auto GITEA_DRY=0 DO_DOCKER=1 DOCKER_GROUP=0 INSTALL_DOCKER=0 JSON_OUT=0 DEV=0 NESTED=0
 # The flags to repeat in every command this prints or runs next (the root phase,
 # the run after it): all of them but the ones that only pick a mode.
 KEPT=()
@@ -78,6 +79,8 @@ Options
   --docker-group       with --root-phase: add the user to the docker group, so
                        agents can run in Docker containers. Whoever is in that
                        group can become root on this machine
+  --install-docker     with --root-phase: install Docker from the distribution's
+                       packages and start it, on a machine without KVM
   --from <host:path>   migrate durable state from an existing install first,
                        e.g. --from grindlewalt@atomostest:cntrl. <path> may be
                        the old checkout (state inside it) or a state dir.
@@ -127,6 +130,7 @@ while [ $# -gt 0 ]; do
     --root-phase) DO_ROOT=1; DO_USER=0 ;;
     --nested)     NESTED=1 ;;          # the root phase, started by this script itself
     --docker-group) DOCKER_GROUP=1 ;;
+    --install-docker) INSTALL_DOCKER=1 ;;
     --user)       TARGET_USER="$2"; shift ;;
     --rename-only) RENAME_ONLY=1 ;;
     --from)       FROM_HOST="$2"; KEPT+=("$1" "$2"); shift ;;
@@ -216,8 +220,9 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 # ----------------------------------------------------------------- runtime ---
 # RUNTIME is where this machine's agents run: kvm (a virtual machine, the
-# strongest isolation), docker (KVM cannot work here and Docker is installed) or
-# none. It decides what is checked, installed and built.
+# strongest isolation), docker (KVM cannot work here) or none (nor may Docker be
+# used, or there is no telling how to install it). It decides what is checked,
+# installed and built.
 kvm_module_loaded() {
   grep -qE '^(kvm|kvm_amd|kvm_intel) ' "$SYS/proc/modules" 2>/dev/null
 }
@@ -244,7 +249,7 @@ kvm_possible() {
 }
 
 if   kvm_possible; then RUNTIME=kvm
-elif [ "$DO_DOCKER" = 1 ] && have docker; then RUNTIME=docker
+elif [ "$DO_DOCKER" = 1 ] && { have docker || [ "$PKG" != unknown ]; }; then RUNTIME=docker
 else RUNTIME=none
 fi
 
@@ -265,7 +270,11 @@ docker_state() {
     *) DOCKER_STATE=down; [ -n "$DOCKER_ERR" ] || DOCKER_ERR="no answer within 20 s" ;;
   esac
 }
-docker_works() { [ "$DO_DOCKER" = 1 ] && have docker && { docker_state; [ "$DOCKER_STATE" = ok ]; }; }
+docker_works() {
+  [ "$DO_DOCKER" = 1 ] && have docker || return 1
+  docker_state
+  [ "$DOCKER_STATE" = ok ]
+}
 
 # Is the target user in group $1? By name, so this reads the group database, not
 # the groups this shell happened to start with.
@@ -300,8 +309,16 @@ case "$PKG" in
           VM_PACKAGES=(qemu-kvm qemu-img "$FW_PKG_DNF" xorriso) ;;
   *)      PACKAGES=() VM_PACKAGES=() ;;
 esac
-# agents in Docker need nothing of QEMU
-[ "$RUNTIME" = docker ] || PACKAGES+=(${VM_PACKAGES[@]+"${VM_PACKAGES[@]}"})
+case "$PKG" in
+  pacman) DOCKER_PACKAGES=(docker docker-buildx) ;;
+  dnf)    DOCKER_PACKAGES=(moby-engine) ;;
+  *)      DOCKER_PACKAGES=(docker.io) ;;
+esac
+# Agents in Docker need nothing of QEMU. Docker itself is the root phase's to
+# install only when it was told to (its command, as printed, says so).
+if [ "$RUNTIME" != docker ]; then PACKAGES+=(${VM_PACKAGES[@]+"${VM_PACKAGES[@]}"})
+elif ! have docker && { [ "$DO_ROOT" = 0 ] || [ "$INSTALL_DOCKER" = 1 ]; }; then PACKAGES+=("${DOCKER_PACKAGES[@]}")
+fi
 
 # Only the packages that are NOT installed. Handing the full list to the
 # package manager "upgrades" every one whose repo version moved on — on Arch
@@ -484,8 +501,8 @@ check_cpu_virt() {
       BLOCKED+=("  - Reboot into BIOS/UEFI and enable virtualization (Intel: VT-x. AMD:")
       BLOCKED+=("    'SVM Mode', usually under Advanced > CPU Configuration). Agents then")
       BLOCKED+=("    run in virtual machines, the strongest isolation.")
-      BLOCKED+=("  - Install Docker (https://docs.docker.com/engine/install/), no reboot.")
-      BLOCKED+=("    Agents then run in containers. Then run this again.")
+      BLOCKED+=("  - Install Docker (https://docs.docker.com/engine/install/), no reboot,")
+      BLOCKED+=("    and run this again without --no-docker. Agents then run in containers.")
     fi
   else
     # aarch64: no cpuinfo flag exists to test. KVM needs the CPU to have booted
@@ -494,14 +511,23 @@ check_cpu_virt() {
     # send anyone to a BIOS — a Pi has no such screen.
     bad "no /dev/kvm on $ARCH"
     fix "check the kernel has KVM support and the CPU booted at EL2: dmesg | grep -i kvm"
-    fix "  or install Docker, and run this again: agents then run in containers"
+    fix "  or install Docker (not with --no-docker), and run this again: agents then run in containers"
   fi
 }
 
 # Docker, for this user. Required when it is where agents run; next to KVM it is
 # an extra (lighter boxes), so there it is never a failure.
 check_docker() {
-  [ "$DO_DOCKER" = 1 ] && have docker || return 0
+  [ "$DO_DOCKER" = 1 ] || return 0
+  if ! have docker; then
+    [ "$RUNTIME" = docker ] || return 0
+    bad "Docker is not installed, and agents have nowhere else to run here"
+    fix "the root phase with --install-docker installs it from $DISTRO's packages and starts it,"
+    fix "  and with --docker-group lets $TARGET_USER use it; note that whoever is in that"
+    fix "  group can become root on this machine without a password"
+    MISSING_ROOT+=("docker" "docker-group")
+    return 0
+  fi
   docker_state
   if [ "$DOCKER_STATE" = ok ] && [ "$RUNTIME" = docker ] && in_group docker \
      && ! manager_can docker "$SYS/run/docker.sock"; then
@@ -593,7 +619,9 @@ check_packages() {
   have git                 || missing+=("git")
   have curl                || missing+=("curl")
   have rsync               || missing+=("rsync")
-  if [ "$DO_DOCKER" = 1 ] && have docker && ! have setfacl; then missing+=("setfacl (acl)"); fi
+  if { [ "$RUNTIME" = docker ] || { [ "$DO_DOCKER" = 1 ] && have docker; }; } && ! have setfacl; then
+    missing+=("setfacl (acl)")
+  fi
   if [ "$RUNTIME" != docker ]; then
     have "qemu-system-$ARCH" || missing+=("qemu-system-$ARCH")
     have qemu-img            || missing+=("qemu-img")
@@ -744,9 +772,7 @@ check_disk() {
      && ! ls "$STATE_DIR"/data/vm/base-v*.qcow2 >/dev/null 2>&1; then
     want+=("6000|$STATE_DIR|the VM image")
   fi
-  if [ "$DO_DOCKER" = 1 ] && have docker \
-     && { [ "$RUNTIME" = docker ] || docker_works; } \
-     && ! docker image inspect jav3-guest-turn:latest >/dev/null 2>&1; then
+  if { [ "$RUNTIME" = docker ] || docker_works; } && ! docker image inspect jav3-guest-turn:latest >/dev/null 2>&1; then
     dir="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
     case "$dir" in /*) ;; *) dir=/var/lib/docker ;; esac
     want+=("4000|$dir|the Docker image")
@@ -907,7 +933,10 @@ pacman_install() {
        does not support). Bring the system up to date first, then re-run:
            sudo pacman -Syu"
   fi
-  pacman -S --noconfirm "${need[@]}" || die "pacman could not install: ${need[*]}"
+  pacman -S --noconfirm "${need[@]}" || die "pacman could not install: ${need[*]}. If a download was not found
+       (404), the mirrors have moved on from your package database: bring the
+       system up to date first, then re-run:
+           sudo pacman -Syu"
 }
 
 # Load a module now and persist it for boot, but only when that means
@@ -1033,7 +1062,7 @@ join_group() {
     if have setfacl && setfacl -m "u:$TARGET_USER:rw" "$path" 2>/dev/null; then paths+=("$path"); else opened=0; fi
   done
   if [ ${#paths[@]} -gt 0 ]; then
-    CHANGES+=("$TARGET_USER may use ${paths[*]} until the next boot, without a new login   (revert: setfacl -x u:$TARGET_USER ${paths[*]})")
+    CHANGES+=("$TARGET_USER may use ${paths[*]} until the next boot (or until it is made anew), without a new login   (revert: setfacl -x u:$TARGET_USER ${paths[*]})")
     ok "$TARGET_USER can use it right away, no new login needed"
   fi
   [ "$opened" = 1 ] || OLD_MANAGER+=("$group")
@@ -1050,7 +1079,20 @@ manager_restart_note() {
 }
 
 root_docker() {
-  [ "$DO_DOCKER" = 1 ] && have docker || return 0
+  [ "$DO_DOCKER" = 1 ] || return 0
+  if ! have docker; then
+    [ "$RUNTIME" != docker ] || warn "Docker is not installed: agents cannot run here until it is (--install-docker)"
+    return 0
+  fi
+  if [ "$INSTALL_DOCKER" = 1 ] && ! docker_works; then
+    step "Docker"
+    if systemctl enable --now docker.service; then
+      CHANGES+=("docker.service starts now and at every boot   (revert: systemctl disable --now docker.service)")
+      ok "Docker started"
+    else
+      bad "Docker does not start (why: journalctl -u docker.service -n 50)"; ROOT_FAILED=1
+    fi
+  fi
   getent group docker >/dev/null || return 0          # rootless Docker: no group to join
   if [ "$DOCKER_GROUP" != 1 ] && ! in_group docker; then
     [ "$RUNTIME" = docker ] || return 0               # KVM runs the agents; Docker is an extra
@@ -1117,15 +1159,17 @@ root_phase() {
 
 # The one sudo command, with the flags this run was given.
 root_command() {
-  local flags="" reason dir="<path-to-cntrl-checkout>"
+  local flags="" install="" reason dir="<path-to-cntrl-checkout>"
   if [ -n "$REPO_DIR" ]; then dir="$(printf %q "$REPO_DIR")"; fi
   if [ "$DOCKER_GROUP" = 1 ]; then flags=" --docker-group"; fi
+  if [ "$INSTALL_DOCKER" = 1 ]; then install=" --install-docker"; fi
   for reason in ${MISSING_ROOT[@]+"${MISSING_ROOT[@]}"}; do
+    [ "$reason" != docker ] || install=" --install-docker"
     [ "$reason" != docker-group ] || flags=" --docker-group"
     [ "$reason" != docker-daemon ] || printf 'sudo systemctl enable --now docker.service && '
   done
   printf 'sudo bash %s/scripts/install.sh --root-phase --user %s%s%s' \
-    "$dir" "$TARGET_USER" "$flags" "$(kept_flags)"
+    "$dir" "$TARGET_USER" "$install$flags" "$(kept_flags)"
 }
 
 # -------------------------------------------------------- state migration ----
@@ -1662,12 +1706,15 @@ named_ports() {
 
 # Docker boxes (docs/docker-runtime.md): where agents run on a machine without
 # KVM, and a lighter extra beside it. When Docker works for this user the box
-# image is built and the runtime switched on. Docker itself is never installed
-# from here (no package manager: see Gitea).
+# image is built and the runtime switched on. Docker itself is installed only by
+# the root phase, and only when told to (--install-docker).
 docker_step() {
   local setup="$REPO_DIR/.venv/bin/python -m backend.cli docker-setup"
   if [ "$DO_DOCKER" != 1 ]; then ok "Docker skipped (--no-docker)"; return 0; fi
-  have docker || return 0
+  if ! have docker; then
+    [ "$RUNTIME" != docker ] || warn "Docker is not installed: agents have nowhere to run yet"
+    return 0
+  fi
   if [ "$RUNTIME" = docker ]; then step "Docker (agents run in it on this machine)"
   else step "Docker boxes (an extra, lighter than VMs)"; fi
   if ! docker_works; then
@@ -1713,9 +1760,10 @@ gitea_step() {
 # The terminal client for this user, run from this checkout with the server's
 # own venv: an upgrade of the checkout is an upgrade of the client. server.json
 # tells `cntrl server ...` which install it is about.
+CLIENT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/cntrl"      # as the client finds it
 install_client() {
   step "the cntrl client"
-  local bin="${CNTRL_BIN:-$HOME/.local/bin}" json="$HOME/.config/cntrl/server.json" specs name other
+  local bin="${CNTRL_BIN:-$HOME/.local/bin}" json="$CLIENT_DIR/server.json" specs name other
   specs="$(sed -n "s/^TUI_SPECS='\(.*\)'.*/\1/p" clients/cntrl/install.sh)"
   # word-split on purpose: it may hold several specs
   # shellcheck disable=SC2086
@@ -1723,7 +1771,7 @@ install_client() {
     warn "could not install ${specs:-the libraries} for the terminal client — run this again to retry"
     return 0
   fi
-  mkdir -p "$bin" "$HOME/.config/cntrl"
+  mkdir -p "$bin" "$CLIENT_DIR"
   for name in cntrl jav3; do
     [ "$name" = cntrl ] || [ -e "$bin/$name" ] || continue     # the old name only where it is in use
     if [ -e "$bin/$name" ] && ! grep -qE 'cntrl-cli|share/jav3|clients/cntrl/cntrl' "$bin/$name" 2>/dev/null; then
@@ -1775,8 +1823,27 @@ first_run_setup() {
     ok "no login yet: the link at the end of this creates it, in a browser"
     return 0
   fi
-  .venv/bin/python -m backend.cli setup \
-    || warn "setup did not finish: the link at the end of this does the same in a browser"
+  if .venv/bin/python -m backend.cli setup; then JUST_SET_UP=1
+  else warn "setup did not finish: the link at the end of this does the same in a browser"; fi
+}
+JUST_SET_UP=0
+
+# Whoever has just typed a new login here is not asked for it again: the client
+# on this machine is signed in, and the address at the end signs a browser in,
+# once (backend/locallink.py). Never on a later run or without a terminal: a
+# sign-in link does not belong in a log, and a client that is signed in stays so.
+one_time() {   # one_time <url|line> <link options...>
+  local field="$1"
+  shift
+  .venv/bin/python -m backend.cli link "$@" --json 2>/dev/null \
+    | sed -n 's/.*"'"$field"'": *"\([^"]*\)".*/\1/p' || true
+}
+sign_in_client() {
+  [ "$JUST_SET_UP" = 1 ] && [ ! -e "$CLIENT_DIR/credentials.json" ] || return 0
+  local line; line="$(one_time line --address "127.0.0.1:$PORT")"
+  if [ -n "$line" ] && printf '%s\n' "$line" | .venv/bin/python clients/cntrl/cntrl login >/dev/null 2>&1; then
+    ok "cntrl is signed in on this machine"
+  fi
 }
 
 # Where to open the web app: with the one-time setup token while there is no
@@ -1848,7 +1915,9 @@ agents_todo() {
   if [ "$RUNTIME" = none ]; then
     echo "turn on virtualization in the BIOS or install Docker (see above), then run this again"
   elif [ "$RUNTIME" = docker ]; then
-    if ! docker_works; then echo "$TARGET_USER cannot use Docker yet: $(root_command)"
+    if ! docker_works && in_group docker && manager_has_group docker; then
+      echo "log out and in again (this login is older than the docker group), then run this again"
+    elif ! docker_works; then echo "the root step is still owed: $(root_command)"
     elif [ "$DOCKER_READY" != 1 ]; then echo "Docker is not set up for agents, see above; then run this again"
     elif ! service_can docker info --format '{{.ServerVersion}}'; then return 3
     fi
@@ -1865,13 +1934,15 @@ agents_todo() {
 
 # The last thing on the screen: at most five lines.
 finish() {   # finish <1 when the server is up>
-  local todo rc=0 help
+  local todo rc=0 help once="" address; address="$(web_address)"
   todo="$(agents_todo)" || rc=$?
   # 3: this shell can use the runtime, the service cannot (its groups are older)
   [ "$rc" != 3 ] || todo="the service needs one root step (no restart): $(root_command)"
   help="$(path_help)"
   if [ "$1" = 1 ]; then
-    printf '\n%sCNTRL %s is running:%s  %s\n' "$BOLD" "$VERSION" "$OFF" "$(web_address)"
+    [ "$JUST_SET_UP" = 0 ] || once="$(one_time url --browser --address "$address")"
+    printf '\n%sCNTRL %s is running:%s  %s\n' "$BOLD" "$VERSION" "$OFF" \
+      "${once:-$address}${once:+  (signs you in, once; later: $address)}"
   else
     printf '\n%sCNTRL %s is installed but its server is not up%s (why is above)\n' "$RED" "$VERSION" "$OFF"
   fi
@@ -1995,7 +2066,7 @@ fi
 if [ ${#MISSING_ROOT[@]} -gt 0 ]; then
   # What the root phase will do here, in the order it does it, and the command.
   # (With no checkout, as over --target, the command names a placeholder.)
-  NEED_PKGS="$(missing_pkgs | tr '\n' ' ')"
+  NEED_PKGS="$(missing_pkgs | tr '\n' ' ')"; NEED_PKGS="${NEED_PKGS% }"
   has_reason() { case " ${MISSING_ROOT[*]} " in *" $1 "*) return 0 ;; esac; return 1; }
   printf '\n%sOne step needs root:%s\n' "$BOLD" "$OFF"
   [ -z "$NEED_PKGS" ] || printf '  - installs only the missing packages: %s\n' "$NEED_PKGS"
@@ -2003,6 +2074,10 @@ if [ ${#MISSING_ROOT[@]} -gt 0 ]; then
     printf '  - loads kvm + vhost_vsock (kept for the next boot only once they load)\n'
   fi
   if [ "$RUNTIME" != docker ] && ! in_group kvm; then printf '  - adds %s to the kvm group\n' "$TARGET_USER"; fi
+  if has_reason docker; then
+    printf '  - starts Docker, now and at every boot (--install-docker, which also installs it):\n'
+    printf '    without KVM, agents have nowhere else to run\n'
+  fi
   if has_reason docker-daemon; then printf '  - starts Docker, now and at every boot\n'; fi
   if has_reason docker-login; then printf '  - lets %s use Docker without a new login\n' "$TARGET_USER"; fi
   if has_reason docker-group; then
@@ -2027,6 +2102,7 @@ if [ ${#MISSING_ROOT[@]} -gt 0 ]; then
       printf '    sudo modprobe vhost_vsock && echo vhost_vsock | sudo tee /etc/modules-load.d/vhost_vsock.conf\n'
       printf '    sudo usermod -aG kvm %s\n' "$TARGET_USER"
     fi
+    if has_reason docker; then printf '    sudo systemctl enable --now docker.service\n'; fi
     if has_reason docker-group; then printf '    sudo usermod -aG docker %s\n' "$TARGET_USER"; fi
     printf '    sudo loginctl enable-linger %s\n' "$TARGET_USER"
   fi
@@ -2096,5 +2172,6 @@ user_phase
 # than one that is not.
 up=1
 verify || up=0
+[ "$up" = 0 ] || sign_in_client
 finish "$up"
 [ "$up" = 1 ]
