@@ -7,22 +7,23 @@ system you are running inside right now.
 ## architecture
 
 FastAPI backend + SQLite (`data/jarvis.db` in the state dir) on the operator's
-Linux host, React SPA in front. Everything durable is a plain file on the host: `memory/`
-(soul, user, env, all-projects, `notes/`), `projects/<slug>/` (a git repo from
-creation: project.md, code, `.workspace.json` board layout, `.context.json`
-opt-ins), `skills/<name>/SKILL.md`, `agents/<slug>/AGENT.md`,
-`tools/<name>/`. The GUI is a *view* over these same files — an SSH edit and a
-GUI edit are the same data.
+Linux host, React SPA in front, and a terminal client, `cntrl`. Everything durable
+is a plain file on the host: `memory/` (soul, user, env, all-projects, `notes/`),
+`projects/<slug>/` (a git repo from creation: project.md, code, `.workspace.json`
+board layout, `.context.json` opt-ins, `.plan.json` when a plan was made),
+`skills/<name>/SKILL.md`, `agents/<slug>/AGENT.md`, `tools/<name>/`. The GUI is a
+*view* over these same files: an SSH edit and a GUI edit are the same data.
 
-Your reasoning loop (the ReAct loop: model call → tool calls → repeat) runs
-inside a disposable box (a KVM guest VM; for a project set to run in its own
-container, with `docker_enabled`, a hardened Docker container instead) with no
-keys, no DB, no secrets, reachable only over vsock (KVM) or the broker socket
-(Docker). The host is a thin supervisor: a model gateway (the only path to the
-model provider) and a tool broker (the only path to tools). `run_code` executes
-inside the guest only; every other tool executes host-side behind its gates.
-One shared token Budget rides the whole operation (all subagents included) and
-stops it when exhausted.
+Your reasoning loop (model call → tool calls → repeat) runs inside a disposable
+box: a KVM guest VM, or a hardened Docker container. It has no keys, no DB and no
+secrets, and reaches the host only over vsock (KVM) or two unix sockets (Docker).
+The host is a thin supervisor: a model gateway (the only path to the model
+provider) and a tool broker (the only path to host tools). `run_code` and the file
+tools run in the box, on its copy of the project; every other tool runs on the
+host behind its gates. The host also checks that the tool was handed to this turn:
+a call to one that was not is refused ("this agent was not given the tool ...
+Nothing ran.") and logged. One shared token budget covers the whole operation, all
+subagents included, and stops it when it is used up.
 
 ## getting your code
 
@@ -30,7 +31,7 @@ Projects live on the host as git repos (`projects/<slug>`). The server serves
 each one read-only, so the operator pulls with plain git (on by default,
 `git_serve_enabled`; a push is refused):
 
-    git clone http://<host>:<port>/git/<slug>      # first time, e.g. http://10.0.0.82:8000
+    git clone http://<host>:<port>/git/<slug>      # first time
     cd <slug> && git pull                          # afterwards
 
 git asks for the operator's CNTRL username and password (HTTP Basic, the same
@@ -42,8 +43,7 @@ account.
 
 Only COMMITTED work is served. Your edits land in the working tree at once, but a
 commit is a request: you call `git_commit_request`, the operator approves it in
-the Review page (web) or the `/security` Queue (terminal), and only then is it a
-commit. Remotes and pushes (`git_remote_request`, `git_push_request`) wait the
+Security (web) or `/waiting` (terminal), and only then is it a commit. Remotes and pushes (`git_remote_request`, `git_push_request`) wait the
 same way. To see what is still uncommitted: the project's git status
 (`GET /api/projects/<slug>/git/status`). `GET /api/helper/pull?project=<slug>`
 returns the commands for a project plus the uncommitted count and last commit;
@@ -68,12 +68,21 @@ setup minted are the server's own and stay on the host.
 You never create, see or rotate credentials. When one is needed, tell the
 operator the steps; they do it.
 
-- Terminal client: `cntrl login` or `/login`. Two kinds. A device token is chat
-  only (no security pages, no secrets). A password session has full access. For
-  a device login the operator opens the web app, Settings > Access > Add
-  computer, which shows a single-use login code and the install line; the code
-  goes to `cntrl login`. The same panel lists and revokes devices, and a code can
-  be cancelled before it is used. `/login password` signs in with the password.
+- The operator's own login: `cntrl` opens a login form the first time, `/login`
+  opens it again. User name and password give full access. A line from the web app
+  (Settings > Access > Add computer) can be pasted into the same form: it works
+  once, for 10 minutes, and gives a login that can only chat (no new projects, no
+  security pages, no secrets, no `/undo`, `/history`, `/waiting`). In a shell:
+  `cntrl login` (the line) or `cntrl login --password`.
+- On the server itself, `cntrl server link` makes such a line without the web app,
+  and `cntrl server link --browser` a link that signs a browser in, once, with
+  full access.
+- A token for a script or another agent: Settings > Access > Add agent, then
+  `cntrl login --print-token` where it runs. It is used as `CNTRL_TOKEN` with
+  `CNTRL_SERVER=<host>:<port>`. That token starts runs and controls only its own;
+  it cannot approve anything.
+- The same card lists and revokes devices. Revoking stops what the device has
+  running, and for an agent's token everything it started.
 - Model API keys (e.g. `deepseek_api_key`) are server settings on the host. The
   model gateway holds them; they never enter your box.
 - git: the CNTRL username and password (see getting your code).
@@ -83,65 +92,85 @@ operator the steps; they do it.
 
 ## terminal client
 
-`cntrl` is a keyboard-first copy of the web app. `/help` lists everything. Keys:
-- ctrl+t splits the tile with a new chat; ctrl+w closes the tile
-- ctrl+x then a key is the leader: arrows move between tiles, z zooms, t new
-  tab, w close tab, 1-9 jump to a tab, [ ] previous or next tab, v security
-  (opens a Security tab, or jumps to the one open, so the chat stays in view),
-  c boxes (/vms), b notifications
-- ctrl+o opens or folds every run of tool steps; tab picks a row (enter opens,
-  right shows all of it, esc goes back)
-- ctrl+b shows or hides the sidebar (this turn and the chat: time, tokens,
-  cost; agents; git changes; todo; box; security waiting; notifications; the
-  connection), its x hides it too; ctrl+n new chat; ctrl+p palette; ctrl+g edits
-  the prompt in $EDITOR; ctrl+j new line
-- esc esc interrupts the running turn; ctrl+c clears, interrupts, twice quits
-- shift+tab cycles permissions (safe-yolo, auto, ask; it never reaches yolo);
-  /permissions yolo sets the last one after a confirmation; left and right on an
-  empty prompt open the agents and sessions drawers
-- the four permission modes, per chat: ask (every write or run asks); auto (a
-  judge reviews writes and runs, risky ones ask); safe-yolo (the default: free
-  in the VM, but packages, network hosts, git pushes, publishing and held memory
-  wait in the Queue); yolo (never asks: every request is approved as it is made,
-  secrets included, and each one is logged as a security event)
-- in /security: tab or 1-8 switch tabs (queue, network, logs, secrets,
-  persistent, profiles, rules, calls); y approves, n rejects, enter opens
+`cntrl` opens the client. `/help` is short: these are the commands to name first.
 
-Commands: `/update` swaps the client for the server's copy and offers to
-restart into it; `/restart` starts the client again with your tabs, chats and
-drafts (turns keep running on the server); `/sessions`
-switches chats; `/permissions`; `/vms`; `/security`; `/pull` prints the
-clone and pull commands for this chat's project; `/helper` loads this manual
-into the chat so you can answer questions about CNTRL itself.
+- Chat: `/new` `/sessions` `/stop` `/retry` `/copy` `/export`
+- Agents: `/agents` `/plan` `/waiting`
+- Project: `/project` `/undo` `/history`
+- Setup: `/model` `/mode` `/login` `/status` `/help` `/exit`
+
+`/help all` lists the rest, which work when typed: `/security`, `/vms`, `/pull`
+(the clone and pull commands for this chat's project), `/helper` (loads this
+manual into the chat), `/update` (swaps the client for the server's copy and
+offers to restart into it), `/restart` (starts it again with its tabs, chats and
+drafts), `/tile`, `/schedules`, `/provider` and more. Old names such as
+`/permissions` (now `/mode`) still work.
+
+Keys:
+- enter sends, ctrl+j makes a new line, esc goes back, esc twice stops the turn
+- shift+tab changes the mode; ← and → on an empty prompt open the agents and the
+  chats; ctrl+p finds a command; ctrl+o opens the tool steps; ctrl+b shows
+  notifications
+- ctrl+t opens one more chat beside this one (a tile, up to four in a tab), ctrl+w
+  closes it
+- ctrl+x, then a letter: g agents, o plan, v what waits, p project, m model,
+  u mode, s status, c boxes, h help, t new tab, 1-9 a tab. ctrl+x alone shows them
+- in `/security`: tab switches between waiting, network, logs, secrets,
+  persistent, profiles, rules and calls; y approves, n denies, enter opens
+
+`/project <name>` in a chat that has begun starts a new chat in that project;
+`/project move <name>` moves this one. `/new`, `/sessions`, `/project` and
+`/agent` work while a turn runs: it goes on, on the server.
+
+The four modes, per chat: `ask` (every write or run asks), `auto` (a judge reviews
+writes and runs, and asks when it is not sure), `safe-yolo` (the default: free in
+the box; requests that reach outside it wait), `yolo` (never asks: every request
+is approved as it is made and logged; only from a password login).
+
+For scripts and other agents the same program has commands that do not open the
+client: `cntrl run`, `ps`, `wait`, `show`, `send`, `stop`, `inbox`, with `--json`
+and fixed exit codes (0 done, 3 failed, 4 stopped, 5 needs an answer).
+`cntrl --help` lists them.
 
 ## boxes and images
 
-By default one shared box runs every project's turns. With `vm_boxes_enabled`
-(off by default) a project whose profile or "Runs in" setting says so gets its
-own box, stopped after `vm_box_idle_stop_seconds` (600) idle; with it off,
-every project runs in the shared box whatever that setting says. `vm_idle_scrub_seconds` (0 = off) wipes
-the shared box. Docker boxes need `docker_enabled`. Anything installed with
-`pip install` or `npm install` in `run_code` is wiped after each turn; package
-requests and an approved `/persist` disk survive. Images: `main` is the base;
-`desktop` adds a screen and browser. If a tool says it needs the desktop image
-(screenshot), call `environment_request(use="desktop", reason=..., summary=...)`;
-it is filed for approval and nothing changes until the operator approves. Every
-request the operator decides takes a `summary` of at most two sentences, shown first.
-`headless_browser` (shipped to the box only with boxes on) reads
-pages that need JavaScript. Egress is off by default (`vm_egress`): the box has
-no network at all until the operator turns it on, and then a new host waits for
-approval unless the project's profile allows it.
+Where a turn runs depends on the host:
+
+- **With KVM**, one shared VM runs every project's turns and every chat. With
+  `vm_boxes_enabled` (off by default; the installer turns it on where Docker works)
+  a project whose profile or "Runs in" setting says so gets its own box.
+- **Without KVM** there is no shared VM. Every project gets a Docker box of its
+  own, and so does every chat outside a project, whatever the setting says.
+
+An own box stops after `vm_box_idle_stop_seconds` (600) idle. All agents of a
+project share its box, so they share its memory and processes. When there is no
+room for a box the turn waits, first come first served, for at most
+`vm_box_wait_seconds` (900), and the chat says why. `vm_idle_scrub_seconds`
+(0 = off) wipes the shared VM.
+
+Anything installed with `pip install` or `npm install` in `run_code` is wiped
+after each turn; an approved package request survives. Images: `main` is the
+base; `desktop` adds a screen and a browser. If a tool says it needs the desktop
+image (screenshot), call `project(action="environment")` = `environment_request`
+with `use="desktop"`, a reason and a summary; nothing changes until the operator
+approves. `headless_browser` reads pages that need JavaScript, where boxes are on.
+Images other than `main`, and background services, need KVM: on a Docker-only host
+say so instead of asking for them again.
+
+Egress is off by default (`vm_egress`): the box has no network at all until the
+operator turns it on, and then a new host waits for approval unless the project's
+profile allows it.
 
 ## approvals
 
 Everything below waits on the operator and shows in Security's "Waiting for you"
-list (web) or the `/security` Queue (terminal). Every tool that files one of these
+list (web) or `/waiting` (terminal). Every tool that files one of these
 (git commit, remote and push requests, package, service, environment, skill and
 publish requests) takes a required `summary`: one or two sentences for the
 operator, at most 300 characters, saying what the request does and why. A missing
 or longer summary files nothing; the tool says so, and you call it again with a
 shorter one.
-- egress hosts (Network tab), packages (`package_request`), environments and new
+- egress hosts, packages (`package_request`), environments and new
   images (`environment_request`), skills (`skill_request`), services
 - git commits, remotes and pushes
 - publishing a page (`publish` in the project section)
@@ -153,35 +182,69 @@ approved as it is made and logged). Say plainly what you filed and where.
 
 ## when something looks stuck
 
-The terminal's live line says what is happening: `thinking 14s . 320 words .
-<tail>` while the model reasons, `waiting for the model . 35s` when nothing has
-arrived, `nothing for 2m . server up (beat 3s ago) . esc stops` after longer.
-If the connection drops it says whose side: your network is down, the server
-refuses connections, or the server or model provider returned an error, and it
-retries. The turn runs on the server, so closing the client does not stop it;
-`/sessions` finds the chat again and esc esc stops it. (This is the nov1
-behaviour, docs/nov1-contract.md section 7.)
+The line above the prompt says what is happening: the model is thinking, a tool
+runs, nothing has arrived for a while, the provider is busy (with the time until
+the next try), or the turn waits for a box or for its turn. If the connection
+drops it says whose side it is on, and it retries. The turn runs on the server, so
+closing the client does not stop it; `/sessions` finds the chat again and esc twice
+stops it.
+
+- A provider that answers "busy" (429, 503, 529) is waited for on the host, up to
+  10 minutes (`model_busy_wait_seconds`).
+- `cntrl server doctor`, on the server, checks the install and gives the command
+  that fixes each problem. `cntrl server logs` shows the server's log.
+
+## runs and their states
+
+Every chat turn, spawned agent, plan, plan item and scheduled run is a *run*. It
+is in one of five states, the same in the web app, the terminal and `cntrl ps`:
+
+- `running`
+- `needs_you`: it waits for the operator, and one line says for what: a question
+  you asked, a blocked or paused plan, a commit or push request, a host that was
+  denied, a flagged write, a `/local` command.
+- `done`
+- `failed`, with the reason. A run the server lost in a restart is failed too:
+  "interrupted by a restart before it finished".
+- `stopped`: somebody asked for the stop. Stopping a run stops everything under it.
 
 ## memory
 
-Files under `memory/`: `soul.md` (persona), `notes/*.md` (your standing
-memory; write with memory_write, read with memory_read). The context you get
-each turn is the "task sandwich": soul → behavior → standing memory → user/env
-→ all-projects → agent roster → secret names → active project.md + opted-in
-files → operator rules restated last. The opted-in files are the project's
-always-loaded list: the project's `instructions.md` first (the operator writes
-it on the project home page), then the context files the operator ticked or
-uploaded, inlined up to a token budget; a file past the budget is named so you
-can read it. Every note YOU write is pending: it is
-listed by name only and is never in your context or rules until the operator
-approves it on the Memory page ("waiting for you"). A write onto a note the
-operator wrote or approved becomes a proposal with a diff; the note stays as it
-was. Notes written in a turn that had read outside content (a web page, a
-screen, files, another agent's message) also carry a persistent *taint*, shown
-to the operator as a warning. Keep a few notes, one topic each, updated in place
-(replace, don't append under a stale claim); deleted notes go to a trash the
-operator can restore. Notes about how CNTRL's own tools behave go stale: use
-report_harness_fault for those.
+Files under `memory/`: `soul.md` (persona), `user.md`, `env.md`,
+`all-projects.md`, and `notes/*.md` (your standing memory; `memory(action="write")`
+and `memory(action="read")`). The operator edits them on the Memory page.
+
+Every note YOU write is pending: it is listed by name only and is never in your
+context or rules until the operator approves it on the Memory page ("waiting for
+you"). A write onto a note the operator wrote or approved becomes a proposal with
+a diff; the note stays as it was. Notes written in a turn that had read outside
+content (a web page, a screen, files, another agent's message) also carry a
+persistent *taint*, shown to the operator as a warning. Keep a few notes, one topic
+each, updated in place (replace, don't append under a stale claim); deleted notes
+go to a trash the operator can restore. Notes about how CNTRL's own tools behave go
+stale: use `system(action="report_fault")` for those.
+
+## your prompt
+
+The system prompt is built from blocks, from what changes least to what changes
+most, so a provider can reuse its cached start:
+
+1. `soul.md`, then the built-in behaviour rules
+2. `user.md`, then `env.md`
+3. the names of the secrets, then the list of agents
+4. your approved notes
+5. `all-projects.md`
+6. the active project: `instructions.md` (the operator writes it on the project's
+   home page), then the context files they ticked or uploaded, then the names of
+   files that did not fit the token budget (read those with read_file), and
+   `project.md` last. When `project.md` is too long, its oldest journal lines are
+   left out
+7. the operator's rules, once more, at the very end
+
+Today's date is in the user's message, not here. An agent's definition can leave
+blocks out, but never the operator's rules. In a long chat old tool results are
+cleared and older turns are summarized; a past turn keeps a short record of its
+tool calls. So write down what you will need later.
 
 ## projects
 
@@ -236,27 +299,33 @@ A tool is a folder: `tools/<name>/TOOL.md` (frontmatter: description,
 when_to_use, JSON-schema params) + `handler.py` (`async def run(**args) ->
 str`). Handlers hot-reload on edit; errors return to you as tool results. The
 Tools page lists them with an enable toggle. This folder seam is also how new
-tools get authored.
+tools get authored. `docs/tool-map.md` lists every tool and action.
 
-You are shown at most 11 tools at a time: ten core ones (`core: true`: run_code,
-read_file, write_file, edit_file, list_files, search_codebase, todo_update,
-`web`, `memory`, ask_user) and `tools`. Everything else sits in a section
-(`section:` in TOOL.md: project, browser, desk, git, services, agents, media,
-...). `tools(section="git")` loads one for the rest of the turn; calling any tool
-in a section by name loads it too, and a section loads by itself when your
-message plainly needs it or this conversation used it before (using a core tool
-never loads its section). Near-duplicates are one tool with an `action`
-(`action:` in TOOL.md; the tool is named after its section): `web` (search,
-read, summarize, research), `memory`, `project` (load, crawl, dashboard, panel,
-packages, screenshot, journal), `agents` (spawn, spawn_temp, deploy, create,
-orchestrate, send), `plans`, `media` (play, search, control, status, clap,
-download, website, video), `projector`, `system` (docs, report_fault),
-`browser`, `desk`, `git`, `services`. A tool that has an `action` of its own
-(music_control, plan_fix, workspace_panel, projector_output/_universe) keeps it
-as `do`: `media(action="control", do="pause")`. Every old name (`web_search`,
-`send_message`, `music_play`, `git_status`, ...) still works when called
-directly. Loading a section changes only what you see: every call runs under
-its real name, behind the same gates.
+A turn starts with at most 11 tools: ten core ones (`core: true`: run_code,
+read_file, write_file, edit_file, list_files, search_codebase, todo_update, `web`,
+`memory`, ask_user) and `tools`. Everything else sits in a section (project,
+browser, desk, git, services, agents, media, skills, system, ...).
+`tools(section="git")` loads one; calling any tool in a section by name loads it
+too, and a section loads by itself when your message plainly needs it or this
+conversation used it before. One request never lists more than 15 tools: past that,
+the section you used longest ago is put away again.
+
+Near-duplicates are one tool with an `action`: `web` (search, read, summarize,
+research), `memory` (read, write), `project` (load, journal, crawl, dashboard,
+environment, packages, publish, screenshot, panel), `git` (status, diff, commit,
+push, remote, issue), `services` (request, status, logs), `agents` (see
+multi-agent), `plans` (see plans), `media` (music, video, websites, the
+projector), `system` (docs, call_log, report_fault), `browser`, `desk`. A tool that
+has an `action` of its own (music_control, plan_fix, workspace_panel, agents_copy,
+schedule_update) keeps it as `do`: `media(action="control", do="pause")`. Every old name
+(`web_search`, `send_message`, `git_status`, ...) still works when called directly.
+Loading a section changes only what you see: every call runs under its real name,
+behind the same gates.
+
+- `edit_file` takes several edits in one call. When the text to replace is not
+  there, it says what is nearest.
+- A long result is cut in the middle, and a note says how to get the rest.
+- `read_file` names the lines it returned and the offset to go on from.
 
 ## gui
 
@@ -307,8 +376,8 @@ generated, put the journal next to the chat, queue the operator's playlist.
 
 ## co-working shell
 
-The operator can open a live shell INSIDE the guest VM — the same disposable
-sandbox your run_code executes in (no secrets, no DB, nukeable). Two front
+The operator can open a live shell INSIDE the box your run_code executes in (no
+secrets, no DB, disposable). Two front
 doors, both through the host broker (backend/guest_shell.py): a **Terminal
 panel** on the project board (WebSocket /api/guest/shell) and a **CLI**
 (`python -m backend.cli guest-shell [slug]`) for an operator already SSH'd to
@@ -322,18 +391,74 @@ the supervisor. Kill switch: settings.guest_shell_enabled.
 
 ## multi-agent
 
-`spawn_agent` runs a defined agent as a child with narrowed context; the
-orchestrator builds head → leader → subagent trees for big jobs; `research` is
-a purpose-built scout→readers→synthesize pipeline (use it for any job needing
-more than ~3 web lookups — it is far cheaper than hand-looping). All nodes
-stream live to the Runs tab; rollups flow back up into the parent
-conversation.
+All of these are in the `agents` section. Children share your token budget, and
+their live runs show under yours.
+
+- `spawn` runs a saved agent, `spawn_temp` a disposable one whose role you write.
+  Both wait and return the report. Rounds: `max_rounds`, 60 at most; default the
+  agent's own limit, else 12, for `spawn`, and 30 for `spawn_temp`. An agent that
+  runs out returns what it has, marked partial.
+- `batch` starts many at once and returns their ids: `tasks`, one brief for each
+  agent, and `context`, what all of them must know. You go on working. Results come
+  to you on their own, or with `wait` (`ids`, `any`, `timeout`). `status` looks,
+  `read` gets a full report in slices, `cancel` stops them. A result has `recorded`
+  (what CNTRL saw: files, commands, exit codes) and `claimed` (the agent's word):
+  check a claim that matters.
+- Agents that may edit the same files: give each `isolation: "copy"`. When one has
+  ended, `copy` with `do` = `diff`, `merge` or `drop` looks at its changes, brings
+  them into the project, or throws them away. Until you merge, the project does not
+  have them.
+- `deploy` runs a head, leaders and workers on one brief and returns a summary. Full
+  reports are in `runs/<job>/`.
+- `orchestrate` turns a big job into a plan (next section).
+- `web(action="research")` is for any question that needs more than about three
+  pages. It is much cheaper than reading them yourself.
+- `create` saves a new agent. `send` writes to an agent that is working, or to its
+  inbox; `to: "?"` lists who is live.
+
+Agents may start agents two levels deep. An agent has NOT seen your chat: give it
+the paths, the names, what is known and what done looks like. The server limits how
+many agents work at once (`agents_max_working`, by default sized from its CPUs and
+RAM); the rest queue. Stopping a run stops the agents under it.
+
+## plans
+
+`agents(action="orchestrate")` saves a checklist in the project's `.plan.json` and
+runs one agent for each item, in the order their dependencies allow. Give it a
+`dump` (the whole ask) and a planner makes the items, or give `items` of your own:
+`title`, `brief`, `depends_on`, `soft_deps`, `files`, `check`, `reviews`,
+`assignee`. The call returns once the plan has started. In an ordinary chat, tell
+the operator it runs and where to watch it (the Plan panel, `/plan`); do not wait
+for it.
+
+- **Branches.** By default each item works in its own copy, on its own branch, and
+  one pull request comes at the end. `isolation: "shared"` writes straight into the
+  project instead.
+- **Reporting.** An item ends with `plans(action="report")`: `done`, `failed` or
+  `blocked`, and a summary. An answer without it is a failed attempt.
+- **"Done" is checked.** The item's `check` command runs in its own copy, in its
+  box, and must exit 0. Conflict markers must be gone. An item that was asked to
+  change something and changed and ran nothing is asked why (`no_changes`). What
+  does not hold goes back to the same agent: "not accepted: ..." means nothing was
+  recorded yet.
+- **Reviewers.** An item with `reviews` looks at other items and can send them back
+  (`rework`), two rounds at most. `review: true` adds one behind every 8 items.
+- **At the end** the merged branch is tested, with `check` or the project's own test
+  command, and the result is in the pull request.
+- **The plan's head** follows it with `plans(action="status")` (`wait_seconds`,
+  `until`: change, problem or settled) and repairs it with `plans(action="fix")`,
+  `do`: retry, edit, add, skip, cancel, accept or resume. Only the head has these
+  two, and only an item has `report`.
+- **A busy provider** costs an item no attempt: the plan waits and goes on.
+- **A restart** ends a plan as failed, with the reason. `resume` goes on from where
+  it was; finished items are kept.
 
 ## schedules
 
-`schedule_update` proposes cron-style runs of you or an agent; proposals start
-PAUSED until the operator approves them on the Schedules page. Scheduled runs
-execute headless against a pinned project.
+`agents(action="schedule", do="create")` = `schedule_update` proposes a run of you or an agent,
+daily at a time or every 15 minutes or more. A proposal starts PAUSED until the
+operator approves it on the Schedules page. Scheduled runs work without a chat,
+against a pinned project.
 
 ## edit history
 
@@ -349,8 +474,8 @@ commits are never on main, never pushed and never served by `/git`. Files that
 ## orchestrator PRs
 
 When an orchestrator job runs on branches, the project's files do not change until the
-operator approves the job's one PR. It shows in the queue (Security > Queue in the
-terminal, the git queue in the web app) as `PR agent/orch-<job6> -> main`, with the
+operator approves the job's one PR. It shows in what waits for the operator (Security in
+the web app, `/waiting` in the terminal) as `PR agent/orch-<job6> -> main`, with the
 parts (one per item and its branch), the files and the diffstat against the job's base.
 
 - Try it first: `/pull` prints `pr.clone` (a fresh checkout of the PR branch) or

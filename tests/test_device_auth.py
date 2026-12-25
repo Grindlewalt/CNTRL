@@ -203,7 +203,7 @@ async def test_scope_is_chosen_at_login_and_fixed(clients):
 
 
 async def test_a_code_made_for_an_agent_gives_only_an_agent_token(clients):
-    """Settings → Devices → Add agent. The code decides, whatever the client asks
+    """Settings > Access > Add agent. The code decides, whatever the client asks
     for: `cntrl login` always asks for cli."""
     op, dev = clients
 

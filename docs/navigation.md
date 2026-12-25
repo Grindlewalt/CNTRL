@@ -7,10 +7,10 @@ in `SECURITY-RESIDUAL-RISK.md` (#15, #18-#21); the wire-level contract is
 
 ## Pairing a computer
 
-1. In CNTRL: **Settings → Add computer**, copy the line it shows.
+1. In CNTRL: **Settings > Access > Add computer**. Copy the line it shows. It works once, for 10 minutes.
 2. On that computer: `cntrl-desk login`, paste it, then `cntrl-desk run` (or
    `cntrl-desk install` to keep it running as a user service).
-3. In **Settings → Computer use**, switch on what this computer may do:
+3. In **Settings > Access > Computer use**, switch on what this computer may do:
    **screen** (screenshots), **input** (clicks, keys, typing, opening apps) and
    **shell** (off, ask, or trusted).
 
@@ -61,9 +61,9 @@ willing to show your screen to, or leave grounding unset and rely on ids.
 returns that part enlarged, up to 3x its native pixels, with its own ids and
 coordinates. Use it for small icons and dense toolbars.
 
-## Finding a grounding model: Settings → Grounding
+## Finding a grounding model
 
-**Find grounding model** asks every enabled image-capable model (turn models on
+In **Settings > Access**, on the Grounding card, **Find grounding model** asks every enabled image-capable model (turn models on
 under API providers) to point at targets on 24 labelled screens that the server
 draws itself; your own screens are never sent for testing. The table columns:
 
@@ -81,7 +81,7 @@ row; the selector pins a specific model instead (or set `CNTRL_GROUNDING_MODEL`)
 ## The browser extension
 
 Install and pairing steps are in `clients/jav3-browser/README.md`. Then grant it
-per project under **Settings → Browser use**: **Read**, and **Act** to click and
+per project under **Settings > Access > Browser use**: **Read**, and **Act** to click and
 type. It works only in its own window, asks you before it first uses each site,
 and shows a notification with **Cancel** for each action. The agent can click by
 element id, or by x, y on a `browser_screenshot_tab` image (also inside an

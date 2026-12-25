@@ -4,13 +4,15 @@ What the architecture is, what it actually buys, and — the point of this
 document — what it does **not** cover. Written to be read by someone deciding
 whether to trust the agent with a new capability. Last updated 2026-07-19,
 covering the monitored-egress build (Layers 1–6; deploy separation / Layer 7 is
-out of scope), amended 2026-07-20 for the **staging-quarantine removal** (operator decision: writes land live; git is the review/undo surface), and 2026-09-23 for the **removal of Computer Use and Cloudflare Access** (operator decision: LAN-first; see #12). Amended 2026-09-24 for **computer use rebuilt as `jav3-desk`** (see #15) and 2026-09-29 for **navigation** (element ids, description-based clicking, grounding; see #15, #18-#21). **This supersedes the netless posture** — the guest now has a
+out of scope), amended 2026-07-20 for the **staging-quarantine removal** (operator decision: writes land live; git is the review/undo surface), and 2026-09-23 for the **removal of Computer Use and Cloudflare Access** (operator decision: LAN-first; see #12). Amended 2026-09-24 for **computer use rebuilt as `jav3-desk`** (see #15) and 2026-09-29 for **navigation** (element ids, description-based clicking, grounding; see #15, #18-#21). Amended 2026-12-24 for **agent tokens, the host's check of each tool call, servers
+that run agents only in Docker, stored model reasoning, plan checks and batches of agents** (#25-#30). **This supersedes the netless posture** — the guest now has a
 real, monitored internet path, a deliberate trade of maximal containment for
 watchability and genuine developer autonomy.
 
 ## The model in one paragraph
 
-The agent's entire reasoning loop runs inside a disposable KVM guest that has
+The agent's entire reasoning loop runs inside a disposable KVM guest (or, on a
+server without KVM, a Docker container: weaker, see #27) that has
 **no API key, no database, and no secrets**. When `vm_egress` is on, the guest
 gets a tap NIC, but its **only route off-box is a host egress proxy**: nftables
 drops the whole LAN (RFC1918 + the operator's own servers), forces DNS through a
@@ -150,7 +152,8 @@ a watched, policy-gated, cuttable pipe to the internet.
 9. **Host kernel / QEMU escape.** Unchanged and ultimate: a hypervisor 0-day
    defeats everything above. Mitigation is the minimal device profile (vsock +
    one virtio NIC), no passthrough, and the monthly patched golden image — not
-   something the app can guarantee.
+   something the app can guarantee. In a Docker box there is no hypervisor in
+   between at all: see #27.
 
 10. **Resource / availability.** rlimits + timeouts + the single shared guest mean
     a deliberately heavy `run_code` degrades concurrent turns. An availability
@@ -212,16 +215,22 @@ a watched, policy-gated, cuttable pipe to the internet.
     - **The CLI and its installer are served by the server itself** over the
       same transport (`curl <server>/cli/install.sh | sh`), and the server
       bootstrap is `curl | sh` from a git host with an unpinned default
-      branch. Whoever controls the path controls what runs. Python
-      requirements are unhashed and loosely pinned (npm uses `npm ci` once a
-      lockfile exists).
+      branch. Whoever controls the path controls what runs. The installer
+      installs the Python library versions the tests ran with
+      (`tests/constraints.txt`), as ready-made wheels, but without hashes; npm
+      uses `npm ci` with the lockfile. A private Node or Python is a pinned
+      build whose sha256 is in `scripts/install.sh`.
     - **Single process is a requirement, not an option.** Login codes, the
       miss throttle, live turns and the event bus are in memory; the unit
       pins `--workers 1` and the app refuses `WEB_CONCURRENCY` > 1.
-    - **Device tokens are operator-equivalent on the chat surface.** A token
-      can list, read and delete every conversation and drive every chat
-      tool; the control plane (secrets, VM, egress, backups, devices) stays
-      cookie-only. Conversations a device opens carry its `device_id`.
+    - **`cli` tokens (Add computer) are operator-equivalent on the chat
+      surface.** One can list, read and delete every conversation, drive every
+      chat tool, answer permission asks, and stop ANY run by its id, whoever
+      started it (`POST /api/chat/{id}/stop`: chats, agent runs, plans, plan
+      items). Only "stop all" is limited to the turns it started. It cannot set
+      `yolo`. The control plane (secrets, VM, egress, backups, devices) stays
+      cookie-only. Conversations a device opens carry its `device_id`. The
+      narrower token for programs is #25.
     - **Backups carry the user table.** The DB snapshot uploaded to the
       rclone remote includes the bcrypt password hashes in the clear; the
       secrets toggle encrypts only env / secrets.json / the JWT secret. A
@@ -805,6 +814,109 @@ a watched, policy-gated, cuttable pipe to the internet.
     - **The counts are RFB messages, not clicks.** Every mouse move is a
       pointer message, so the number says "was used", not how much.
 
+25. **Tokens for other agents: the `agent` scope (2026-12-24).** Settings >
+    Access > Add agent mints a code that can only ever become an `agent` token,
+    whatever the client asks for. It is for a script or another AI agent that
+    drives CNTRL (`cntrl run` and the commands beside it). What holds
+    (`backend/auth.py` `require_own_run`, `backend/chat.py`): it may message,
+    resume, stop, delete or change only runs it started and the runs under them;
+    it may answer a plain question of its own runs and never a permission ask
+    (403); it may make a run ask more, never less, and never `yolo`; "stop all"
+    stops its own runs. Revoking it first revokes, then stops everything it
+    started. The control plane is closed to it, as to a `cli` token. What
+    deliberately remains:
+    - **It reads everything in chat.** It can list, search and read every
+      conversation, not only its own. Do not give one to an agent you would not
+      show your chats to.
+    - **It can start work in any project, in `safe-yolo`.** File writes land in
+      the project at once. Git, network hosts and publishing still wait for a
+      person.
+    - **It can spend money.** There is no spending limit per token. A chat's
+      turn has a token budget, a plan pauses for a person after
+      `plan_pause_tokens`, and the server limits how many agents work at once,
+      but a loop that starts runs all night is only seen in the cost view.
+    - **A token in `CNTRL_TOKEN` is readable** by everything that runs as the same
+      user, and by the agent that uses it. If that agent reads hostile text, treat
+      the token as the attacker's: the limits above are what it is worth. It lives
+      90 days, or 30 days unused.
+    - **One-time links made on the server** (`cntrl server link`, `--browser` for a
+      full session) need read and write access to the server's data directory.
+      Whoever has that already has the database and the signing key, so the link
+      adds no power, only convenience. It works once, for 10 minutes, and a browser
+      sign-in raises an event.
+
+26. **Which tools a turn may call is checked on the host (2026-12-24).** An agent
+    can be handed fewer tools than CNTRL has: a definition's exclusions, a plan
+    item, a worker. The box hides the others, but the box runs the model's code,
+    so hiding was not a boundary. Now each turn's envelope on the host names the
+    tools it was given, and `backend/vm/broker.py` (`_not_granted`) refuses any
+    other call before it runs, also when it comes as a permission question. What
+    remains:
+    - **It covers calls to the host.** Tools that work inside the box (`run_code`,
+      and the file tools on the box's copy) are not host calls. An agent without
+      `write_file` that has `run_code` can still change files in its copy, and the
+      write checks (#5, #6) are what stands before the project.
+    - **It is a list of names, not of arguments.** A tool that was given can be used
+      for anything that tool does.
+
+27. **Servers without KVM: Docker is the only wall (2026-12-24).** Without
+    `/dev/kvm` every project and every chat outside a project runs in a Docker
+    container of its own, whatever its profile says. Nobody has to choose it, so
+    know what it is. What holds: `--network none` (no interface; the only ways out
+    are two unix sockets, to the gateway and the egress proxy), a user without
+    privileges, no capabilities, `no-new-privileges`, Docker's seccomp profile
+    (required), a read-only root, and limits on memory, CPU and processes. The
+    argv is checked before every start, and the Docker socket is never mounted.
+    With `--network none` the nftables floor (#4) is not needed. What remains:
+    - **The kernel is shared.** A bug in the host's kernel that a container can
+      reach is code execution on the host. With KVM the same attack must also get
+      through a separate guest kernel and QEMU. This is the largest difference.
+      gVisor (`runsc`) narrows it and is used when Docker has it;
+      `docker_require_runsc` refuses to run without it.
+    - **The `docker` group is root.** The server's user must be able to use Docker,
+      so a flaw in CNTRL's own host code, or anything else that runs as that user,
+      can become root on the machine. With rootless Docker this is not so.
+    - **Without user namespaces an escape lands as a real uid** on the host. CNTRL
+      raises `docker_weak_isolation` and goes on; `docker_require_userns` makes it
+      refuse instead.
+    - **All agents of one project share its container**, its memory and its
+      processes, as they share a VM. Chats outside a project do not share theirs.
+    - Details and the full table: `docs/docker-runtime.md`, section 7.
+
+28. **The model's private reasoning is stored (DeepSeek, 2026-12-24).** DeepSeek's
+    API wants the reasoning behind earlier answers back when a request has tools.
+    So the reasoning behind each answer is kept in `messages.deepseek_reasoning`
+    (chats, agent runs, scheduled runs, voice). It is sent to DeepSeek only, never
+    to another provider, is not shown in any client, and is deleted with the
+    message when the chat is deleted. What remains: it can repeat anything the
+    model read, a secret in a file included, and nothing scrubs it. It is in the
+    database in plain text, so it is also in the unencrypted database backup
+    (#13), and no screen tells you that it is there.
+
+29. **Plan checks run commands an agent wrote (2026-12-24).** An item of a plan can
+    have a check command, and the merged branch is tested before the pull request.
+    What holds: the command runs in the project's box, in the item's own copy,
+    never on the host; it passes the same permission gate as `run_code`, so `ask`
+    and `auto` ask first; it has a time limit (`plan_check_timeout`, 900 s); stored
+    secret values are removed from its output; output that came from untrusted files
+    is shown only to the agent whose check it is. What remains:
+    - **In `safe-yolo`, the default, it runs without asking**, like any command in
+      the box, with the box's network access if you gave it any.
+    - **A check that passes is not a proof.** The planner or the head writes the
+      check, and the agent that is checked can also change the tests it runs. A
+      reviewer is a model too. Read the diff before you approve the pull request.
+
+30. **Many agents at once (2026-12-24).** An agent can start up to 50 others in one
+    call and have 100 unfinished (`agents_max_batch`, `agents_max_open`), two levels
+    deep. What holds: they spend from the budget of the run that started them; a
+    server-wide limit says how many work at once (`agents_max_working`); none gets a
+    tool its parent was refused; a child starts as tainted as its parent, and its
+    taint passes on when its result is read; stopping a run stops all under it.
+    What remains: results are partly the child's own words (`claimed`, kept apart
+    from what CNTRL `recorded`), and a parent can believe them; children without a
+    copy of their own write into the same project at the same time; and more agents
+    working means more is done before you look.
+
 ## Residual-risk register (Certiv artifact)
 
 | Threat | Impact | Residual | After-controls posture |
@@ -817,7 +929,8 @@ a watched, policy-gated, cuttable pipe to the internet.
 | Secret exposure | Critical | Very Low | No secrets in guest; wire injection AND web_read substitution are grant-scoped per project (profile `secrets` + project grants, a project revoke wins; the web path ignored grants until 2026-09-26); service boxes never get injection; provider keys stay on the host and go only to the endpoint configured for their own provider. |
 | LAN pivot | High | Very Low | nftables drops all RFC1918 + operator servers; guest reaches only host proxy/DNS. Holds for every project without LAN access (the default); the next row covers one that has it on. |
 | Per-project LAN access (box -> LAN through the proxy, `backend/lanaccess.py`) | High | **Medium** when on / Very Low off | Off by default, per project, operator-only (cookie API; every enable, disable or list change is a `lan_access_changed` security event). Only listed RFC1918 IPv4 targets (CIDR, address or name, optionally :port). The guest still has no L3 route to the LAN (nft unchanged); the proxy dials from the host. The name is resolved once host-side, every answer must be listed, and the proxy connects to the address it judged (no rebinding between check and dial). Refused at save AND at connect, even inside a listed CIDR: the CNTRL host (all its interface addresses and names, the services' LAN alias, host-internal bridge networks), 127/8, 0/8, 169.254/16 incl. cloud metadata, multicast/broadcast, the box network 10.201/16 (gateway, proxy), public addresses and IPv6. Cut, network-off and deny lists still win; service and builder boxes never get it; secret injection to a LAN target needs a key explicitly host-bound to it (an unbound grant is never sent). Every connection is an `egress_events` row with a `LAN:` reason and passes the anomaly check. Residual = whatever the listed devices expose: a prompt-injected agent can drive their APIs (Home Assistant can unlock doors), exploit unpatched LAN services, and read data to exfiltrate through the project's allowed hosts; HTTPS to a LAN device is a tunnel, so its payload is opaque. Prefer single host:port entries to whole ranges. |
-| Hypervisor / kernel escape | Critical | Low | No passthrough, minimal devices, monthly patched image; unpatched-CVE window only. |
+| Hypervisor / kernel escape | Critical | Low | No passthrough, minimal devices, monthly patched image; unpatched-CVE window only. This row is for KVM; the next one is for Docker. |
+| Container escape on a server without KVM (#27) | Critical | **Medium** | Chosen automatically where there is no `/dev/kvm`. No network interface, unprivileged user, no capabilities, seccomp required, read-only root, limits, argv checked at every start; gVisor used when present. Residual = one shared kernel, and a `docker` group that is root for the server's user. |
 | Persistence | High | Very Low (turn guests) | Ephemeral guest + idle scrub + versioned rebuild; nukeable at any time. What persists now depends on approved services (next row). |
 | Approved services (service boxes; replaces `/persist`) | High | **Medium** | Operator-only approval (cookie, acknowledge, explicit placement + exposure, never auto-handled) of a host-snapshotted, content-hashed artifact; no secrets; own box with no model/broker/workspace; root reset every boot, only a capped `nodev,nosuid,noexec` `/srv` persists; hardened DynamicUser units; deny-by-default egress on approved hosts only; revoke = kill the box; unreported box alerts. `/persist` frozen, imported, deleted 30 days after import. Residual = approved agent-written code can be malicious, `/srv` state survives, low-and-slow exfil to approved hosts, placement sets co-residence. |
 | Inbound service ports | Medium | **Low–Medium** | Off by default; per-port operator choice no wider than requested; relay through svcd's tunnel (no network path into the box), metered; loopback, or LAN only on a dedicated `services_lan_ip` that is refused if it is any address CNTRL answers on. Residual = the operator's browser renders attacker pages from the services' origin; LAN clients can reach an exposed port. |
@@ -827,12 +940,15 @@ a watched, policy-gated, cuttable pipe to the internet.
 | Agent-written request summaries (`backend/reqsummary.py`, since 2026-11-13) | Medium | **Low–Medium** | Every request tool that files a queue item requires a `summary` of at most two sentences and 300 characters, checked before anything is filed; the Queue shows it first, as plain text, under the heading "The agent's summary". The summary changes nothing about what Approve applies (the stored commit, package, image or page), the detail shows the request's own fields, and Inspect opens the chat at the step that asked (for git, with the full diff). Residual = the summary is the agent's own words and a steered agent can describe a request as something milder than it is; read the detail, not only the summary, before approving anything consequential. |
 | Triage reviewer mis-allow | High | Medium | Isolated no-tools/no-fetch judge; guardrails outrank it; fail-closed parse; audited + undoable; per-profile `auto_handle` (off = never touched). Residual = risk #1 without the human click. |
 | Security profiles and per-profile auto-handle | High | Low–Medium | A profile change is one high-impact click (allow-by-default, network on, secrets for every project under it). Cookie-only API; every create/edit/delete/assign is a `profile_changed` event with a field diff (critical when it widens the default or turns the network on); builtins cannot be deleted or renamed; placement and runtime must be chosen explicitly. The hard never-list cannot be overridden by `auto_handle`. The migration from per-project modes was one transaction with identical verdicts (`profiles_migrated`). Residual = operator error. |
-| Paste-code device login (unauthenticated redeem route) | High | Low | A logged-in session mints a 256-bit, single-use, 10-minute code (stored hashed; cancellable from Settings); the redeem route is reachable by anything on the LAN. Valid codes always redeem; misses are throttled per peer and globally on the TCP peer (no proxy headers). Tokens are hashed, revocable, expire (90 days / 30 idle) and die with their user; revoking stops the token's running turns. Residual = a code or token captured in transit on plain http. |
+| Paste-code device login (unauthenticated redeem route) | High | Low | A logged-in session mints a 256-bit, single-use, 10-minute code (stored hashed; cancellable from Settings); the redeem route is reachable by anything on the LAN. Valid codes always redeem; misses are throttled per peer and globally on the TCP peer (no proxy headers). Tokens are hashed, revocable, expire (90 days / 30 idle) and die with their user; revoking stops the token's running turns. Residual = a code or token captured in transit on plain http; a `cli` token can read, delete and stop any chat or run. |
+| Tokens for programs and other agents (`agent` scope, #25) | High | **Medium** | Changes, messages, stops and deletes only its own runs and those under them; never answers a permission ask, never makes a run ask less; control plane closed; revoking stops all it started. Residual = it reads every chat, starts work in any project in `safe-yolo`, and has no spending limit of its own. |
+| A box that calls tools its agent was not given (#26) | High | Low | The host compares every brokered call, and every permission question, with the list the turn was handed, refuses and logs. Residual = tools inside the box are not host calls. |
+| Plan checks and batches of agents (#29, #30) | Medium | **Low–Medium** | Checks run in the box, through the permission gate, with a time limit and scrubbed output. Children share the budget, inherit taint, and get no tool their parent was refused. Residual = agent-written checks prove little, claims can be believed, more work happens unseen. |
 | Plain-http LAN transport | High | **Medium** | Code, device token and session cookie travel in cleartext unless TLS is put in front (`cookie_secure`). Warned in Settings and the CLI; token lifetime bounds a capture. |
-| CLI / installer delivery (`curl \| sh`) | High | Medium | Served by the server over its own transport, bootstrap from an unpinned branch; truncation-safe scripts, pinned httpx, `npm ci` with a lockfile. Unhashed Python requirements remain. |
+| CLI / installer delivery (`curl \| sh`) | High | Medium | Served by the server over its own transport, bootstrap from an unpinned branch; truncation-safe scripts, pinned httpx, `npm ci` with a lockfile, Python libraries at the tested versions, a private Node or Python by sha256. Unhashed Python wheels remain. |
 | Web origin (CSRF / agent HTML) | Critical | Low | One global scheme+host+port same-origin gate for every cookie state change and WebSocket; agent files served sandboxed/inert. Residual = a missing-Origin non-browser client holding the cookie. |
 | Host-side project runner | Critical | Medium | Executes on the host by design; same-origin gated and audited per run. Existence is the operator's decision. |
-| Backup contents and destination | High | Medium | DB snapshot (incl. bcrypt hashes) uploaded unencrypted; secrets only through rclone crypt; destination changes raise a security event; rclone binary constrained; git hooks never restored. |
+| Backup contents and destination | High | Medium | DB snapshot (incl. bcrypt hashes, captured model context #22 and stored reasoning #28) uploaded unencrypted; secrets only through rclone crypt; destination changes raise a security event; rclone binary constrained; git hooks never restored. |
 | Computer use (`jav3-desk`) | Critical | **Medium** | `desk_open` refuses CNTRL's own hosts (Input can still reach an already-open CNTRL tab: keep it out of a granted computer's view). Desk-scoped token, server-side per-computer grants under a client ceiling (shell off until allowed at the keyboard), screenshot-before-input, rate limits, audit, taint with shell falling back to asking; since 2026-09-29 also element ids resolved only against this turn's frame, clicks by description or coordinates through the same gates (#20), locked or asleep screens refused. Residual = on-screen prompt injection steering granted Input, and Input reaching a terminal., a wider `desk_open` app list whose terminal exclusion is by name (#21), and the live screen having moved since the frame a point was resolved on. |
 | Browser use (browser extension) | Critical | **Medium** | Browser-scoped token (first-frame, socket only), per-browser per-project Read/Act grants (none by default), own unfocused window and own tabs only, per-site consent in the extension, action notification with Cancel, Pause, closed verb list checked both sides, read-before-act, secret-value and CNTRL-host refusals (also for clicks by x, y and typing into the focused element, under the same per-site and cross-origin-frame consent), taint like web_read, audit. Residual = acting with the operator's sessions on allowed sites outside the egress proxy, page prompt injection steering granted Act, host-level (not page-level) consent., a page moving its layout after the screenshot a coordinate click uses, and page text that imitates element-list lines in `read_page`. |
 | Screenshots sent to a grounding model provider | High | **Medium** | Only when `desk_click(target=…)` is not settled by an element label, only to a model the operator enabled and pinned or ranked in Settings → Grounding, only after grant / ceiling / fresh-frame / unlocked checks; via the model gateway (host-side key, budgeted, metered); the model finder uses synthetic screens; the agent cannot choose the model, provider or request fields; the desk audit row keeps target, model and confidence. Residual = the whole screenshot, unredacted, reaches a third-party provider (automatic mode picks by hit rate, price and latency, not by trust), no per-image audit row, no re-check that the ranked model is still one the operator wants. |

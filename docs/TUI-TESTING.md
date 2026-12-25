@@ -17,7 +17,7 @@ colours) and **no shift+arrows** (every key route needs a plain key).
   prompt left as one line under them. On a page `/` jumps to that line (type `/vms images`, enter),
   `esc` goes back to the page before (the chat first), `ctrl+c` or `/work` straight to the chat,
   and `ctrl+x` plus a letter works there as everywhere. Pages the web has and the terminal does
-  not (`/memory /settings /logs /schedules /tools /artifacts`) answer "not in the terminal yet";
+  not (`/memory /settings /logs /schedules /tools /artifacts`) say so and open in the browser;
   `/web memory` opens that page in the browser.
 - `ctrl+x v` opens Security in a tab of its own; `esc` there goes back to the tab, tile and chat you
   came from and closes that tab (it stays when you said something in it).
@@ -30,29 +30,33 @@ colours) and **no shift+arrows** (every key route needs a plain key).
 - `/project <name>` works in another project: a new chat there once this one has begun.
   `/project move <name>` (or `ctrl+r` in the picker) moves the chat you are in.
 - Panels (jav3.2): the area above the prompt tiles like tmux, up to four panels. `/new-panel`
-  splits the focused panel along its longer side with a new chat; a trailing `panel` on a page
-  command (`/vms images panel`, `/sessions 7 panel`, `/work panel`) opens it in a new panel. Each
+  is the old name of `/tile` (key: `ctrl+t`), and the screen says "tile"; "panel" is the word in the
+  code. It splits the focused one along its longer side with a new chat; a trailing `tile` on a page
+  command (`/vms images tile`, `/sessions 7 tile`, `/work tile`) opens it in a new one. Each
   panel has its own chat (several turns stream at once) and its own back stack; its border title
   says its number, what it shows and `● running` / `needs input`. One prompt line under all of
   them types into the focused panel's chat (the placeholder names it) and runs `/page` commands
-  from anywhere. Keys: `ctrl+x` then `←↑↓→` moves to the neighbouring panel, `1`-`4` jumps, `z`
-  zooms the focused panel and back, `0` closes it (its chat keeps running on the server; the
-  last panel cannot be closed); on an agents row `p` opens that chat in a new panel. The sidebar
+  from anywhere. Keys: `ctrl+x` then `←↑↓→` moves to the neighbouring panel, `z` zooms the focused
+  panel and back, `ctrl+w` closes it (its chat keeps running on the server); `ctrl+x` then `t`, `w`,
+  `1`-`9`, `[` and `]` are for tabs; on an agents row `p` opens that chat in a new panel. The sidebar
   is hidden while there are two or more panels. A dialog for a turn in another panel opens over
   everything with the panel number in its title. At 80x24 three panels fit (two side by side, one
   split across); a split that would leave a tile under 28x8 says so and refuses.
 - What to try, per page (a build is fine if each of these does what it says):
-  - Home: `/help` lists the keys; `ctrl+p` palette. `←` / `→` on the empty prompt open the agents /
+  - Home: `/help` fits 80x24 and lists 18 commands and the keys (`/help all`: every command);
+    `ctrl+p` finds a command. `←` / `→` on the empty prompt open the agents /
     sessions DRAWER over the panels (with text in the prompt they move the cursor): up/down move,
     `enter` opens the entry in the focused panel, `p` in a new panel (not at four), `esc` closes;
     in the agents drawer `→` / `←` go into / out of an entry's sub-agents (`←` at the top, `→` in
     the sessions drawer, closes). Each lists what runs or needs you first, then a few recent.
-  - Chat: send a message; tool rows show on one line, enter on a picked row opens it; `ctrl+c`
-    stops the turn; `shift+tab` cycles permissions; `ctrl+x l` lists chats, `cntrl -c` resumes.
+  - Chat: send a message; tool rows show on one line, enter on a picked row opens it; `esc`
+    twice stops the turn; `shift+tab` changes the mode (`/mode`); `ctrl+x l` lists chats, `cntrl -c`
+    resumes.
   - `/vms`: tabs Boxes, Images, Catalogue (`tab`, `1`-`3`); up/down picks a box, `enter` shows its
     history, `s` `r` `x` `d` `c` ask before they act; the rows refresh by themselves.
-  - `/security`: Queue first (y approve, n deny, a acknowledge); `1`-`8` jump to Network, Logs,
-    Secrets, Persistent, Profiles, Rules, Calls. `esc` goes back.
+  - `/security` (`/waiting` is its first tab): Waiting first (`y` approve, `n` reject; on a host `h`
+    allows it for an hour); `1`-`8` or `tab` go to Network, Logs, Secrets, Persistent, Profiles,
+    Rules, Calls. `esc` goes back.
   - `/agents` (the full page; `←` is its drawer): up/down, `→` into an entry's agents, `←` out,
     `enter` opens its chat; `/agents finished` opens the second view.
 - Look for: text you cannot read (grey on grey), a line cut mid-word at 80 columns, a key that

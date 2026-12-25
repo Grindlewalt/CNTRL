@@ -2,19 +2,135 @@
 
 ## Unreleased (dev)
 
-UI v2 of the web app (plan in `docs/ui-v2-plan.md`).
+A shorter terminal client, `cntrl` for scripts and other agents, an install that
+asks three things, servers without KVM, and teams of agents that check their own
+work.
 
-- Components: every dropdown is one glass, searchable `Select` (recents on 1 to 9, full keyboard, a bottom sheet on touch screens); new `HelpTip`, `SidePanel`, row menus where right-click opens the row's ⋯ menu, hairline-divided lists, and `Modal` as a form dialog.
-- Work sidebar: pinned projects at the top (stored on the server), right-click menus on every row, a title search with a deep search over user and assistant message text (4 second limit, paged) whose hits open the chat at the message, and project names that can't start with a number (refused by the server on create and rename).
-- Project home (`/project/<slug>`, shown inside Work with the chat sidebar kept, or `/project <name>` in a composer): a composer that starts a chat in the project, recent chats, instructions saved as `instructions.md` and loaded into every prompt, uploaded context files, memory and schedules; `/project pin <name>` now pins the chat to a project.
-- Chat top bar: plain buttons (Project, Temporary chat, Mode, Runs) that open a side panel with the project's security settings, its files (a viewer for Markdown, HTML, PDF, images and code, an editor, downloads and a zip) and runs.
-- File saves from the web app go through the write chokepoint, so protected paths and files holding a secret's value are refused.
-- Agents: the roster follows the Work sidebar, clicking an agent opens a chat with it, Edit moved to the row menu, and skills import from a link (a GitHub repo or folder, a raw SKILL.md, a zip) or a dropped folder or zip, arriving off until granted.
-- Security: the Queue is a dashboard of what waits for you, each request led by a summary the agent must write (at most two sentences, checked before anything is filed), with Deny, Inspect (the chat step that asked, and the full diff for git) and Approve, plus the running boxes at a glance; the Security history moved to Logs.
-- Network and Profiles: the last 30 decisions show their profile, with an All page with search and filters; profiles are edited in a Modal, and secrets get one field per site.
-- Network approvals go on the profile's always-allow list (the operator's decision): approving a site for one project lets every project on that profile reach it, Auto review's approvals included. A project's own entries moved onto its profile at upgrade, nothing dropped. Packages and services may be requested by default (each request still waits for approval).
-- Setup: agents may request packages and background services by default; each request still waits for approval.
-- Research for Settings > Connectors (BETA) over MCP (`docs/connectors-research.md`); no code yet.
+### Before you upgrade
+
+- `cntrl server upgrade`, or run the installer again. Your settings and data
+  stay. A Gitea that is already set up stays on; a new install gets one only with
+  `--gitea`.
+- On a server without KVM, projects set to the shared VM and chats outside a
+  project now run, each in a Docker container of its own.
+- An approved network host goes on the project's security profile, so every
+  project on that profile can reach it. Lists that projects had were moved to
+  their profile; nothing was dropped.
+- Sandbox sizes and limits follow the machine's RAM and CPUs unless you set them.
+- `/permissions` is now `/mode`, and `/new-panel` is `/tile`. The old names still
+  work.
+
+### Installing
+
+- One command does it. The root step is one question, says what it will do, and
+  ends with what it changed and how to undo it. The install then goes on by
+  itself.
+- Setup asks for a login and a model provider, nothing else. The key is tested
+  first, then you pick from the models it can really use. A local model server on
+  the same machine is offered first. The web setup page asks the same.
+- KVM is no longer needed. A machine without it uses Docker, and a machine with
+  neither is offered Docker.
+- Ports that are taken are stepped around. Disk space is checked before anything
+  is downloaded.
+- Less goes on your system: Node is a private copy when the system has no good
+  one, so is Python with `--private-python`, and rclone is not installed until
+  you want backups.
+- At the end the client on the server is logged in, and one link signs your
+  browser in.
+- `cntrl server doctor`, `setup`, `link`, `restart`, `logs` and `upgrade` look
+  after the server from its own terminal. The doctor asks the running service
+  where agents would run and gives one command for each problem.
+
+### The terminal client
+
+- `/help` fits an 80x24 terminal: 18 commands and the keys that matter.
+  `/help all` has the rest, and everything still works when typed.
+- One login form on the first start, with the server filled in: your password, or
+  the line from the web app.
+- `/new`, `/sessions`, `/project` and `/model` work while an agent does. The turn
+  goes on, on the server.
+- `/project <name>` in a chat that has begun starts a new chat there.
+  `/project move <name>` moves the chat.
+- The status row says what waits for you and how many runs work elsewhere.
+- A waiting request shows why the agent asks, in its own words.
+- When a model provider is busy, the running line says so and counts down.
+
+### Scripts and other agents
+
+- New commands: `cntrl run`, `ps`, `wait`, `show`, `send`, `stop` and `inbox`,
+  with `--json` and fixed exit codes. `cntrl run --each FILE` runs one agent for
+  each line of a file.
+- `CNTRL_SERVER` and `CNTRL_TOKEN` log a program in without a saved login;
+  `cntrl login --print-token` makes the token.
+- "Add agent" under Settings > Access makes a token for another agent. It can
+  start runs and control only its own; it cannot approve anything.
+
+### Agents and teams
+
+- An agent can start many others at once, go on working, and collect their
+  results. Each result keeps what CNTRL recorded apart from what the agent
+  claims. An agent can work in a copy of the project, to merge or drop
+  afterwards.
+- A plan's item can have a check command that must pass before "done" counts. An
+  item that changed nothing and ran nothing is asked why. Reviewers can send work
+  back, and the merged branch is tested before you get the pull request.
+- An agent can bring its own list of items for a plan, and add, change, cancel or
+  retry items while it runs. A plan that a restart cut off says so, and one step
+  resumes it.
+- Turns, jobs and plans wait for room instead of failing, and say what they wait
+  for.
+- Runs say how they ended. A failed or stopped run keeps its reason and is marked
+  in Runs, the task board and the job tree.
+- Long turns finish more often: long results are cut in the middle, an empty
+  reply is asked for once more, and code that was edited but never run gets one
+  reminder.
+- When a chat gets too long for its model, the summary keeps the first task and
+  is sized for that model.
+- Research names each page it could not read, keeps the links to its sources, and
+  reads past the first part of a page.
+- File edits say what is nearest when the text is not found, take several edits
+  at once, and keep Windows line endings. Search sees what this turn wrote.
+- A shorter prompt, and at most 11 tools listed at the start of a turn.
+
+### Models
+
+- A provider that refuses calls because it is busy is waited for, up to 10
+  minutes, and the chat says so. In a plan this costs no attempt.
+- DeepSeek gets its own reasoning back, as its API requires for tool use. The
+  reasoning is stored with the answer, sent to DeepSeek only, and never shown.
+
+### Sandboxes
+
+- A lost sandbox loses no files that were handed over, and says why it was lost.
+  Work that could not be saved fails, and is not called done.
+- An agent that calls a tool it was not given is refused by the server, and the
+  refusal is logged.
+
+### The web app
+
+- Pinned projects, right-click menus and a title search in the sidebar. "Deep
+  search" reads the text of messages.
+- A home page for each project: a composer, recent chats, instructions that go
+  into every prompt, context files, memory and schedules.
+- A chat's top bar opens a side panel with the project's security settings, its
+  files (with a viewer and an editor) and its runs.
+- Files you save there pass the same checks as an agent's writes.
+- Agents: click one to chat with it. Import skills from a link, a folder or a
+  zip; they stay off until you grant them.
+- Security starts with what waits for you. Each request leads with a summary the
+  agent must write, with Deny, Inspect and Approve.
+- Network shows the last 30 decisions with their profile, and a page with all of
+  them.
+- One searchable drop-down everywhere, with full keyboard use.
+
+### New settings
+
+`CNTRL_VM_BOX_WAIT_SECONDS`, `CNTRL_DOCKER_CHAT_BOX_MEM_MB`,
+`CNTRL_MODEL_BUSY_WAIT_SECONDS`, `CNTRL_UNKNOWN_MODEL_CONTEXT`,
+`CNTRL_PLAN_CHECK_TIMEOUT`, `CNTRL_PLAN_CHECK_TRIES`, `CNTRL_PLAN_REVIEW_ROUNDS`,
+`CNTRL_AGENTS_MAX_WORKING` (how many agents work at once on the whole server) and
+`CNTRL_AGENTS_MAX_BATCH`. `CNTRL_PLAN_MAX_CONCURRENT` is now sized from the
+machine. The [README](README.md#settings) says what the common ones do.
 
 ## 0.1.0 (2026-11-10)
 
