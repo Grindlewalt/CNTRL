@@ -1,45 +1,429 @@
 # CNTRL
 
-CNTRL is a server you run yourself that gives AI agents real work to do (code,
+CNTRL is a server you run yourself. It gives AI agents real work (code,
 research, files, git, scheduled jobs) and keeps them contained while they do it.
-The name is short for "controlled": network, tools, runtimes and logs, the four
-things it keeps in hand.
+The name is short for "controlled".
 
-The agent does its thinking and runs its code inside a disposable sandbox, a KVM virtual machine or a locked-down Docker container.
-That sandbox holds nothing worth stealing: no API key, no secrets, no database.
-Everything valuable stays on the host, and every time the agent wants to reach
-outside its sandbox (call the model, read a web page, change a file, open a
-network connection, push a commit) it has to ask the host, which checks the
-request, applies your rules, and keeps a record.
+An agent works inside a sandbox: a virtual machine, or a locked-down Docker
+container. The sandbox holds no API key, no secrets and no database. Those stay
+on the server. When an agent wants something outside its sandbox (a model call,
+a web page, a new network host, a git push), it asks the server. The server
+checks the request, applies your rules and keeps a record.
 
-This is version 0.1.0, the first public release. The project was called Jav3
-until now; old names keep working (see [Upgrading from Jav3](#upgrading-from-jav3)).
+You use it from a web app and from a terminal client, `cntrl`. Scripts and other
+agents can use the same client.
 
-## Why use it
+The project was called Jav3 before version 0.1.0; see
+[Upgrading from Jav3](#upgrading-from-jav3).
 
-**The agent can't leak what it never has.** In a typical agent setup the API
-key, your credentials and a shell all sit with the process that acts on the
-model's output. Then one prompt injection (a poisoned web page, a malicious
-README, a bad dependency) is enough to read the key or send your files
-somewhere. In CNTRL the model's output runs where none of that exists. An injection that gets code
-execution lands in a VM with no key, no secrets, and by default no network at
-all.
+- [Install](#install)
+- [The first five minutes](#the-first-five-minutes)
+- [Scripts and other agents](#scripts-and-other-agents)
+- [Where agents run](#where-agents-run)
+- [Network access for agents](#network-access-for-agents)
+- [What it does](#what-it-does)
+- [How it works](#how-it-works)
+- [Settings](#settings)
+- [Security model](#security-model) and [known limitations](#known-limitations)
 
-**You decide what crosses the line.** Things that change the world outside the
-sandbox wait for you: a new network host, an extra package, a git commit or
-push, a page to publish, a memory note the agent wants to keep, a background
-service, a new schedule. You can tighten that (ask before every write or
-command) or loosen it per chat. The sandbox and the host's checks hold in
-every mode; the most permissive one only answers the approvals for you, and
-logs each one.
+## Install
 
-**Everything is in one place.** One server holds your model providers and keys,
-your projects (each a git repo), memory, agents, skills and schedules. Every
-way in talks to that server: the web app, the terminal client, a paired
-computer or browser. Approvals from every chat, agent and schedule land in one
-Security queue. Model calls go through one gateway, so cost and token use are
-metered per call across everything. Revoke a device once and it's locked out
-everywhere, its running turns included.
+### What you need
+
+- Linux on x86_64 or arm64, with apt (Debian, Ubuntu) or pacman (Arch). There is
+  a branch for dnf (Fedora) that no test covers.
+- About 4 GB of RAM. A Raspberry Pi 4 with 4 GB runs it. The installer checks
+  the disk space before it downloads anything.
+- A normal user account with systemd user services, not root.
+- KVM or Docker, for the sandbox. The installer uses KVM when the machine has it
+  and Docker when it does not. With neither, it offers to install Docker.
+- An API key for a model provider, or a local model server such as Ollama.
+
+### One command
+
+Run this as the user the server will run as:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Grindlewalt/cntrl/main/scripts/bootstrap.sh | sh
+```
+
+It gets the code into `~/cntrl` and starts `scripts/install.sh`. A checkout that
+is already there is updated and used. You can also clone the repository yourself
+and run `bash scripts/install.sh` in it.
+
+### What it asks
+
+1. **May it run the root step?** It first lists what that step does. If you say
+   yes, `sudo` asks for your password.
+2. **A user name and a password** for CNTRL (at least 8 characters).
+3. **A model provider and its key.** The key is tested, then you pick a model
+   from the ones it can use. You can skip this and add a provider later.
+
+Everything else gets a default. The last lines are the web address (a link that
+signs your browser in once) and the next command: `cntrl`. If agents cannot run
+yet, a line says why and what to do.
+
+Without a terminal it asks nothing. It prints the root command for you to run,
+and a one-time link that finishes the setup in a browser.
+
+### What it changes on your system
+
+The root step, only for what is missing:
+
+- installs packages: Python, git, curl and `acl`; for KVM also QEMU, its firmware
+  and a tool that writes the VM's seed image. It never upgrades a package you
+  have;
+- for KVM, loads the `kvm` and `vhost_vsock` modules now and at every boot, and
+  adds you to the `kvm` group;
+- when agents will run in Docker, adds you to the `docker` group. **Whoever is in
+  that group can become root on the machine.** It installs Docker itself only on
+  a machine that has neither KVM nor Docker;
+- lets your services run after you log out (systemd linger).
+
+It ends with a list of what it changed and the command that undoes each change.
+
+The rest runs as you, and stays in your home directory:
+
+| What | Where |
+| --- | --- |
+| the code, its Python libraries, the web app | `~/cntrl` |
+| settings and keys | `~/.config/cntrl` |
+| projects, chats, memory, the database, the VM image | `~/.local/share/cntrl` |
+| the services `cntrl`, `cntrl-pages` and `cntrl-backup` | `~/.config/systemd/user` |
+| the `cntrl` command | `~/.local/bin` |
+
+If the system has no Node that can build the web app, or no Python between 3.11
+and 3.14, the installer downloads a private copy into `~/cntrl/.private` and
+checks its checksum. Nothing else on the machine uses it.
+
+**Ports.** The web app takes the first free port from 8000, published pages the
+first free one from 8090. A port you choose with `--port` is never swapped for
+another.
+
+**Git server.** [Gitea](docs/gitea.md), a local git server where agents open
+pull requests, is not installed unless you ask: add `--gitea`, or run
+`~/cntrl/.venv/bin/python -m backend.cli gitea-setup` in `~/cntrl` later.
+
+### Options
+
+Flags go after `sh -s --`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Grindlewalt/cntrl/main/scripts/bootstrap.sh | sh -s -- --port 8780 --gitea
+```
+
+| Flag | What it does |
+| --- | --- |
+| `--check` | reports what is missing and changes nothing (`--json` for a program) |
+| `--port N` | the web app's port |
+| `--gitea` | also sets up Gitea |
+| `--no-docker` | does not use Docker |
+| `--private-python` | uses a private Python, not the system's |
+| `--name NAME` | a second, separate install on the same machine |
+| `--state-dir DIR` | keeps projects and data somewhere else |
+| `--from HOST:PATH` | copies the data of another install first |
+| `--yes` | asks nothing |
+
+`bash scripts/install.sh --help` lists them all. Before the pipe, `CNTRL_DIR`
+chooses where the code goes and `CNTRL_REF` a branch or tag.
+
+A coding agent can install it for you: give it
+[docs/AGENT-INSTALL.md](docs/AGENT-INSTALL.md).
+
+### Check, upgrade, remove
+
+On the server:
+
+```sh
+cntrl server doctor     # what works, what does not, and the command that fixes it
+cntrl server logs -f    # the server's log
+cntrl server link       # a line that logs another computer in, once (--browser: a link)
+cntrl server upgrade    # gets the newest version and installs it
+```
+
+Running the installer again is always safe. It checks each step before it acts.
+
+To remove CNTRL:
+
+```sh
+systemctl --user disable --now cntrl cntrl-pages cntrl-backup.timer
+cd ~/.config/systemd/user && rm cntrl.service cntrl-pages.service cntrl-backup.*
+systemctl --user daemon-reload
+rm -rf ~/cntrl ~/.local/bin/cntrl
+rm -rf ~/.config/cntrl ~/.local/share/cntrl     # your keys, projects and chats
+```
+
+If you set up Gitea, first stop and remove its service too
+(`cntrl-gitea-<port>.service`). With Docker, `docker image ls 'jav3-guest-*'`
+lists the images that were built. The root step printed the commands that undo
+it.
+
+## The first five minutes
+
+On the server, `cntrl` is already installed. On any other computer (Python 3.11
+or newer), get it from your server:
+
+```sh
+curl -fsSL http://<host>:<port>/cli/install.sh | sh
+```
+
+1. **Start it and log in:** `cntrl`. On another computer a login form opens, with
+   the server's address filled in. On the server you are already logged in, but
+   for chat only: type `/login`. Your user name and password give full access,
+   which the steps below need.
+2. **Say something.** Type a question and press enter. `esc` twice stops the
+   agent.
+3. **Give it a project.** `/project`, then "New project". A project is a git
+   repository on the server. The agent reads and writes its files.
+4. **Give it work,** for example: `write a small command line timer in Python,
+   with tests, and run them`. Tool steps show as single lines; `ctrl+o` opens
+   them.
+5. **Answer when it asks.** Commits, new network hosts and extra packages wait
+   for you. `/waiting` shows them: `y` approves, `n` denies. The web app shows
+   the same list under **Security**.
+
+`/help` is short on purpose:
+
+| Commands | |
+| --- | --- |
+| Chat | `/new` `/sessions` `/stop` `/retry` `/copy` `/export` |
+| Agents | `/agents` `/plan` `/waiting` |
+| Project | `/project` `/undo` `/history` |
+| Setup | `/model` `/mode` `/login` `/status` `/help` `/exit` |
+
+| Keys | |
+| --- | --- |
+| `enter` / `ctrl+j` | send / new line |
+| `shift+tab` | change the mode (how much the agent asks) |
+| `←` `→` on an empty prompt | your agents / your chats |
+| `ctrl+x`, then a letter | more shortcuts; `ctrl+x` shows them |
+| `ctrl+p` | find a command |
+| `ctrl+t` / `ctrl+w` | one more chat beside this one / close it |
+
+`/help all` lists every command, and `/help <command>` explains one.
+
+Good to know:
+
+- There are two kinds of login. Your password gives full access. The line from
+  the web app (**Settings > Access > Add computer**) works once and gives a login
+  that can only chat: no new projects, no `/undo`, `/history` or `/waiting`, no
+  security pages. Use it on a computer you trust less. You can paste it into the
+  same login form.
+- `/project <name>` in a chat that has begun starts a new chat in that project.
+  `/project move <name>` moves the chat you are in.
+- You can close the client while an agent works. The work goes on, on the server.
+  `cntrl -c` opens the latest chat again.
+
+`/update` gets a newer client when the server has one.
+
+## Scripts and other agents
+
+The same `cntrl` runs single commands, so a script or another AI agent can start
+agents here, follow them and collect their answers.
+
+```sh
+cntrl run "What does this repo do?" --project shop     # waits, prints the answer
+git diff | cntrl run "review this" -                   # with a pipe as input
+cntrl run -d "audit auth.py" --project shop            # prints an id and returns
+```
+
+| Command | What it does |
+| --- | --- |
+| `cntrl run PROMPT` | runs an agent and prints its answer. `-d` prints only its id |
+| `cntrl run --each FILE` | one agent for each line of a file, 8 at a time (`-j N`) |
+| `cntrl run --plan --project P PROMPT` | makes a plan and runs a team of agents on it |
+| `cntrl ps` | what runs or waits for you (`-a`: finished ones too) |
+| `cntrl wait ID...` | waits for runs and prints their answers (`--any`: the first) |
+| `cntrl show ID` | the answer, or how it stands (`-f` follows it) |
+| `cntrl send ID MESSAGE` | says something to a run |
+| `cntrl stop ID...` | stops runs, with the agents under them (`--all`: all you may stop) |
+| `cntrl inbox` | the questions that wait for you; `cntrl inbox answer ID CHOICE` |
+
+Every command has `--help`. A prompt is one argument, so quote it. Without
+`--project` a run works in no project; with `--agent` it works in that agent's
+own project, if it has one.
+
+**Output.** Answers go to stdout, progress to stderr. With `--json`, `run` and
+`show` print one object, `ps` and `wait` an array, and `run --each` one object
+per line. A run looks like this:
+
+```json
+{"id": 42, "parent_id": null, "kind": "chat", "status": "done", "title": "...",
+ "agent": null, "project": "shop", "model": "...", "started_at": "...",
+ "ended_at": "...", "final": "the answer", "error": null, "needs": null, "cost_usd": 0.01}
+```
+
+`status` is `running`, `needs_you`, `done`, `failed` or `stopped`. `final` is set
+only when it is done, `error` only when it failed.
+
+**Exit codes.**
+
+| Code | Meaning |
+| --- | --- |
+| 0 | done |
+| 1 | the client, the network or the server had an error |
+| 2 | wrong usage |
+| 3 | the run failed |
+| 4 | the run was stopped |
+| 5 | the run needs an answer (`cntrl inbox`) |
+| 6 | login needed, or not allowed |
+| 124 | `--timeout` ran out: `run` stops its run, `wait` leaves the runs going |
+| 130 | ctrl+c |
+
+When the server has no room for one more run, `cntrl run` tries again for up to
+15 minutes.
+
+### A login for an agent
+
+Give an agent a token of its own, not yours. In the web app open **Settings >
+Access** and press **Add agent**. It shows a line that works once, for 10
+minutes. Then, where the agent runs:
+
+```sh
+export CNTRL_SERVER=<host>:<port>
+export CNTRL_TOKEN=$(cntrl login --print-token)     # asks for that line
+```
+
+These two win over a saved login, and nothing is written to disk. With this token
+an agent can start runs in any project. It can message, stop and delete only the
+runs it started and the runs under those. It can answer their questions, but it
+cannot approve anything or make a run ask less. It can read every chat. Revoking
+it in the same place stops everything it started.
+
+### One agent that starts several
+
+```sh
+a=$(cntrl run -d --project shop "Write tests for cart.py. Run them.")
+b=$(cntrl run -d --project shop "Write tests for checkout.py. Run them.")
+c=$(cntrl run -d --project shop "List the API routes that have no tests.")
+
+cntrl wait $a $b $c --json --timeout 1800 > results.json
+case $? in
+  0)   echo "all done" ;;
+  5)   cntrl inbox ;;            # one of them asks something
+  124) cntrl ps ;;               # still working
+  *)   echo "look at status and error in results.json" ;;
+esac
+```
+
+Runs in the same project write to the same files. Give each its own files, or
+use `cntrl run --plan`: there every item works on a branch of its own, and you
+get one pull request to approve.
+
+## Where agents run
+
+The installer picks by looking at the machine. `cntrl server doctor` says which
+one you have.
+
+**With KVM: a virtual machine.** One shared VM runs every chat and project. It is
+built from a read-only image each time it starts. A project can have a VM or a
+container of its own (its "Runs in" setting, or its security profile) once
+Docker's step has run or `CNTRL_VM_BOXES_ENABLED=true` is set. Such a box stops
+after 10 minutes without work.
+
+**Without KVM: Docker containers.** Every project gets a container of its own,
+and so does every chat outside a project. This is automatic, whatever the
+project's setting says.
+
+- What it gives you: the container has no network interface, no key and no
+  secrets. Its system is read-only, it runs as an unprivileged user without
+  capabilities, and its memory, CPU and processes are limited. It reaches the
+  server over two sockets and nothing else.
+- What it does not give you: a kernel of its own. A bug in the Linux kernel can
+  let code out of a container; a VM would still hold it. Your user is also in the
+  `docker` group, so whoever takes over the CNTRL server can become root.
+- To make it stronger, install gVisor (`runsc`): CNTRL uses it when Docker has it.
+- What is missing: background services and the `desktop` image (a screen and a
+  browser) need KVM.
+
+A chat or job that finds no free box waits up to 15 minutes, and says so. When a
+box is lost, files that were already handed over are safe on the server.
+
+Details: [docs/docker-runtime.md](docs/docker-runtime.md),
+[docs/desktop.md](docs/desktop.md).
+
+## Network access for agents
+
+A new install gives the sandbox no network at all. Web search and reading web
+pages still work, because the server does them. Search needs a
+[SearXNG](https://docs.searxng.org) that you run yourself (`CNTRL_SEARXNG_URL`,
+port 8080 on this machine by default).
+
+To give agents a network, set `CNTRL_VM_EGRESS=1` in `~/.config/cntrl/env` and
+restart. Where agents run in Docker that is all. With KVM the server also needs
+nftables, dnsmasq and tcpdump, and a sudoers rule that lets your user run
+`sudo -n bash ~/cntrl/vm/net/net_up.sh …` (and `net_box.sh`) without a password.
+The installer does not do this.
+
+Then the only way out is a proxy on the server:
+
+- The project's security profile says what is allowed. The default allows a short
+  list of package registries and GitHub hosts. Any other host waits for you.
+- Approving a host adds it to the profile, so every project on that profile can
+  reach it. "Allow 1 h" is for one project and changes no list. For approvals
+  that stay with one project, give it a profile of its own.
+- "Auto review" (on by default) is a model that looks at waiting hosts every five
+  minutes and may approve routine ones. You can switch it off under Security.
+- The proxy counts bytes per host and cuts a host off when the traffic looks like
+  a leak. It does not look inside HTTPS.
+- Your local network stays closed. You can open listed addresses for a project.
+
+## What it does
+
+- **Chats and projects.** File changes land in the project at once. Each batch is
+  also kept in a hidden history, so `/undo` and `/history` can bring files back.
+  Commits and pushes wait for you. `git clone http://<host>:<port>/git/<slug>`
+  gets you a copy.
+- **Any model.** Providers from the [models.dev](https://models.dev) catalogue,
+  or a local server. Keys stay on the server, and tokens and cost are counted for
+  each call. When a provider is busy, the server waits and tries again for up to
+  10 minutes.
+- **Four modes for each chat** (`/mode`):
+  - `safe-yolo`, the default: works freely in the sandbox. Requests that reach
+    outside it wait for you.
+  - `auto`: a second model looks at each write and command, and asks you when it
+    is not sure.
+  - `ask`: asks before every write and command.
+  - `yolo`: asks nothing. Requests are approved as they are made, and each one is
+    logged. Needs a login with your password.
+- **One list for what waits.** Network hosts, packages, commits and pushes,
+  skills, services, published pages, memory notes and schedules. Each has a short
+  summary, and "Inspect" opens the chat at the step that asked.
+- **Teams of agents.** An agent can start others, or turn a big job into a plan.
+  In a plan each item works on its own branch. An item can have a check command
+  that must pass before its "done" counts, and a reviewer can send work back. At
+  the end you approve one pull request. A plan that a restart cut off can be
+  resumed.
+- **Research.** Reads many pages at once and writes a report with its sources.
+- **Memory you control.** Plain files. A note an agent writes stays out of its
+  prompt until you approve it.
+- **Schedules.** Daily, or every 15 minutes or more. One that an agent proposes
+  starts paused.
+- **Published pages.** An agent can ask to publish a static page. A separate,
+  read-only server shows it to anyone who has the link.
+- **Computer and browser use.** Off until you pair a device and allow it (below).
+- **Voice.** Experimental, needs a machine with a GPU
+  ([docs/voice.md](docs/voice.md)).
+
+### Computer and browser use
+
+To let an agent use a computer, install `cntrl-desk` on it (from
+`http://<host>:<port>/cli/cntrl-desk`), pair it with the line from **Settings >
+Access > Add computer**, and allow screen, input or shell in Settings. Shell also
+needs `cntrl-desk allow-shell` typed at that computer. Input is as strong as a
+shell: an agent that may type can open a terminal.
+
+The Chromium extension (`http://<host>:<port>/cli/cntrl-browser.zip`) pairs the
+same way, and you allow it for each project. See
+[docs/navigation.md](docs/navigation.md).
+
+### Backups
+
+Off until you set an rclone remote in Settings, then hourly: memory, projects,
+agents, skills and the database. The installer does not install
+[rclone](https://rclone.org); **Settings > System** says how to get it. Secrets are included only if
+you turn that on, and only through an rclone crypt remote. To restore, run
+`.venv/bin/python -m backend.cli restore` in `~/cntrl`.
 
 ## How it works
 
@@ -50,8 +434,8 @@ everywhere, its running turns included.
                         | HTTP on your network
  +----------------------v-------------------------------------- host --+
  |  approvals and the Security queue      model gateway (keys, cost)   |
- |  tool broker: web_read, search, memory, git, publish, ...           |
- |  write chokepoint -> projects (git)    secrets (by name)            |
+ |  tool broker: web, memory, git, publish, ...                        |
+ |  write checks -> projects (git)        secrets (by name)            |
  |  memory, agents, schedules, logs       egress proxy (when on)       |
  +--------------^--------------------------------------^---------------+
                 | vsock (VM) or unix sockets (Docker)   | the only way out
@@ -61,343 +445,65 @@ everywhere, its running turns included.
  +----------------------------------------------------------------------+
 ```
 
-What happens when you send a message:
+1. The server builds the prompt and starts a turn in the sandbox.
+2. The agent loop runs in the sandbox. For a model call it asks the server, which
+   adds the key, makes the call and streams the answer back.
+3. Code and file tools work on the sandbox's copy of the project. Every other
+   tool is a request to the server, which checks that this agent was given the
+   tool, and then applies your rules.
+4. File changes come back through one place on the server. It refuses tricks with
+   paths and any file that holds one of your secrets, flags suspicious changes,
+   and writes the rest to the project.
 
-1. The host builds the prompt (your memory notes, the project's context) and
-   starts a turn in the sandbox.
-2. The agent loop runs inside the sandbox. When it needs the model, it asks
-   the host's gateway, which adds the key, makes the call, meters it and
-   streams the answer back. The key never enters the sandbox.
-3. Code and file tools run inside the sandbox, against its copy of the
-   project. Tools that reach past it (reading the web, searching, memory, git,
-   publishing) are requests to the host's broker, which applies the checks and
-   approvals for each one.
-4. File changes come back through one host chokepoint. It refuses path tricks
-   and any write containing one of your stored secrets, runs diff checks that
-   flag suspicious changes, and lands the rest in the project. Commits wait for
-   you.
-5. Anything that needs your answer shows up in the Security queue (web) or
-   `/security` (terminal), from whichever chat or agent asked.
+## Settings
 
-The host and the sandbox talk only over vsock (VMs) or two unix sockets
-(Docker), and by default the sandbox has no network.
+Settings are lines like `CNTRL_LAN_PORT=8000` in `~/.config/cntrl/env`. Restart
+after a change: `cntrl server restart`. `backend/config.py` has all of them. Most
+people need none. The ones you may want:
 
-## What it does
-
-- **Chats and projects.** Talk to an agent on its own or inside a project. A
-  project is a git repository on the host; agent writes land in it straight
-  away, every applied batch is kept on a hidden ref so `/history` and `/undo`
-  can bring back an overwritten or deleted file, and commits wait for your
-  approval. A file you edit and save in the web app goes through the same write
-  chokepoint as the agent's writes, so a protected path or a file holding a
-  secret's value is refused there too. Committed work can be cloned read-only
-  from the server (`git clone http://<host>:<port>/git/<slug>`), pushed to GitHub with a
-  `GITHUB_TOKEN` secret, or mirrored to an optional local Gitea where agents
-  open pull requests ([docs/gitea.md](docs/gitea.md)).
-- **Any model.** Providers from the [models.dev](https://models.dev) catalogue:
-  OpenAI-compatible APIs (DeepSeek, OpenAI, OpenRouter, Groq, Mistral, xAI and
-  others, or a local server such as Ollama or LM Studio) plus native Anthropic
-  and Google adapters. Keys stay on the host; tokens and cost are metered per
-  call.
-- **Permission modes per chat.**
-  - `safe-yolo` is the default. Writes and commands in the sandbox run without
-    asking; the approvals below still wait for you.
-  - `auto` has a separate model call, which sees only the tool name and its
-    arguments, judge each write or command. Anything it isn't sure is safe asks
-    you.
-  - `ask` asks before every write or command.
-  - `yolo` asks nothing: requests are approved as they are made, and each one
-    is logged as a security event. It can only be switched on from a password
-    login, after a confirmation.
-- **Approvals in one queue.** Network hosts, extra packages, new sandbox
-  images, skill installs, background services, git commits, remotes and pushes,
-  published pages, memory notes the agent wrote, and new schedules (which start
-  paused). Security's "Waiting for you" list shows them, each with a summary
-  the agent had to write (one or two sentences, at most 300 characters; a
-  request without one is not filed), with Approve, Deny and Inspect, which opens
-  the chat at the step that asked.
-- **Project home pages.** Clicking a project opens its page: a composer for a
-  new chat in it, its recent chats, and its instructions, context files, memory
-  and schedules. The instructions are saved as the project's `instructions.md`
-  and loaded into every prompt, first among the project's always-loaded files,
-  within the project's context budget. Projects can be pinned to the top of the
-  sidebar, and pins are stored on the server.
-- **Search.** The sidebar search matches chat and project titles as you type.
-  "Deep search" reads the text of user and assistant messages on the server,
-  stops after 4 seconds, and pages; a hit opens its chat at that message.
-- **Memory you control.** Plain files on the host. A note the agent writes stays
-  out of its context until you approve it on the Memory page, and a note written
-  during a turn that read outside content carries a taint warning.
-- **Multi-agent work.** Agents defined as folders, sub-agents and throwaway
-  copies, an orchestrator that works through a plan (optionally each item on
-  its own branch, merged as one pull request you approve), a research pipeline,
-  and scheduled runs.
-- **Web reading.** `web_read` fetches pages on the host behind an SSRF guard
-  and reads PDFs a slice at a time (a scanned page comes back as an image for
-  models that take images). Web search uses a [SearXNG](https://docs.searxng.org)
-  instance you run yourself; the installer doesn't set one up
-  (`CNTRL_SEARXNG_URL`, default `http://localhost:8080`).
-- **Published pages.** The agent can ask to publish a static page. Once you
-  approve it, a separate read-only server (`cntrl-pages.service`, port 8090)
-  serves it, sandboxed, to anyone with the link.
-- **Two front ends.** A web app (Work, Agents, Security, VMs, Tools, Settings,
-  Memory, Schedules, Git) and `cntrl`, a keyboard-first terminal client.
-- **Computer and browser use**, off until you pair a device and grant it (see
-  [Computer and browser use](#computer-and-browser-use)).
-- **Backups** of the state directory with rclone, hourly once you set a remote
-  (see [Backups](#backups)).
-- **Voice**, experimental: a `/voice` page that needs a separate speech sidecar
-  on a GPU machine, set up by hand ([docs/voice.md](docs/voice.md)).
-
-## Requirements
-
-- Linux with apt (Debian, Ubuntu) or pacman (Arch). The installer has a dnf
-  branch for Fedora too, but no test covers it yet.
-- x86_64 or arm64 (aarch64).
-- For the VM sandbox: KVM (`/dev/kvm`, with virtualization switched on in the
-  firmware) and the `vhost_vsock` module. Without KVM, Docker can run the turns
-  of projects set to their own container; Docker you install yourself.
-- About 4 GB of RAM. A Raspberry Pi 4 with 4 GB runs it (the shared VM takes
-  768 MB by default).
-- systemd user services, running as a normal user (not root).
-- A model API key, or a local model server.
-
-## Install
-
-Run this as the user the server will run as:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/Grindlewalt/cntrl/main/scripts/bootstrap.sh | sh
-```
-
-The bootstrap installs git if it's missing, clones the repository to `~/cntrl`
-(or updates an existing checkout there, or one at `~/jarvis` from before the
-rename) and hands over to `scripts/install.sh`. You can steer it with
-`CNTRL_DIR` (where to clone), `CNTRL_REPO` (the git URL), `CNTRL_REF` (a branch
-or tag) and `CNTRL_ALLOW_ROOT=1` (install for root anyway); each also answers to
-its old `JARVIS_` name. Installer flags pass straight through:
-`curl … | sh -s -- --port 8780 --no-gitea`.
-
-Or clone it yourself:
-
-```sh
-git clone https://github.com/Grindlewalt/cntrl.git ~/cntrl
-cd ~/cntrl && bash scripts/install.sh
-```
-
-Everything that needs root happens in one step. When some of it is still
-owed, the installer prints the single command to run,
-`sudo bash scripts/install.sh --root-phase --user <you>`, and stops if the rest
-of the install can't go on without it; run that command, then run the install
-again. The root step installs only packages that are missing (QEMU and its UEFI
-firmware, Node and npm, Python's venv and pip, git, curl, rsync, rclone, and a
-tool that writes the cloud-init seed) and never upgrades one you already have.
-It also loads `kvm` and `vhost_vsock`, adds you to the `kvm` group, enables
-systemd linger, and lists what it changed and how to undo each change. If
-virtualization is off in the firmware, someone has to turn it on at the
-machine.
-
-`bash scripts/install.sh --check` reports what's missing and changes nothing
-(`--check --json` prints one JSON object; `--target user@host` checks another
-machine over ssh).
-
-The rest of the install, as your user:
-
-1. creates `.venv` and installs the Python requirements;
-2. builds the web app (`npm ci`);
-3. writes the config and installs the systemd user units: `cntrl.service` (the
-   app, on all interfaces, port 8000 by default), `cntrl-pages.service`
-   (published pages, port 8090) and `cntrl-backup.timer`;
-4. builds the guest image (downloads a Debian cloud image, about 10 minutes;
-   skipped without a usable `/dev/kvm`);
-5. runs first-run setup: in a terminal it asks for your login, model provider
-   and default security profile; otherwise it prints a one-time `/setup` link to
-   open in a browser;
-6. sets up Gitea (skip with `--no-gitea`);
-7. if Docker is installed and your user can use it, builds the Docker box image
-   and switches Docker boxes on (skip with `--no-docker`);
-8. starts the service and checks `/api/health`.
-
-Flags: `--port <n>`, `--name <name>` (a second instance: `cntrl-<name>.service`,
-`~/.config/cntrl-<name>`, its own state in `~/.local/share/cntrl-<name>`, and
-the first free ports from 8091 for published pages and 3001 for Gitea),
-`--state-dir <dir>`, `--config-dir <dir>`,
-`--from <host:path>` (copy state from another install first; `--force`
-overwrites local state), `--no-image`, `--no-build`, `--no-gitea`,
-`--gitea-dry-run`, `--no-docker`, `--yes` (no questions), `--rename-only`
-(see [Upgrading from Jav3](#upgrading-from-jav3)) and `--dev` (a dev install
-for testing, see [For developers](#for-developers)). `bash scripts/install.sh
---help` lists them all.
-
-A coding agent can do the install for you: paste the prompt at the end of
-[docs/AGENT-INSTALL.md](docs/AGENT-INSTALL.md). That guide also covers second
-instances, state directories, moving from another machine and putting the
-server behind TLS.
-
-After installing:
-
-- Settings live in `~/.config/cntrl/env` (mode 0600) as `CNTRL_<NAME>=value`
-  lines (see `backend/config.py`). Restart with `systemctl --user restart
-  cntrl` after a change. Durable state (projects, memory, agents, skills, the
-  database) lives in `~/.local/share/cntrl`.
-- `~/cntrl/.venv/bin/python -m backend.cli doctor` tells you what's still
-  missing.
-- To upgrade: `cd ~/cntrl && git pull --ff-only && bash scripts/install.sh`.
-  Every step checks before it acts, so running it again is safe.
-
-## Sandboxes
-
-- **The shared VM.** By default one KVM guest runs every chat and project. It
-  isn't wiped between turns unless you set `CNTRL_VM_IDLE_SCRUB_SECONDS` (off by
-  default), and it's rebuilt from the read-only image whenever it restarts.
-- **Boxes of their own.** With `CNTRL_VM_BOXES_ENABLED=true` (off by default;
-  the installer's Docker step turns it on when Docker works), a project whose
-  security profile or "Runs in" setting asks for it gets its own VM or
-  container, stopped after 10 minutes idle. With boxes off, every project runs
-  in the shared VM whatever its setting says. Boxes also bring service boxes,
-  package requests, image variants (such as `desktop`, with a screen and a
-  browser) and the headless browser tool.
-- **Docker.** One container per box, with no network interface (`--network
-  none`), reaching the host only over two unix sockets
-  ([docs/docker-runtime.md](docs/docker-runtime.md)). It's lighter than a VM
-  and weaker: it shares the host kernel unless you configure gVisor
-  (`CNTRL_DOCKER_OCI_RUNTIME=runsc`). On a host without KVM, chats outside a
-  project can't run, and a project runs only when it's set to its own container.
-
-## Network access for agents
-
-Egress is off by default, and a fresh install leaves it off: the sandbox has no
-network at all. Web search and `web_read` still work, because they run on the
-host.
-
-Turning it on is a manual step for now. Set `CNTRL_VM_EGRESS=1` in the env file.
-The host also needs nftables, dnsmasq and tcpdump, and a sudoers rule that lets
-the service user run `sudo -n bash <checkout>/vm/net/net_up.sh …` (and
-`vm/net/net_box.sh` when boxes are on) without a password. The installer
-doesn't do any of this.
-
-With egress on, the sandbox's only way out is a proxy on the host. nftables
-drops the LAN and anything that tries to go around the proxy, and DNS goes
-through a logged host resolver. The proxy applies the project's security
-profile: the default profile allows a short list of package registries and
-GitHub hosts, and any other new host is refused and queued for your approval.
-A separate model call, the triage reviewer ("Auto review", on by default, with
-no tools and no network), goes through that queue every five minutes and can
-approve hosts it judges routine; you can switch it off in Security. An
-approval adds the site to the profile's always-allow list, so every project on
-that profile can reach it from then on, whether you approved it or Auto review
-did. To keep a project's approvals to itself, give it a profile of its own.
-
-"Allow 1 h" lets a host through for one project for an hour and writes no list.
-Security > Network shows the last 30 decisions with the profile each was made
-under, and an All page with search and filters.
-
-The proxy meters bytes per host, fills in `{{secret:NAME}}` placeholders the
-project was granted in plain-HTTP requests, and cuts off a host when the traffic
-looks like exfiltration (volume, entropy, cadence). HTTPS is tunnelled, not
-inspected. A project can also be given access to listed LAN addresses (off by
-default).
-
-## Terminal client
-
-On any computer that can reach the server (Python 3.11 or newer):
-
-```sh
-curl -fsSL http://<host>:<port>/cli/install.sh | sh
-cntrl
-```
-
-It installs into `~/.local/share/cntrl-cli` (with a private venv for httpx and
-textual unless the system Python already has both) and puts `cntrl` and `jav3`
-launchers in `~/.local/bin` (`CNTRL_BIN` changes that). The first time, it asks
-for the line from Settings > Access > Add computer, which gives it a chat-only
-device token; `/login password` signs in with your password for full access
-(security pages, secrets). It notices when the server has a newer client and
-updates itself with `/update` (or `cntrl update`). `cntrl --version` prints its
-version.
-
-## Computer and browser use
-
-Nothing here is on by default. To let an agent use a computer, install
-`cntrl-desk` on it (from `http://<host>:<port>/cli/cntrl-desk`), pair it with
-the Add computer line, and grant screen, input or shell in Settings. Shell also
-needs `cntrl-desk allow-shell` typed at that computer's own keyboard. Be aware
-that input amounts to a shell: with it granted, the agent can open a terminal
-and type into it.
-
-The Chromium extension (`http://<host>:<port>/cli/cntrl-browser.zip`, or
-`clients/jav3-browser/`) pairs the same way and is granted per project. See
-[docs/navigation.md](docs/navigation.md) and
-[clients/jav3-browser/README.md](clients/jav3-browser/README.md).
-
-## Backups
-
-`cntrl-backup.timer` runs every hour once a remote is set (in Settings, or
-`CNTRL_BACKUP_REMOTE` in the env file). It uploads memory, projects, agents,
-skills and a snapshot of the database with rclone. Secrets go up only if you
-turn that on, and only through an rclone crypt remote. Restore with
-`python -m backend.cli restore`.
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `CNTRL_VM_EGRESS` | off | gives the sandbox a network, through the proxy |
+| `CNTRL_SEARXNG_URL` | port 8080 on this machine | your search server |
+| `CNTRL_COOKIE_SECURE` | off | set it when the server is behind HTTPS |
+| `CNTRL_VM_GUEST_RAM_BUDGET_MB` | 60 % of the RAM | the most all sandboxes may use together |
+| `CNTRL_DOCKER_BOX_MEM_MB` | 1/12 of the RAM | memory of a project's container |
+| `CNTRL_DOCKER_BOX_CPUS` | 1/3 of the CPUs | CPUs of a container |
+| `CNTRL_DOCKER_CHAT_BOX_MEM_MB` | 1/40 of the RAM | memory of the container of a chat outside a project |
+| `CNTRL_VM_BOX_WAIT_SECONDS` | 900 | how long a turn waits for a free sandbox (0: not at all) |
+| `CNTRL_PLAN_MAX_CONCURRENT` | from CPUs and RAM, 3 to 32 | how many items of a plan run at once |
+| `CNTRL_MODEL_BUSY_WAIT_SECONDS` | 600 | how long to wait for a busy model provider |
+| `CNTRL_UNKNOWN_MODEL_CONTEXT` | 64000 | context size of a model the catalogue does not know. Set it lower for a local model with less |
 
 ## Upgrading from Jav3
 
-Update the old checkout and run its installer (`git pull --ff-only && bash
-scripts/install.sh`), or run the bootstrap, which finds `~/jarvis` on its own.
-The installer then:
+Run the one command above, or in the old checkout `git pull --ff-only && bash
+scripts/install.sh`. The installer finds `~/jarvis`, replaces the old `jarvis`
+services with the `cntrl` ones, and moves `~/.config/jarvis` and
+`~/.local/share/jarvis` to their new names. It overwrites nothing and names what
+it could not move. The old state path stays as a link to the new one. `bash
+scripts/install.sh --rename-only` does only this.
 
-- stops, disables and removes the old systemd user units (`jarvis.service`,
-  `jarvis-pages.service`, `jarvis-backup.*`, `jarvis-image-rebuild.*`, or
-  `jarvis-<name>-…` for a named instance), moves their drop-in directories to
-  the new names, and installs and starts the `cntrl` ones. An image-rebuild
-  timer you had installed comes back as `cntrl-image-rebuild.*`;
-- renames Gitea's unit from `jav3-gitea-<port>.service` to
-  `cntrl-gitea-<port>.service`, on the same data;
-- moves `~/.config/jarvis` to `~/.config/cntrl` and `~/.local/share/jarvis` to
-  `~/.local/share/cntrl` (when the install uses those default locations), but
-  only when the new directory holds none of the server's files. Nothing is
-  overwritten, and anything that couldn't be moved is named. The old state path
-  stays behind as a symlink to the new one, so absolute paths inside the state
-  keep working;
-- rewrites `JARVIS_` lines in the env file as `CNTRL_` (the old file is kept as
-  `env.bak`) and adds `CNTRL_INSTANCE_NAME=jav3`, so the server still answers
-  as `jav3.local` on your network.
-
-`bash scripts/install.sh --rename-only` does just this move, installs the new
-units and restarts, without building anything. Running it a second time finds
-nothing to do.
-
-What keeps working:
-
-- `JARVIS_*` settings are still read when the `CNTRL_*` one isn't set, and
-  until the move the app runs from the old directories as they are.
-- The `jav3` command, and `/cli/jav3` on the server, so old clients can update
-  themselves.
-- Logins and paired devices: the session cookie, the device token prefix, the
-  database file (`jarvis.db`) and the Gitea bot account keep their names.
-- The terminal client moves `~/.config/jav3` to `~/.config/cntrl` the first time
-  it starts. If `~/.config/cntrl` is already there (the server's own config on
-  the same machine), its files move in one by one beside the server's, a file
-  already there wins, and you stay logged in. The computer-use client moves its
-  own `desk*` files the same way.
-- The computer-use client is now `cntrl-desk`. A saved `jav3-desk` and
-  `/cli/jav3-desk` keep working, and its service keeps the name
-  `jav3-desk.service` (`local.jav3.desk` on macOS), so reinstalling replaces
-  the old one instead of running two.
+These keep working: `JARVIS_*` settings, the `jav3` command, your logins and
+paired devices, and `jav3-desk` (now `cntrl-desk`). Your server still answers as
+`jav3.local`. The [changelog](CHANGELOG.md#upgrading-from-jav3) has the details.
 
 ## Security model
 
-CNTRL treats the agent as untrusted. A prompt injection that reaches code
-execution lands in a sandbox with no key, no secrets and no database. With
-egress off it has no network; with egress on, its traffic goes through the
-proxy described above. Your approvals, the write chokepoint, the diff checks
-and the git gates are there in every permission mode; yolo only answers the
-approvals for you.
+CNTRL treats the agent as untrusted. If a web page or a file tricks an agent into
+running bad code, that code lands in a sandbox with no key, no secrets and no
+database. Without network access it has no network. With it, its traffic goes
+through the proxy. The checks on file writes and on git hold in every mode;
+`yolo` only answers the approvals for you.
 
-What it doesn't protect against: anything you approve, or let the triage
-reviewer or yolo approve; content the agent reads that steers it within what it
-is allowed to do; and a flaw in the hypervisor, the host kernel or CNTRL's own
-host code. [SECURITY-RESIDUAL-RISK.md](SECURITY-RESIDUAL-RISK.md) goes through
-the remaining risks in detail. Read it before giving the agent a new
-capability.
+It does not protect you from:
+
+- what you approve, or let Auto review or `yolo` approve;
+- text that steers an agent within what it is allowed to do;
+- a flaw in the hypervisor, the kernel, Docker or CNTRL's own server code.
+
+[SECURITY-RESIDUAL-RISK.md](SECURITY-RESIDUAL-RISK.md) lists the remaining risks
+one by one. Read it before you give an agent a new ability.
 
 ## Known limitations
 
@@ -432,10 +538,14 @@ capability.
   (`scripts/cntrl-image-rebuild.*`) isn't installed by the installer.
 - **Two instances on one host share the sandbox plumbing.** Their VMs use the
   same vsock port unless you set `CNTRL_VM_VSOCK_PORT` for one of them, so only
-  the instance that starts first can run VM turns, and Docker containers are
-  named after box numbers, which can repeat across instances.
-- **Docker is weaker isolation** than a VM, and computer and browser use act
-  with your own accounts and sessions on the sites and apps you grant.
+  the instance that starts first can run VM turns. Docker containers are named
+  after their project or chat, so two projects with the same name, or two chats
+  with the same number, collide.
+- **Docker is weaker isolation** than a VM (see
+  [Where agents run](#where-agents-run)).
+- **Computer and browser use** act with your own accounts and sessions on the
+  sites and apps you allow.
+- **An agent token can read every chat**, not only the runs it started.
 
 ## For developers
 
