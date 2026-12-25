@@ -52,6 +52,7 @@ NUDGE_AT = 0.8            # of the time or the tokens: "wrap up"
 KEEP_DONE = 500           # finished children remembered; the rest is in agent_runs
 RESULT_ROOM = 10_500      # of the 12,000 characters a tool result may have
 TICK_S, NEWS_S, BEAT_S = 1.0, 2.0, 15.0
+SETTLE_S = 20             # how long a run waits for the agents it stopped to wind up
 POSTING = 0               # Child.mail while its row is being written
 
 
@@ -678,6 +679,9 @@ async def _finish(kid: Child, res: dict | None, err: str | None) -> None:
     status, why = _outcome(kid, res, err)
     result = {"id": kid.cid, "name": kid.name, "status": status, "why": why}
     try:
+        # stopped, it told its own agents to stop: what they did is part of what it did,
+        # and they may be working in the copy that is about to be put away
+        await _until([k for k in _kids.values() if kid.cid in k.above], seconds=SETTLE_S)
         from . import agentcopies
         db = await get_db()
         try:
