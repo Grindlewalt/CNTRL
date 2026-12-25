@@ -1345,7 +1345,9 @@ async def test_tui_security_tabs_and_queue_verdicts_after_confirm(cfg):
         n0 = len(_posts(seen))
         await pilot.press("y")
         assert await _until(pilot, lambda: mounted_name(app.top) == "Confirm")
-        assert "evil.example" in app.top.question and "own allow list" in app.top.detail
+        # an approval writes the PROFILE's list (backend/egress.py _append_host)
+        assert "evil.example" in app.top.question and "Default" in app.top.question
+        assert "every project on it" in app.top.detail
         await pilot.press("n")
         await pilot.pause(0.2)
         assert len(_posts(seen)) == n0
@@ -2077,17 +2079,18 @@ async def test_tui_network_groups_by_project_with_allow_deny_and_baseline(cfg):
         rows = _rows(scr)
         demo = next(i for i, r in enumerate(rows) if "⌂ demo" in r)
         site = next(i for i, r in enumerate(rows) if "⌂ site" in r)
-        assert "Default" in rows[demo] and "allow 1" in rows[demo] and "deny 1" in rows[demo]
+        # what holds for it: its profile's lists (and what is still on the project itself)
+        assert "Default" in rows[demo] and "allow 2" in rows[demo] and "deny 2" in rows[demo]
         # each project's traffic sits under its own header
         assert "pypi.org" in rows[demo + 1] and "evil.example" in rows[site + 1]
         assert not scr.errors["network"]                      # no general row: quiet
         scr.select_key("Pdemo")
         d = _text(scr.query_one("#sec-detail"))
         assert "demo.dev" in d and "tracker.example" in d
-        assert "profile baseline allow: pypi.org" in d and "bad.example" in d
-        await pilot.press("e")
+        assert "always allow: pypi.org" in d and "bad.example" in d
+        await pilot.press("e")                                # edits the profile's lists
         assert await _modal(pilot, app, "Ask")
-        assert app.top.value == "demo.dev"
+        assert app.top.value == "demo.dev, pypi.org"
         await pilot.press("end", *", x.org", "enter")
         assert await _until(pilot, lambda: mounted_name(app.top) == "Ask"
                             and "DENY" in app.top.question)
@@ -2096,14 +2099,16 @@ async def test_tui_network_groups_by_project_with_allow_deny_and_baseline(cfg):
         assert not any(m == "PUT" for m, _, _ in _posts(seen))
         await pilot.press("y")
         assert await _until(pilot, lambda: (
-            "PUT", "/api/egress/policy/demo",
-            {"allow": ["demo.dev", "x.org"], "deny": ["tracker.example"]}) in _posts(seen))
+            "PUT", "/api/profiles/1",
+            {"allow_hosts": ["demo.dev", "pypi.org", "x.org"],
+             "deny_hosts": ["bad.example", "tracker.example"],
+             "service_placement": "per_project", "box_runtime": "kvm"}) in _posts(seen))
         # the no-project row is the Default profile, said as such (not a project)
         sub = _text(scr.query_one("#sec-sub"))
         assert "no project" in sub and "Default" in sub
 
 
-async def test_tui_network_allow_deny_a_host_and_promote(cfg):
+async def test_tui_network_allow_and_deny_a_host(cfg):
     pytest.importorskip("textual")
     seen: list = []
     app = jav3.build_tui("http://h:1", "session:sess", transport=_boxes_server(seen))
@@ -2111,7 +2116,7 @@ async def test_tui_network_allow_deny_a_host_and_promote(cfg):
         await pilot.pause(0.3)
         scr = await _screen(pilot, app, "/security network", "SecurityPage")
         assert await _until(pilot, lambda: any("⌂ site" in r for r in _rows(scr)))
-        # y on site's denied traffic: the project's own allow list
+        # y on site's denied traffic: onto its profile's allow list
         scr.select_key("e31")
         await pilot.press("y")
         assert await _modal(pilot, app, "Confirm")
@@ -2120,31 +2125,17 @@ async def test_tui_network_allow_deny_a_host_and_promote(cfg):
         assert await _until(pilot, lambda: ("POST", "/api/egress/allow",
                                             {"project": "site", "host": "evil.example"})
                             in _posts(seen))
-        # n on demo's traffic: appended to demo's own deny list
+        # n on demo's traffic: appended to its profile's deny list (the server moves a
+        # project's own entries there each time it starts)
         assert await _until(pilot, lambda: app.top is scr)
         scr.select_key("e30")
         await pilot.press("n")
         assert await _modal(pilot, app, "Confirm")
         await pilot.press("y")
         assert await _until(pilot, lambda: (
-            "PUT", "/api/egress/policy/demo",
-            {"deny": ["tracker.example", "pypi.org"]}) in _posts(seen))
-        # u on demo's policy row: a host, then a profile, then the promote route
-        assert await _until(pilot, lambda: app.top is scr)
-        scr.select_key("Pdemo")
-        await pilot.press("u")
-        assert await _modal(pilot, app, "Picker")
-        assert [r[1] for r in app.top.rows] == ["demo.dev", "tracker.example"]
-        await pilot.press("down", "enter")                    # tracker.example (deny)
-        assert await _until(pilot, lambda: mounted_name(app.top) == "Picker"
-                            and app.top.rows[0][0] == "own")
-        await pilot.press("enter")                            # its own profile
-        assert await _modal(pilot, app, "Confirm")
-        assert "deny" in app.top.question and "Default" in app.top.question
-        await pilot.press("y")
-        assert await _until(pilot, lambda: (
-            "POST", "/api/egress/policy/demo/promote",
-            {"host": "tracker.example", "list": "deny", "profile_id": None}) in _posts(seen))
+            "PUT", "/api/profiles/1",
+            {"deny_hosts": ["bad.example", "pypi.org"], "service_placement": "per_project",
+             "box_runtime": "kvm"}) in _posts(seen))
 
 
 async def test_tui_persistent_tree_mismatch_stop_and_revoke(cfg):

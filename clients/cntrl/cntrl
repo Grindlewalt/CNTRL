@@ -6491,8 +6491,8 @@ def build_tui(base: str, token: str, **kw):
     # /security (alias /review): the web app's Security area in eight tabs. The
     # queue is Review.jsx's (egress hosts waiting, git commit/remote requests
     # pending in every project, service and package requests, unacknowledged
-    # alerts, which carry the diff-gate flags); Network is each project's allow
-    # and deny lists over its profile's baseline with its egress feed; Logs is
+    # alerts, which carry the diff-gate flags); Network is each project's profile,
+    # whose allow and deny lists it shares, with its egress feed; Logs is
     # the whole security-event log; Secrets is SecretsPanel.jsx's list, names
     # and bound hosts only; Persistent is every box's non-OS process tree with
     # guest-reported vs host-verified bytes, and the approved services;
@@ -6776,6 +6776,12 @@ def build_tui(base: str, token: str, **kw):
             return "no project (shared box)"
         return "image builds (fixed policy)" if slug == IMAGE_BUILD else str(slug)
 
+    def _shared_by(prof: dict) -> str:
+        """Who a change to a profile's lists reaches: every project on it, by name."""
+        users = [str(x) for x in _jlist(prof.get("projects"))]
+        more = f" and {len(users) - 6} more" if len(users) > 6 else ""
+        return "every project on it" + (f" ({', '.join(users[:6])}{more})" if users else "")
+
     def _pkg_card(r: dict) -> str:
         """The server's one-line card ("installs into `dev` — used by: a, b"),
         or the same built from the row when an older server sends none."""
@@ -6801,7 +6807,7 @@ def build_tui(base: str, token: str, **kw):
         head = f"[$accent b]⌂ {_esc(slug)}[/]"
         if "project_allow" in p or "profile" in p:
             prof = p.get("profile") or {}
-            allow, deny = _jlist(p.get("project_allow")), _jlist(p.get("project_deny"))
+            allow, deny = _jlist(p.get("effective_allow")), _jlist(p.get("effective_deny"))
             off = f" {RED} network off [/]" if prof.get("network_off") else ""
             return (f"{head} [$text-muted]profile[/] [b]{_esc(prof.get('name') or '?')}[/]{off} "
                     f"[$text-muted]({_esc(prof.get('default') or '?')} by default) ·[/] "
@@ -6927,9 +6933,9 @@ def build_tui(base: str, token: str, **kw):
         COUNTED = ("queue", "secrets")    # tabs whose count shows in the header
         FOOT = {"queue": "[$primary]y[/] approve  [$primary]n[/] deny  "
                          "[$primary]a[/] acknowledge",
-                "network": "[$primary]p[/] project  [$primary]y[/] allow host  "
-                           "[$primary]n[/] deny host  [$primary]e[/] edit allow/deny  "
-                           "[$primary]u[/] promote to profile",
+                "network": "[$primary]p[/] project  [$primary]y[/] always allow  "
+                           "[$primary]h[/] allow 1 h  [$primary]n[/] deny  "
+                           "[$primary]e[/] edit the lists",
                 "logs": "[$primary]f[/] filter kind  [$primary]a[/] acknowledge",
                 "secrets": "[$primary]a[/] add  [$primary]h[/] hosts  "
                            "[$primary]v[/] new value  [$primary]d[/] delete",
@@ -6982,13 +6988,12 @@ def build_tui(base: str, token: str, **kw):
             Binding("a", "a", show=False),
             Binding("p", "project", show=False),
             Binding("f", "filter", show=False),
-            Binding("h", "hosts", show=False),
+            Binding("h", "hosts", show=False),         # allow 1 h; Secrets: a secret's hosts
             Binding("v", "rotate", show=False),
             Binding("d", "delete", show=False),
             Binding("s", "stop", show=False),
             Binding("e", "edit", show=False),
             Binding("b", "build", show=False),
-            Binding("u", "promote", show=False),
             Binding("l", "logs", show=False),
             Binding("o", "chat_open", show=False),      # Queue: the run's chat
             Binding("x", "stop_agent", show=False),     # Queue: stop the agent
@@ -7459,9 +7464,9 @@ def build_tui(base: str, token: str, **kw):
 
         @staticmethod
         def network_entries(policies: dict, events, general: str | None) -> list[dict]:
-            """Grouped by project: each project's policy row (its own allow and
-            deny lists over the profile baseline), then its traffic, newest
-            first; unattributed traffic last, under `general`."""
+            """Grouped by project: each project's policy row (its profile and the
+            lists it shares), then its traffic, newest first; unattributed
+            traffic last, under `general`."""
             by: dict[str, list[dict]] = {}
             for e in events:
                 by.setdefault(e.get("project_slug") or general or "", []).append(e)
@@ -7754,7 +7759,12 @@ def build_tui(base: str, token: str, **kw):
             if fn is not None:
                 return fn(e)
             if t == "egress":
-                lines = ["[$primary]y[/] allow this host   [$primary]n[/] reject", "",
+                no = r.get("refused")
+                lines = ["[$primary]n[/] reject" if no else
+                         "[$primary]y[/] always allow (every project on its profile)   "
+                         "[$primary]h[/] allow 1 h (this project only)   "
+                         "[$primary]n[/] reject", "",
+                         *([f"[$warning]cannot be allowed: {_esc(no)}[/]"] if no else []),
                          f"[b]{_esc(r.get('host') or '?')}[/]  asked by "
                          f"{_esc(r.get('project_slug') or 'general')}",
                          f"[$text-muted]{r.get('hit_count') or 0}× · first "
@@ -7986,20 +7996,22 @@ def build_tui(base: str, token: str, **kw):
             def ls(v):
                 v = _jlist(v)
                 return _esc(", ".join(v)) if v else "[$text-muted]none[/]"
+            own = _jlist(p.get("project_allow")), _jlist(p.get("project_deny"))
             return "\n".join([
-                "[$primary]e[/] edit this project's allow and deny lists   [$primary]u[/] "
-                "promote one of its hosts into a profile", "",
+                f"[$primary]e[/] edit the lists of [b]{_esc(prof.get('name') or '?')}[/], which "
+                f"{_esc(_shared_by(base))} shares", "",
                 f"[b]⌂ {_esc(slug)}[/]  profile [b]{_esc(prof.get('name') or '?')}[/] "
                 f"[$text-muted](default: {_esc(prof.get('default') or '?')}; deny beats "
                 "allow)[/]"
                 + (f"  {RED} network off: nothing leaves [/]" if prof.get("network_off")
                    else ""),
-                f"[$success]project allow:[/] {ls(p.get('project_allow'))}",
-                f"[$error]project deny:[/]  {ls(p.get('project_deny'))}",
-                f"[$text-muted]profile baseline allow:[/] {ls(base.get('allow_hosts'))}",
-                f"[$text-muted]profile baseline deny:[/]  {ls(base.get('deny_hosts'))}",
-                f"effective allow: {ls(p.get('effective_allow'))}",
-                f"effective deny:  {ls(p.get('effective_deny'))}"])
+                f"[$success]always allow:[/] {ls(base.get('allow_hosts'))}",
+                f"[$error]always deny:[/]  {ls(base.get('deny_hosts'))}",
+                # entries from before the lists moved to the profile (egress.py
+                # migrate_project_lists moves them each time the server starts)
+                *([f"[$text-muted]only {_esc(slug)}, until the server next starts and moves "
+                   f"them onto the profile:[/] allow {ls(own[0])} · deny {ls(own[1])}"]
+                  if any(own) else [])])
 
         def _detail_group(self, e) -> str:
             return ""
@@ -8181,6 +8193,10 @@ def build_tui(base: str, token: str, **kw):
                     return "[$primary]y[/] approve  [$primary]n[/] drop"
                 if e is not None and e["type"] == "page":
                     return "[$primary]y[/] publish  [$primary]n[/] reject"
+                if e is not None and e["type"] == "egress":
+                    return ("[$primary]n[/] reject" if e["raw"].get("refused") else
+                            "[$primary]y[/] always allow  [$primary]h[/] allow 1 h  "
+                            "[$primary]n[/] reject")
                 if e is not None:
                     return "[$primary]y[/] approve  [$primary]n[/] deny"
             return self.FOOT[self.tab]
@@ -8326,8 +8342,8 @@ def build_tui(base: str, token: str, **kw):
                         f"[b]{_esc((pol.get('profile') or {}).get('name') or '?')}[/]"
             elif not self.project and pol and "profile" in pol:
                 prof = pol.get("profile") or {}
-                line += ("  [$text-muted]grouped by project: each project's own allow and "
-                         "deny lists over its profile's baseline[/]\n[$text-muted]traffic "
+                line += ("  [$text-muted]grouped by project; the allow and deny lists are "
+                         "its profile's, shared by every project on it[/]\n[$text-muted]traffic "
                          "with no project (the shared box outside a turn) follows[/] "
                          f"[b]{_esc(prof.get('name') or '?')}[/] [$text-muted]("
                          f"{_esc(prof.get('default') or '?')} by default); allowing it "
@@ -8339,8 +8355,8 @@ def build_tui(base: str, token: str, **kw):
                          f"{len(_jlist(pol.get('effective_allow')))} allowed, "
                          f"{len(_jlist(pol.get('effective_deny')))} denied in effect[/]")
             elif not self.project:
-                line += ("  [$text-muted]grouped by project: each project's own allow and "
-                         "deny lists over its profile's baseline[/]")
+                line += ("  [$text-muted]grouped by project; the allow and deny lists are "
+                         "its profile's, shared by every project on it[/]")
                 if pol:
                     eff = pol.get("effective") or []
                     line += (f"\n[$text-muted]general baseline[/] [b]"
@@ -8365,7 +8381,7 @@ def build_tui(base: str, token: str, **kw):
                 line += (f"\n[$text-muted]last 24h:[/] [$success]{summ.get('allowed', 0)} "
                          f"allowed[/] [$text-muted]·[/] [$error]{summ.get('denied', 0)} "
                          f"denied[/] [$text-muted]·[/] [$warning]{summ.get('waiting', 0)} "
-                         "waiting[/] [$text-muted](distinct hosts; verdicts in Queue)[/]")
+                         "waiting[/] [$text-muted](distinct hosts)[/]")
             return line
 
         def on_resize(self, event) -> None:
@@ -8516,10 +8532,6 @@ def build_tui(base: str, token: str, **kw):
             elif self.tab == "network":
                 self._act(self._net_host(False))
 
-        def action_promote(self) -> None:
-            if self.tab == "network":
-                self._act(self._promote())
-
         def action_a(self) -> None:
             if self.tab in ("queue", "logs"):
                 self._act(self._ack())
@@ -8609,6 +8621,12 @@ def build_tui(base: str, token: str, **kw):
         def action_hosts(self) -> None:
             if self.tab == "secrets":
                 self._act(self._edit_hosts())
+            elif self.tab == "queue":
+                e = self.selected()
+                if e is not None and e["type"] == "egress":
+                    self._act(self._decide_host(e["raw"], "once"))
+            elif self.tab == "network":
+                self._act(self._net_once())
 
         def action_rotate(self) -> None:
             if self.tab == "secrets":
@@ -8639,8 +8657,9 @@ def build_tui(base: str, token: str, **kw):
                     ok = False
                 else:
                     self.last = r if isinstance(r, dict) else {}
-                    into = (f" (added to {r['added_to']})"
-                            if isinstance(r, dict) and r.get("added_to") else "")
+                    # an approved host: the answer names the profile whose list it is on now
+                    into = (f" for every project on {r['profile']}" if isinstance(r, dict)
+                            and r.get("added_to") and isinstance(r.get("profile"), str) else "")
                     self.status = f"[$success]{_esc(done + into)}[/]"
                     ok = True
             await self.load(self.tab, draw=False)
@@ -8697,37 +8716,7 @@ def build_tui(base: str, token: str, **kw):
                 return
             r = e["raw"]
             if e["type"] == "egress":
-                host, proj = r.get("host") or "?", r.get("project_slug") or "general"
-                body = None
-                if yes and (r.get("project_slug") or self.GENERAL) == self.GENERAL:
-                    # unattributed (the shared box, no turn): an approval writes a
-                    # project's own list, so the operator names the project
-                    slug = await self._pick_slug(
-                        f"{host} came from the shared box with no project: allow it for")
-                    if slug is None:
-                        return
-                    body, proj = {"project": slug}, slug
-                seen = (f"Asked {r.get('hit_count') or 0}× (first {full_ts(r.get('first_seen')) or '?'},"
-                        f" last {full_ts(r.get('last_seen')) or '?'}).")
-                review = (f" Reviewer: {r.get('triage_verdict')}"
-                          f"{' — ' + r['triage_reason'] if r.get('triage_reason') else ''}."
-                          if r.get("triage_verdict") else "")
-                if yes:
-                    q = f"Allow {host} for {proj}?"
-                    detail = (f"Adds exactly '{host}' to {proj}'s own allow list (its "
-                              "profile's baseline is unchanged; a deny on either still "
-                              f"wins). {proj}'s boxes may then reach {host} through the "
-                              f"proxy, any method and path. {seen}{review}")
-                else:
-                    q = f"Reject {host} for {proj}?"
-                    detail = (f"Nothing is added to any allowlist; {host} stays blocked. If "
-                              f"the guest asks for it again it re-queues. {seen}{review}")
-                verb = "approve" if yes else "reject"
-                if await self._confirm(q, detail):
-                    await self._send("POST", f"/api/egress/pending/{r.get('id')}/{verb}",
-                                     f"{'allowed' if yes else 'rejected'} {host}"
-                                     + (f" for {proj}" if body else ""),
-                                     **({"json": body} if body else {}))
+                await self._decide_host(r, "always" if yes else "reject")
                 return
             slug, rid = r.get("project_slug") or "?", r.get("id")
             remote = r.get("kind") == "remote"
@@ -8768,6 +8757,91 @@ def build_tui(base: str, token: str, **kw):
             if await self._confirm(q, detail):
                 await self._send("POST", f"/api/projects/{slug}/git/requests/{rid}/{verb}",
                                  f"{'approved' if yes else 'rejected'} request #{rid}")
+
+        async def _decide_host(self, r: dict, verb: str) -> None:
+            """A host a box asked for, answered: "always" puts it on the PROFILE's allow
+            list (backend/egress.py approve_host: every project on the profile gets it),
+            "once" lets it through for this one project for an hour and writes no list,
+            "reject" leaves it blocked."""
+            host, proj = r.get("host") or "?", r.get("project_slug") or self.GENERAL
+            if verb != "reject" and r.get("refused"):
+                self._fail(f"{host} cannot be allowed: {r['refused']}")
+                return
+            body = {}
+            if verb != "reject" and proj == self.GENERAL:
+                # unattributed (the shared box, no turn): the operator names the project
+                proj = await self._pick_slug(
+                    f"{host} came from the shared box with no project: allow it for")
+                if proj is None:
+                    return
+                body["project"] = proj
+            seen = (f"Asked {r.get('hit_count') or 0}× (first {full_ts(r.get('first_seen')) or '?'},"
+                    f" last {full_ts(r.get('last_seen')) or '?'}).")
+            if r.get("triage_verdict"):
+                seen += (f" Reviewer: {r['triage_verdict']}"
+                         f"{' — ' + r['triage_reason'] if r.get('triage_reason') else ''}.")
+            if verb == "reject":
+                q = f"Reject {host} for {_slug_says(proj)}?"
+                detail = (f"No list changes; {host} stays blocked. If a box asks for it again "
+                          f"it comes back here. {seen}")
+            elif verb == "once":
+                body["once"] = True
+                q = f"Allow {host} for {proj} for 1 hour?"
+                detail = (f"Only {proj}, and no list changes. After the hour it is blocked "
+                          f"again, and comes back here if a box asks for it. {seen}")
+            else:
+                prof = await self._profile_of(proj)
+                if prof is None:
+                    return
+                q, detail = self._allow_words(host, proj, prof)
+                detail += f" For {proj} alone, for an hour: h. {seen}"
+            if not await self._confirm(q, detail):
+                return
+            done = {"always": f"allowed {host}", "reject": f"rejected {host}",
+                    "once": f"allowed {host} for {proj} for 1 hour"}[verb]
+            await self._send("POST", f"/api/egress/pending/{r.get('id')}/"
+                             + ("reject" if verb == "reject" else "approve"), done,
+                             **({"json": body} if body else {}))
+
+        async def _profile_of(self, slug: str) -> dict | None:
+            """The security profile `slug` runs under, read now: a row of /api/profiles
+            (its lists and the projects on it), or the id and name the policy route gives
+            when that has none. Traffic with no project runs under the default profile.
+            None (and the reason in the head) when the server does not say."""
+            try:
+                with contextlib.suppress(CliError):
+                    self.profiles = ((await self.app.api("GET", "/api/profiles") or {})
+                                     .get("profiles") or [])
+                prof = next((p for p in self.profiles
+                             if (p.get("is_default") if slug == self.GENERAL
+                                 else slug in _jlist(p.get("projects")))), None)
+                if prof is None:
+                    own = (await self.app.api("GET", f"/api/egress/policy/{slug}")
+                           or {}).get("profile") or {}
+                    prof = next((p for p in self.profiles if p.get("id") == own.get("id")), own)
+            except CliError as e:
+                self._fail(str(e))
+                return None
+            return prof
+
+        @staticmethod
+        def _allow_words(host: str, slug: str, prof: dict) -> tuple[str, str]:
+            """(question, detail) for "always allow": what is written, and who gets it."""
+            name = prof.get("name") or "its profile"
+            return (f"Always allow {host} on {slug}'s profile, {name}?",
+                    f"Adds '{host}' to the allow list of the profile {name}, so "
+                    f"{_shared_by(prof)} may reach it through the proxy, any method and path, "
+                    "until you take it off (Network, e). A deny for the same host still wins."
+                    + (" This profile has the network off, so nothing leaves until that changes."
+                       if prof.get("network_off") else ""))
+
+        async def _save_lists(self, prof: dict, done: str, **lists) -> bool:
+            """PUT a profile's allow_hosts / deny_hosts; what is not named keeps its value
+            (the route refuses a body without these two, profiles.validate)."""
+            return await self._send(
+                "PUT", f"/api/profiles/{prof.get('id')}", done,
+                json={**lists, "service_placement": prof.get("service_placement"),
+                      "box_runtime": prof.get("box_runtime")})
 
         # -- the run cards' actions (backend/secactions.py) --------------------------------
 
@@ -8962,7 +9036,7 @@ def build_tui(base: str, token: str, **kw):
                 self.status = f"[$error]{_esc(str(e))}[/]"
                 self.render_chrome()
                 return
-            rows = [("*", "all projects", "the general baseline policy")] + [
+            rows = [("*", "all projects", "every project's traffic")] + [
                 (p["slug"], p.get("name") or p["slug"], p["slug"]) for p in ps if p.get("slug")]
             v = await self.app.push_screen_wait(Picker("Network: which project", rows,
                                                        self.project or "*"))
@@ -9298,28 +9372,36 @@ def build_tui(base: str, token: str, **kw):
             if e is None:
                 return
             slug, p = e["raw"]["slug"], e["raw"].get("policy") or {}
-            if not ("project_allow" in p or "profile" in p):
-                self._fail("this server has no per-project allow/deny lists yet")
+            prof = await self._profile_of(slug)
+            if prof is None:
                 return
+            name = prof.get("name") or "?"
+            if "allow_hosts" not in prof:
+                self._fail(f"could not read the lists of {slug}'s profile")
+                return
+            # entries still on the project itself (from before the lists moved to the
+            # profile) are edited with the rest and end up where the server keeps them
+            own = _jlist(p.get("project_allow")), _jlist(p.get("project_deny"))
             allow = await self.app.push_screen_wait(Ask(
-                f"{slug}: hosts to ALLOW, comma-separated",
-                value=", ".join(_jlist(p.get("project_allow")))))
+                f"Profile {name}: hosts to ALLOW, comma-separated",
+                value=", ".join(sorted({*own[0], *_jlist(prof.get("allow_hosts"))}))))
             if allow is None:
                 return
             deny = await self.app.push_screen_wait(Ask(
-                f"{slug}: hosts to DENY, comma-separated (deny beats allow)",
-                value=", ".join(_jlist(p.get("project_deny")))))
+                f"Profile {name}: hosts to DENY, comma-separated (deny beats allow)",
+                value=", ".join(sorted({*own[1], *_jlist(prof.get("deny_hosts"))}))))
             if deny is None:
                 return
             al, dn = self._hosts(allow), self._hosts(deny)
-            prof = (p.get("profile") or {}).get("name") or "its profile"
             if await self._confirm(
-                    f"Save {slug}'s egress lists?",
-                    f"{slug} only: allow {', '.join(al) or 'nothing extra'}; deny "
-                    f"{', '.join(dn) or 'nothing extra'}. {prof}'s baseline is unchanged; "
-                    "deny beats allow."):
-                await self._send("PUT", f"/api/egress/policy/{slug}", f"saved {slug}'s lists",
-                                 json={"allow": al, "deny": dn})
+                    f"Save the lists of the profile {name}?",
+                    f"Allow {', '.join(al) or 'nothing'}; deny {', '.join(dn) or 'nothing'}. "
+                    f"They hold for {_shared_by(prof)}. Deny beats allow."):
+                if await self._save_lists(prof, f"saved the lists of {name}",
+                                          allow_hosts=al, deny_hosts=dn) and any(own):
+                    await self._send("PUT", f"/api/egress/policy/{slug}",
+                                     f"saved the lists of {name}",
+                                     json={"allow": [], "deny": []})
 
         async def _pick_slug(self, title: str) -> str | None:
             """A project, picked from /api/projects (never the image-build
@@ -9336,97 +9418,73 @@ def build_tui(base: str, token: str, **kw):
                 return None
             return await self.app.push_screen_wait(Picker(title, rows))
 
-        def _policy_of(self, slug: str) -> dict:
-            e = next((x for x in self.entries["network"] if x["type"] == "policy"
-                      and x["raw"]["slug"] == slug), None)
-            return (e["raw"].get("policy") or {}) if e else {}
-
-        async def _net_host(self, allow: bool) -> None:
-            """y / n on a traffic row: put its host on the project's OWN allow
-            (POST /api/egress/allow) or deny list (PUT the policy's deny)."""
+        def _net_row(self) -> tuple[str, str] | None:
+            """(host, project) of the traffic row picked, or None."""
             e = self.selected()
-            if e is None or e["type"] != "net":
-                return
-            r = e["raw"]
-            host, slug = r.get("host") or "", r.get("project_slug") or self.GENERAL
-            if not host:
-                return
+            if e is None or e["type"] != "net" or not e["raw"].get("host"):
+                return None
+            slug = e["raw"].get("project_slug") or self.GENERAL
             if slug == IMAGE_BUILD:
                 self._fail("image builds have a fixed policy: the registries only")
+                return None
+            return e["raw"]["host"], slug
+
+        async def _net_host(self, allow: bool) -> None:
+            """y / n on a traffic row: put its host on the allow list (POST
+            /api/egress/allow) or the deny list (PUT the profile) of the project's
+            PROFILE. A deny on the project alone would not last: the server moves the
+            projects' own entries onto their profile each time it starts."""
+            row = self._net_row()
+            if row is None:
                 return
-            if slug == self.GENERAL:
-                slug = await self._pick_slug(
-                    f"{host} came with no project: {'allow' if allow else 'deny'} it for")
+            host, slug = row
+            if allow and slug == self.GENERAL:
+                slug = await self._pick_slug(f"{host} came with no project: allow it for")
                 if slug is None:
                     return
+            prof = await self._profile_of(slug)
+            if prof is None:
+                return
             if allow:
-                if await self._confirm(
-                        f"Allow {host} for {slug}?",
-                        f"Adds exactly '{host}' to {slug}'s own allow list. Its profile's "
-                        "baseline is unchanged, and a deny on either list still wins."):
+                if await self._confirm(*self._allow_words(host, slug, prof)):
                     await self._send("POST", "/api/egress/allow", f"allowed {host}",
                                      json={"project": slug, "host": host})
                 return
-            pol = self._policy_of(slug)
-            if not pol:
-                try:
-                    pol = await self.app.api("GET", f"/api/egress/policy/{slug}") or {}
-                except CliError as err:
-                    self._fail(str(err))
-                    return
-            deny = _jlist(pol.get("project_deny"))
+            name = prof.get("name") or "?"
+            if "deny_hosts" not in prof:
+                self._fail(f"could not read the lists of the profile {name}")
+                return
+            deny = _jlist(prof.get("deny_hosts"))
             if host in deny:
-                self._fail(f"{host} is already on {slug}'s deny list")
+                self._fail(f"{host} is already on the deny list of the profile {name}")
                 return
             if await self._confirm(
-                    f"Deny {host} for {slug}?",
-                    f"Adds '{host}' to {slug}'s own deny list (deny beats allow, the "
-                    "profile's lists included). Its other lists are unchanged."):
-                await self._send("PUT", f"/api/egress/policy/{slug}", f"denied {host}",
-                                 json={"deny": deny + [host]})
+                    f"Deny {host} on the profile {name}?",
+                    f"Adds '{host}' to its deny list, so {_shared_by(prof)} is refused it, "
+                    "also where an allow list has it (deny beats allow). e takes it off "
+                    "again."):
+                await self._save_lists(prof, f"denied {host} for every project on {name}",
+                                       deny_hosts=sorted({*deny, host}))
 
-        async def _promote(self) -> None:
-            """u on a project's policy row: move one host from its own list onto a
-            profile's list of the same kind (POST .../promote)."""
-            e = self.selected()
-            if e is None or e["type"] != "policy":
+        async def _net_once(self) -> None:
+            """h on a traffic row: the hour is an answer to a waiting request, so find
+            the one for this host (the route takes no other)."""
+            row = self._net_row()
+            if row is None:
                 return
-            slug, p = e["raw"]["slug"], e["raw"].get("policy") or {}
-            rows = ([(f"allow\t{h}", h, "on its allow list")
-                     for h in _jlist(p.get("project_allow"))]
-                    + [(f"deny\t{h}", h, "on its deny list")
-                       for h in _jlist(p.get("project_deny"))])
-            if not rows:
-                self._fail(f"{slug} has no host of its own to promote")
+            host, slug = row
+            try:
+                rows = (await self.app.api("GET", "/api/egress/pending") or {}).get("pending")
+            except CliError as e:
+                self._fail(str(e))
                 return
-            pick = await self.app.push_screen_wait(Picker(
-                f"{slug}: which host goes up to a profile", rows))
-            if pick is None:
+            r = next((x for x in rows or [] if x.get("host") == host
+                      and (x.get("project_slug") or self.GENERAL) == slug), None)
+            if r is None:
+                self._fail(f"{host} is not waiting for you, so there is nothing to let "
+                           "through for an hour; y always allows it")
                 return
-            which, host = pick.split("\t", 1)
-            own = p.get("profile") or {}
-            prows = [("own", f"{own.get('name') or '?'} (its own profile)",
-                      "every project on it gets the host")]
-            prows += [(str(x.get("id")), x.get("name") or "?",
-                       f"{len(_jlist(x.get('projects')))} project(s)")
-                      for x in self.profiles if x.get("id") != own.get("id")]
-            pid = await self.app.push_screen_wait(Picker(f"Promote {host} into", prows))
-            if pid is None:
-                return
-            target = next((x for x in self.profiles if str(x.get("id")) == pid), None)
-            name = own.get("name") if pid == "own" else (target or {}).get("name") or pid
-            users = ", ".join(_jlist((target or next(
-                (x for x in self.profiles if x.get("id") == own.get("id")), {})
-            ).get("projects"))) or "no other project"
-            if await self._confirm(
-                    f"Promote {host} to {name}'s {which} list?",
-                    f"Moves '{host}' off {slug}'s own {which} list onto profile {name}'s: "
-                    f"every project on {name} ({users}) is then under it. A profile "
-                    "change; it is logged as profile_changed."):
-                await self._send("POST", f"/api/egress/policy/{slug}/promote",
-                                 f"promoted {host} to {name}",
-                                 json={"host": host, "list": which,
-                                       "profile_id": None if pid == "own" else int(pid)})
+            await self._decide_host(r, "once")
 
         def _profile(self) -> dict | None:
             e = self.selected()
@@ -9456,8 +9514,8 @@ def build_tui(base: str, token: str, **kw):
                     f"{p.get('default_verdict') or '?'}, box runtime {rt}"
                     + (" (less isolated than a VM)" if rt == "docker" else "")
                     + f", service placement {p.get('service_placement') or '?'}, secrets "
-                    f"{', '.join(_jlist(p.get('secrets'))) or 'none'}. Its own allow/deny "
-                    "lists stay."):
+                    f"{', '.join(_jlist(p.get('secrets'))) or 'none'}. Its allow and deny "
+                    f"lists are then {p.get('name')}'s too, not its old profile's."):
                 await self._send("PUT", f"/api/projects/{slug}/profile",
                                  f"{slug} now uses {p.get('name')}",
                                  json={"profile_id": p.get("id")})
