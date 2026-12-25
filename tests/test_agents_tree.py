@@ -250,6 +250,25 @@ async def test_status_of_running_stopped_failed_and_lost_nodes(client):
     assert active == {running, local}
 
 
+async def test_a_chat_turn_that_failed_is_not_done(client):
+    """chat._persist_failure leaves an assistant row, so the transcript ends on an
+    answer that is none: it read as done."""
+    cid = await _conv(title="a chat run as an agent", agent="builder")
+    await _say(cid, "user", "go")
+    db = await get_db()
+    try:
+        await chat_mod._persist_failure(db, cid, "the provider refused the key", None, 0, None)
+    finally:
+        await db.close()
+    nodes = {n["id"]: n for n in (await _tree(client, scope="all"))["nodes"]}
+    assert nodes[cid]["status"] == "failed"
+    # the operator went on: the next answer decides again
+    await _say(cid, "user", "again")
+    await _say(cid, "assistant", "here it is")
+    nodes = {n["id"]: n for n in (await _tree(client, scope="all"))["nodes"]}
+    assert nodes[cid]["status"] == "done"
+
+
 # --- scopes -----------------------------------------------------------------------
 
 async def test_finished_scope_pages_newest_first_with_a_total(client):

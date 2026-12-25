@@ -39,6 +39,7 @@ import asyncio
 import json
 import re
 
+from . import compaction
 from .db import get_db
 
 TITLE_CHARS = 60
@@ -307,9 +308,9 @@ def title_of(r: dict, plans: Plans) -> str:
 
 
 def _ended_status(r: dict, plans: Plans) -> str:
-    """How a node that is not running ended. Errors are not persisted by the
-    turn paths (they go to the stream), so a transcript that ends on the
-    operator's/task's message is a turn that died."""
+    """How a node that is not running ended. A chat turn that died leaves an
+    assistant row saying so (chat._persist_failure); an agent run leaves nothing,
+    so a transcript that ends on the task's message is a run that died too."""
     p = plans.heads.get(r["id"])
     if p is not None:
         return p["status"] if p["status"] in ("done", "failed", "stopped") else "stopped"
@@ -322,8 +323,10 @@ def _ended_status(r: dict, plans: Plans) -> str:
     if r["kind"] == "head":
         return "stopped"         # no rollup and no budget: the job was lost
     if r.get("last_role") == "assistant":
-        return "stopped" if (r.get("last_head") or "").startswith(INTERRUPTED_PREFIX) \
-            else "done"
+        head = r.get("last_head") or ""
+        if compaction.is_failed_turn(head):
+            return "failed"
+        return "stopped" if head.startswith(INTERRUPTED_PREFIX) else "done"
     return "failed"
 
 
