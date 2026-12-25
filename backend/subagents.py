@@ -39,7 +39,7 @@ from . import agentresults, agentslots, bus, runtime
 from .agent import budget as budget_mod
 from .config import settings
 from .db import get_db
-from .vm import broker
+from .vm import boxes, broker
 from .vm import turn as vm_turn
 
 log = logging.getLogger("cntrl.subagents")
@@ -109,6 +109,7 @@ class Child:
     ended: float | None = None
     result: dict | None = None
     runner: asyncio.Task | None = None
+    placed: asyncio.Event = field(default_factory=asyncio.Event)   # has its box, or waits for it
     stopping: bool = False
     limit: str | None = None      # the limit of its own that ended it
     waiters: int = 0              # calls waiting for it now
@@ -136,7 +137,8 @@ class Child:
         elif kind == "tool_result":
             self.doing = "thinking"
         elif kind == "waiting":
-            self.doing = "waiting for its own agents"
+            self.doing = ev["reason"] if ev.get("reason") else (
+                "waiting for its own agents" if "for" in ev else "thinking")
 
     def stop(self, why: str | None) -> bool:
         if self.over or self.stopping:
@@ -394,7 +396,6 @@ async def spawn(tasks, context: str = "", wait_for_all: bool = False) -> str:
     opened: list[int] = []
     try:
         above = await _above(db, parent)
-        here = runtime.active_project.get()
         for i, spec in enumerate(specs, 1):
             if bad:
                 break
@@ -448,7 +449,9 @@ async def spawn(tasks, context: str = "", wait_for_all: bool = False) -> str:
                 cid=cid, parent=parent, above=above, batch=batch, name=name, agent=agent,
                 task=task, shared=context or "", project=slug, schema=spec["schema"],
                 seconds=spec["seconds"], budget=Share(money, spec["tokens"]),
-                taint=broker.Detached(tainted=dirty, nav=broker._nav_tainted.get(op)),
+                taint=broker.Detached(tainted=dirty, nav=broker._nav_tainted.get(op),
+                                      box=boxes.turn_key(slug, parent, op,
+                                                         runtime.artifact_slug.get())),
                 copy_key=key, copy_base=bases.get(slug) if key else None,
                 actor=_actor(above)))
         opened.clear()
@@ -461,7 +464,7 @@ async def spawn(tasks, context: str = "", wait_for_all: bool = False) -> str:
         _kids[kid.cid] = kid
         vm_turn.keep_live(kid.cid)
     ready = asyncio.Event()
-    crew = asyncio.create_task(_crew(kids, here, ready))
+    crew = asyncio.create_task(_crew(kids, ready))
     _crews.add(crew)
     crew.add_done_callback(_crews.discard)
     try:
@@ -519,25 +522,49 @@ async def _workspace(key: str | None):
             _doors.pop(key, None)
 
 
-async def _crew(kids: list[Child], here: str | None, ready: asyncio.Event) -> None:
-    """One batch, from its first child to its last: holds the files the children
-    share, and brings their writes home while they work (the turn that would have
-    done it may be over)."""
+@contextlib.asynccontextmanager
+async def _box(kid: Child):
+    """Hold the child's box from before it queues to work until it is over. The turn
+    that spawned it may be gone by then, and a box nobody is bound to is stopped, or
+    handed to whoever needs room. Waiting for one is the child's wait, not its
+    parent's (`placed`), and takes no slot."""
+    key, op = kid.taint.box, f"job:agent-{kid.cid}"
+    if not key or not boxes.enabled():
+        yield
+        return
+    async with contextlib.aclosing(boxes.turn_box(key)) as room:
+        async for what, got in room:
+            if what == "box":
+                boxes.bind_op(op, got, key)          # no await between the two
+            else:
+                kid.doing = got
+                vm_turn.say_queued(kid.cid, got)
+                kid.placed.set()
+    kid.doing = ""
+    try:
+        yield
+    finally:
+        boxes.unbind_op(op)
+
+
+async def _crew(kids: list[Child], ready: asyncio.Event) -> None:
+    """One batch, from its first child to its last. Brings home what the children
+    write while they work: the turn that would have done it may be over."""
     shared = sorted({_workplace(k.project) for k in kids if k.project and not k.copy_key})
     from . import orchestrator
     try:
-        async with contextlib.AsyncExitStack() as held:
-            for key in shared:
-                await held.enter_async_context(_workspace(key))
-            for k in kids:
-                k.runner = asyncio.create_task(_drive(k))
-            ready.set()
-            left = {k.runner for k in kids}
-            while left:
-                _, left = await asyncio.wait(
-                    left, timeout=settings.turn_flush_seconds or None)
-                for key in shared if left else ():
-                    await orchestrator.flush_workspace(key)
+        for k in kids:
+            k.runner = asyncio.create_task(_drive(k))
+        # the parent's turn goes on (and may end) once each has hold of its box and
+        # its files, or has to wait for a box
+        for k in kids:
+            await k.placed.wait()
+        ready.set()
+        left = {k.runner for k in kids}
+        while left:
+            _, left = await asyncio.wait(left, timeout=settings.turn_flush_seconds or None)
+            for key in shared if left else ():
+                await orchestrator.flush_workspace(key)
     except Exception as e:  # noqa: BLE001 — the children must end with a reason, not hang
         log.exception("batch %s", kids[0].batch)
         for k in kids:
@@ -591,33 +618,38 @@ async def _drive(kid: Child) -> None:
     try:
         if kid.stopping:                # before it had a task to cancel
             raise asyncio.CancelledError
-        async with agentslots.held(kid.op, budget_mod.active_op_id.get() or kid.op,
-                                   lambda why: vm_turn.say_queued(kid.cid, why)):
-            kid.started, kid.state = time.monotonic(), "running"
-            if kid.copy_key:
-                await agentcopies.create(kid.project, kid.batch, kid.copy_key, kid.copy_base)
-            async with _workspace(kid.copy_key):
-                run = asyncio.create_task(agents_run._run_headless(
-                    kid.agent, kid.task, kid.project, opened=(kid.cid, kid.project),
-                    shared=kid.shared, detached=kid.taint, on_event=kid.saw,
-                    check=agentresults.checker(kid.schema),
-                    **({"work_key": kid.copy_key} if kid.copy_key else {})))
-                try:
-                    await _watch(kid, run)
-                finally:
-                    if not run.done():
-                        run.cancel()
-                        await asyncio.wait({run})
-                    if not await agentcopies.bring_home(kid.copy_key):
-                        lost = True
-                if not run.cancelled():
-                    res = run.result()
+        # the box, then the files it shares with its siblings (each of them holds them, so
+        # they are there from the first to the last), and a slot only after both
+        async with _box(kid), _workspace(None if kid.copy_key else _workplace(kid.project)):
+            kid.placed.set()
+            async with agentslots.held(kid.op, budget_mod.active_op_id.get() or kid.op,
+                                       lambda why: vm_turn.say_queued(kid.cid, why)):
+                kid.started, kid.state = time.monotonic(), "running"
+                if kid.copy_key:
+                    await agentcopies.create(kid.project, kid.batch, kid.copy_key, kid.copy_base)
+                async with _workspace(kid.copy_key):
+                    run = asyncio.create_task(agents_run._run_headless(
+                        kid.agent, kid.task, kid.project, opened=(kid.cid, kid.project),
+                        shared=kid.shared, detached=kid.taint, on_event=kid.saw,
+                        check=agentresults.checker(kid.schema),
+                        **({"work_key": kid.copy_key} if kid.copy_key else {})))
+                    try:
+                        await _watch(kid, run)
+                    finally:
+                        if not run.done():
+                            run.cancel()
+                            await asyncio.wait({run})
+                        if not await agentcopies.bring_home(kid.copy_key):
+                            lost = True
+                    if not run.cancelled():
+                        res = run.result()
     except asyncio.CancelledError:
         pass                    # stop(): the only one who cancels this, and only once
     except Exception as e:  # noqa: BLE001 — a child that dies is a result, not a crash
         log.warning("agent %s (%s) failed: %s: %s", kid.cid, kid.name, type(e).__name__, e)
         err = str(e) or repr(e)
     finally:
+        kid.placed.set()
         budget_mod.release(kid.op)
     if lost and err is None:
         kid.limit = kid.limit or "its last changes could not be fetched from the box"
@@ -976,7 +1008,7 @@ def _line(k: Child, depth: int = 0) -> str:
         return (head + f"{k.state} · {took}" + (f" · {k.why}" if k.why else "")
                 + ("" if k.collected else " · result not read yet"))
     if k.started is None:
-        return head + (agentslots.queued(k.op) or "starting")
+        return head + (agentslots.queued(k.op) or k.doing or "starting")
     return (head + f"working {_took(time.monotonic() - k.started)} · {k.calls} calls · "
             f"{k.budget.input_tokens + k.budget.output_tokens:,} tokens"
             + (f" · now: {k.doing}" if k.doing else ""))

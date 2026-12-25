@@ -119,6 +119,7 @@ async def run_agent_turn(conversation_id, system_prompt, history, *, tools=None,
     final = None
     # its slot counts against whoever spawned it, or against itself
     ticket = agentslots.enter(op_id, envelope.parent_op or op_id)
+    no_box = False                # it waits for a box, and holds no slot for that
     try:
         wait = 0.0
         while not await ticket.wait(wait):
@@ -150,6 +151,18 @@ async def run_agent_turn(conversation_id, system_prompt, history, *, tools=None,
                 elif ev["type"] == "tool_result":
                     nm, ar = pending.pop(ev.get("id"), (ev.get("name"), {}))
                     await on_tool_call(nm, ar, ev.get("result", ""))
+            if ev["type"] == "waiting":
+                # for a box, or (no reason) it has one. The box comes first and the
+                # slot after it, so that neither queue can hold up the other
+                if ev.get("reason") and not no_box:
+                    no_box = True
+                    agentslots.aside(op_id)
+                elif not ev.get("reason") and no_box:
+                    no_box = False
+                    ticket, wait = agentslots.back(op_id), 0.0
+                    while not await ticket.wait(wait):
+                        yield say_queued(conversation_id, ticket.reason())
+                        wait = agentslots.QUEUE_BEAT_S
             if ev["type"] == "final":
                 # held until the loop is really over: only then is it known
                 # which operator messages it will never drain
@@ -166,6 +179,8 @@ async def run_agent_turn(conversation_id, system_prompt, history, *, tools=None,
             bus.publish(chan, {**shown, "conversation_id": conversation_id})
             yield final
     finally:
+        if no_box:
+            agentslots.back(op_id, queue=False)
         agentslots.leave(op_id)
         agentmsg.forget_operator_inbox(conversation_id)
         _live.discard(conversation_id)

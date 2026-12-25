@@ -388,7 +388,7 @@ async def test_children_that_share_the_project_hold_its_files_for_the_whole_batc
         return "ok"
     Guest(monkeypatch, lambda g: work)
     await chat.agents("batch", tasks=["a", "b"])
-    assert chat.held == [SLUG]                         # before the call returned
+    assert set(chat.held) == {SLUG}                    # before the call returned
     chat.end()
     gate.set()
     await _settle()

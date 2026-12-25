@@ -70,9 +70,13 @@ class Detached:
     the ledger entry is kept here and passed on when the parent does read it
     (subagents.py). `tainted` going in is the parent's own state at the spawn:
     the brief may be a paraphrase of a web page the parent has forgotten by the
-    time the child starts."""
+    time the child starts.
+
+    `box`: what its box is found by (boxes.turn_key), settled at the spawn. Outside a
+    project that is its parent's box, which cannot be read off a parent that is gone."""
     tainted: bool = False
     nav: str | None = None
+    box: str | None = None
 
 
 _envelopes: dict[str, TurnEnvelope] = {}

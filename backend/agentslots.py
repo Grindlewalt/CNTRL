@@ -10,12 +10,15 @@ what ONE box may use). Those protect the host from a build that runs away; this
 one bounds how many loops are thinking, reading and running commands at the same
 time across all of them.
 
-Three rules keep it honest:
+These rules keep it honest:
 
 - An agent that is WAITING holds no slot. A parent waiting for its children, or
   for the operator, gives its slot up for the wait (`parked`) and takes one back
   after. Without that, as many waiting parents as there are slots would stop every
   child they wait for, for good.
+  The same for one waiting for a box (boxes.turn_box, the queue for room on this
+  machine): it gives its slot up and asks again once it has the box. So whoever
+  holds a slot has its box, and the two queues cannot wait for each other.
 - The queue is fair between parents, not between agents: a free slot goes to the
   parent with the fewest agents working (the one served longest ago on a tie), so
   one that asked for fifty does not hold up one that asked for two.
@@ -169,6 +172,32 @@ def leave(op: str) -> None:
     _grant()
 
 
+def aside(op: str) -> None:
+    """The turn `op` starts to wait for something: its slot is free. Pair it with
+    back()."""
+    if op not in _turns:
+        return
+    _parked[op] = _parked.get(op, 0) + 1
+    if _held.pop(op, None) is not None:
+        _grant()
+
+
+def back(op: str, *, queue: bool = True) -> Ticket:
+    """The wait is over: a ticket for its slot (granted at once when it has nothing to
+    wait for). Without `queue` it just has it again: for a turn that is ending, whose
+    leave() is about to take it back."""
+    t = Ticket(op, _turns.get(op, op), back=True)
+    n = _parked.pop(op, 0) - 1
+    if n > 0:
+        _parked[op] = n
+    elif op in _turns and op not in _held:
+        if queue:
+            return _ask(t)
+        _held[op] = _turns[op]
+    t.granted.set()
+    return t
+
+
 @contextlib.asynccontextmanager
 async def parked(op: str | None):
     """Wait for something without holding a slot. Nothing to do for a turn that has
@@ -176,9 +205,7 @@ async def parked(op: str | None):
     if op not in _turns:
         yield
         return
-    _parked[op] = _parked.get(op, 0) + 1
-    if _held.pop(op, None) is not None:
-        _grant()
+    aside(op)
     gone = False
     try:
         yield
@@ -186,16 +213,9 @@ async def parked(op: str | None):
         gone = True
         raise
     finally:
-        _parked[op] -= 1
-        if _parked[op] <= 0:
-            del _parked[op]
-            if op in _turns and op not in _held:
-                if gone:
-                    # the call was cancelled: most likely the turn is ending, and
-                    # leave() takes this back. It must not queue here to find out
-                    _held[op] = _turns[op]
-                else:
-                    await _ask(Ticket(op, _turns[op], back=True)).wait()
+        # a cancelled call: most likely the turn is ending, and it must not queue here
+        # to find out
+        await back(op, queue=not gone).wait()
 
 
 def queued(op: str) -> str | None:
