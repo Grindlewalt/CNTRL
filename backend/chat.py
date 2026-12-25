@@ -1118,6 +1118,7 @@ async def _run_chat_turn(conversation_id: int, ephemeral: bool,
 
         sink = db_tool_sink(db, conversation_id)
         pending_tool: dict = {}
+        reasoning = None      # of the answer, kept with it (messages.deepseek_reasoning)
         # the text between the tool calls is kept after the turn (an incognito
         # turn keeps nothing: it is wiped, and these rows would outlive it)
         rec = narration.Recorder(db, conversation_id, enabled=not ephemeral)
@@ -1129,6 +1130,7 @@ async def _run_chat_turn(conversation_id: int, ephemeral: bool,
                     # a 402 reaches here as the guest loop's wrapped error text;
                     # the operator reads the plain "balance is empty" line
                     final_content = provider_balance.tidy(event["content"])
+                    reasoning = event.get("reasoning")
                     continue
                 # the guest loop runs with on_tool_call=None, so persist tool_calls
                 # here by pairing each tool (args) event with its tool_result.
@@ -1161,9 +1163,9 @@ async def _run_chat_turn(conversation_id: int, ephemeral: bool,
         # operator sent during the final answer goes back in `final`
         late = await agentmsg.close_operator_inbox(conversation_id)
         cur = await db.execute(
-            "INSERT INTO messages (conversation_id, role, content, model) "
-            "VALUES (?, 'assistant', ?, ?)",
-            (conversation_id, final_content, model_name),
+            "INSERT INTO messages (conversation_id, role, content, model, deepseek_reasoning) "
+            "VALUES (?, 'assistant', ?, ?, ?)",
+            (conversation_id, final_content, model_name, reasoning),
         )
         await _link_tool_calls(db, conversation_id, tools_before, cur.lastrowid)
         await db.commit()

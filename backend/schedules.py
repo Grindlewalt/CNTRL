@@ -344,7 +344,7 @@ async def _run_jarvis_headless(task: str, project_slug: str | None,
         # globally active project (host loop path; the guest envelope pins it)
         ptoken = runtime.active_project.set(active)
         cidtoken = runtime.conversation_id.set(conversation_id)
-        final = ""
+        final, reasoning = "", None
         rec = narration.Recorder(db, conversation_id)
         try:
             async for ev in run_agent_turn(conversation_id, system_prompt,
@@ -353,15 +353,15 @@ async def _run_jarvis_headless(task: str, project_slug: str | None,
                                            on_tool_call=db_tool_sink(db, conversation_id)):
                 await rec.feed(ev)
                 if ev["type"] == "final":
-                    final = ev["content"]
+                    final, reasoning = ev["content"], ev.get("reasoning")
         finally:
             runtime.conversation_id.reset(cidtoken)
             runtime.active_project.reset(ptoken)
             runtime.web_session.reset(wtoken)
         cur = await db.execute(
-            "INSERT INTO messages (conversation_id, role, content, model) "
-            "VALUES (?, 'assistant', ?, ?)",
-            (conversation_id, final, providers.turn_model_id(model)))
+            "INSERT INTO messages (conversation_id, role, content, model, deepseek_reasoning) "
+            "VALUES (?, 'assistant', ?, ?, ?)",
+            (conversation_id, final, providers.turn_model_id(model), reasoning))
         await db.commit()
         await rec.link(cur.lastrowid)
         return final

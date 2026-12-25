@@ -404,7 +404,7 @@ async def _run_headless(agent: dict, task: str, active=_USE_DB, *,
         mdl, burl = _agent_overrides(agent)
         cap = agent.get("max_iterations") or settings.subagent_max_iterations
         history = [{"role": "user", "content": task}]
-        final_content = ""
+        final_content, reasoning = "", None
         stop = None      # why the loop ended other than an answer (loop.py "stop")
         rec = narration.Recorder(db, conversation_id)
         try:
@@ -418,7 +418,7 @@ async def _run_headless(agent: dict, task: str, active=_USE_DB, *,
                 if on_event is not None:
                     on_event(event)
                 if event["type"] == "final":
-                    final_content = event["content"]
+                    final_content, reasoning = event["content"], event.get("reasoning")
                     stop = event.get("stop")
         finally:
             runtime.conversation_id.reset(cidtoken)
@@ -426,8 +426,8 @@ async def _run_headless(agent: dict, task: str, active=_USE_DB, *,
             runtime.active_project.reset(ptoken)
             runtime.web_session.reset(wtoken)
         cur = await db.execute(
-            "INSERT INTO messages (conversation_id, role, content) "
-            "VALUES (?, 'assistant', ?)", (conversation_id, final_content))
+            "INSERT INTO messages (conversation_id, role, content, deepseek_reasoning) "
+            "VALUES (?, 'assistant', ?, ?)", (conversation_id, final_content, reasoning))
         await db.commit()
         await rec.link(cur.lastrowid)
         rounds, ended = await turn_outcome(db, conversation_id, stop, final_content)
@@ -603,7 +603,7 @@ async def _run_interactive(conversation_id: int, agent: dict, task: str,
     started = time.monotonic()
     db = None
     rec = None       # the run's narration recorder (narration.py)
-    final_content, error = "", None
+    final_content, reasoning, error = "", None, None
     try:
         db = await get_db()
         bus.publish(chan, {"type": "start", "conversation_id": conversation_id,
@@ -625,12 +625,12 @@ async def _run_interactive(conversation_id: int, agent: dict, task: str,
                                           on_tool_call=db_tool_sink(db, conversation_id)):
             await rec.feed(event)
             if event["type"] == "final":
-                final_content = event["content"]
+                final_content, reasoning = event["content"], event.get("reasoning")
             else:
                 bus.publish(chan, event)
         cur = await db.execute(
-            "INSERT INTO messages (conversation_id, role, content) "
-            "VALUES (?, 'assistant', ?)", (conversation_id, final_content))
+            "INSERT INTO messages (conversation_id, role, content, deepseek_reasoning) "
+            "VALUES (?, 'assistant', ?, ?)", (conversation_id, final_content, reasoning))
         await db.commit()
         await rec.link(cur.lastrowid)
         bus.publish(chan, {"type": "final", "content": final_content})

@@ -238,8 +238,8 @@ async def clone_conversation(db, old_cid: int, *, task: str, spoken: str) -> int
          old["compact_summary"], new_cid))
     upto = old["compact_upto"] or 0
     await db.execute(
-        "INSERT INTO messages (conversation_id, role, content, created_at) "
-        "SELECT ?, role, content, created_at FROM messages "
+        "INSERT INTO messages (conversation_id, role, content, created_at, deepseek_reasoning) "
+        "SELECT ?, role, content, created_at, deepseek_reasoning FROM messages "
         "WHERE conversation_id = ? AND id > ? ORDER BY id",
         (new_cid, old_cid, upto))
     await db.execute(
