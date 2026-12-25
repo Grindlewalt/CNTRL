@@ -45,6 +45,7 @@ The contract other packages code against is docs/boxes-contract.md.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import ipaddress
 import os
 import re
@@ -54,7 +55,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from ..config import settings
+from ..config import host_ram_mb, settings
 
 KINDS = ("shared", "project", "service", "builder")
 RUNTIMES = ("kvm", "docker")
@@ -86,10 +87,30 @@ _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 _CHAT_STORE_RE = re.compile(r"^chat-\d+$")
 
 
+# work with no project and no conversation (an operator's shell, the self-test)
+SCRATCH = "chat-0"
+
+
 def is_chat_store(slug: str | None) -> bool:
     """A project-less chat's artifact store (chat-<id>): its turns always run
-    in the shared box (for_project), whatever a placement row says."""
+    in the shared box (for_project), whatever a placement row says; on a host
+    without KVM, which has no shared box, in a small Docker box of the chat's own."""
     return bool(slug) and bool(_CHAT_STORE_RE.match(slug))
+
+
+def docker_only() -> bool:
+    """No KVM on this host, Docker boxes instead (lifecycle.docker_only_host). There is
+    no shared box here: every project has its own Docker box and so has every chat
+    outside a project. A box per chat, and not one container for all of them, because it
+    is the arrangement projects already have: chats cannot read each other's files or
+    processes, traffic belongs to exactly one of them, and an idle one is stopped alone."""
+    from . import lifecycle
+    return lifecycle.docker_only_host()
+
+
+NO_KVM = ("this server has no KVM (/dev/kvm), so there is no shared VM: every project "
+          "and every chat runs in a Docker box of its own")
+
 _VARIANT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 
@@ -99,7 +120,12 @@ class BoxError(Exception):
 
 class BoxCapError(BoxError):
     """Over vm_max_boxes / vm_max_project_boxes / vm_guest_ram_budget_mb, or
-    the kind's CID range is exhausted. Refused, never squeezed in."""
+    the kind's CID range is exhausted. Refused, never squeezed in. A turn waits for
+    room (turn_box) unless `never`: it would not fit with every other box gone."""
+
+    def __init__(self, msg: str, *, never: bool = False):
+        super().__init__(msg)
+        self.never = never
 
 
 # --- transports -------------------------------------------------------------
@@ -197,14 +223,6 @@ _TRANSPORTS: dict[str, type[Transport]] = {"kvm": VsockTransport,
 
 
 # --- the record -------------------------------------------------------------
-
-def host_ram_mb() -> int | None:
-    """This machine's physical RAM (the /vms budget bar used a hardcoded 4 GB,
-    right only on the Pi). None where it can't be read."""
-    try:
-        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (1024 * 1024)
-    except (ValueError, OSError, AttributeError):
-        return None
 
 @dataclass
 class Box:
@@ -428,30 +446,38 @@ class Registry:
 
     # caps ------------------------------------------------------------------
     def budget(self) -> dict:
-        boxes = self.all()
+        # without KVM the shared VM cannot run: nothing is kept for it
+        boxes = [b for b in self.all() if not (b.is_shared and docker_only())]
         return {"ram_mb_used": sum(ram_cost(b.mem_mb, b.runtime) for b in boxes),
                 "ram_mb_cap": settings.vm_guest_ram_budget_mb,
                 "ram_mb_overhead_per_kvm_box": settings.vm_kvm_box_overhead_mb,
                 "boxes": len(boxes), "boxes_cap": settings.vm_max_boxes,
                 "project_boxes": sum(b.kind == "project" for b in boxes),
                 "project_boxes_cap": settings.vm_max_project_boxes,
+                "waiting": len(_waiting),          # turns waiting for room
                 "host_ram_mb": host_ram_mb()}
 
     def _check_caps(self, kind: str, mem_mb: int, runtime: str = "kvm") -> None:
         mem_mb = ram_cost(mem_mb, runtime)
         b = self.budget()
+        s = self.shared()
+        fixed = 0 if docker_only() else ram_cost(s.mem_mb, s.runtime)    # never gives way
         if b["boxes"] + 1 > settings.vm_max_boxes:
-            raise BoxCapError(f"box cap reached ({b['boxes']}/{settings.vm_max_boxes})")
+            raise BoxCapError(f"box cap reached ({b['boxes']}/{settings.vm_max_boxes})",
+                              never=settings.vm_max_boxes < 1 + bool(fixed))
         if kind == "project" and b["project_boxes"] + 1 > settings.vm_max_project_boxes:
             raise BoxCapError("project box cap reached "
-                              f"({b['project_boxes']}/{settings.vm_max_project_boxes})")
+                              f"({b['project_boxes']}/{settings.vm_max_project_boxes})",
+                              never=settings.vm_max_project_boxes < 1)
         if b["ram_mb_used"] + mem_mb > settings.vm_guest_ram_budget_mb:
-            raise BoxCapError(self._ram_refusal(mem_mb, b["ram_mb_used"]))
+            raise BoxCapError(self._ram_refusal(mem_mb, b["ram_mb_used"]),
+                              never=fixed + mem_mb > settings.vm_guest_ram_budget_mb)
 
     def _ram_refusal(self, need_mb: int, used_mb: int) -> str:
         """The refusal with the arithmetic and the ways out: a stopped shared
         VM still holds its reservation, which the bare sum hid."""
-        held = [f"{b.id} {ram_cost(b.mem_mb, b.runtime)}" for b in self.all()]
+        held = [f"{b.id} {ram_cost(b.mem_mb, b.runtime)}" for b in self.all()
+                if not (b.is_shared and docker_only())]
         return (f"guest RAM budget: {used_mb} MB reserved ({', '.join(held)}) + "
                 f"{need_mb} MB for this box > {settings.vm_guest_ram_budget_mb} MB. "
                 "Destroy a box you do not need, or raise CNTRL_VM_GUEST_RAM_BUDGET_MB")
@@ -484,6 +510,10 @@ class Registry:
             mem = max(mem, mem_floor(variant))
         if runtime == "docker":
             mem = int(mem_mb or settings.docker_box_mem_mb)
+            if (kind != "project" and not mem_mb
+                    and "docker_box_mem_mb" not in settings.model_fields_set):
+                # the derived size is for a project's dozens of agents, not a service
+                mem = min(mem, settings.docker_chat_box_mem_mb)
         self._check_caps(kind, mem, runtime)
         used = {b.cid for b in self.all()}
         cid = next((c for c in _cid_range(kind) if c not in used), None)
@@ -641,7 +671,8 @@ def follow_profile_image(box: Box, variant: str | None) -> bool:
 async def for_project(slug: str | None) -> Box:
     """The box a turn of project `slug` runs in (placement.py).
 
-    Flag off or no slug: the shared box. A project with a turn bound to a box
+    Flag off or no slug: the shared box (without KVM there is none: a chat's own
+    small Docker box, see docker_only). A project with a turn bound to a box
     right now keeps using it (nested and concurrent turns reuse that box's
     workspace copy; a changed placement applies from the next turn after).
     Otherwise its placement: its own setting, else its profile's default.
@@ -655,7 +686,11 @@ async def for_project(slug: str | None) -> Box:
     join     another project's box (Box.joined records it for attribution);
              re-created from its owner's placement if it was reaped, refused
              (BoxError) if the owner no longer runs in a box of its own."""
-    if not settings.vm_boxes_enabled or not slug or is_chat_store(slug):
+    if not settings.vm_boxes_enabled:
+        return registry.shared()
+    if docker_only():
+        slug = slug or SCRATCH
+    elif not slug or is_chat_store(slug):
         # (a project-less chat's artifact store, chat-<id>, is its guest
         # workspace: scratch work runs on the shared box, never one box a chat)
         return registry.shared()
@@ -692,6 +727,9 @@ async def _own_box(slug: str, eff: dict) -> Box:
         else:
             follow_profile_image(existing, eff.get("image"))
             return existing
+    if _waiting and _ticket.get() is not _waiting[0]:
+        n = len(_waiting) if _ticket.get() not in _waiting else _waiting.index(_ticket.get())
+        raise BoxCapError(f"{n} other turn{'s' * (n != 1)} waiting for a box")
     # an idle project box holding the only slot (or the RAM) gives way to a
     # turn that needs one: it is disposable, exactly what the idle reaper
     # would do a few minutes later
@@ -726,6 +764,72 @@ async def _join_box(slug: str, box_id: str) -> Box:
         raise BoxError(f"{slug} cannot join {box_id}: not a project's turn box")
     box.joined.add(slug)
     return box
+
+
+# turns waiting for a box, first come first served (turn_box): a newcomer must not
+# take the room the oldest one has been waiting for
+_waiting: list[object] = []
+_ticket: contextvars.ContextVar = contextvars.ContextVar("box_ticket", default=None)
+WAIT_POLL_SECONDS = 0.5
+
+
+async def turn_box(slug: str | None):
+    """for_project for a caller that can wait (a turn, a job). An async generator:
+    ("wait", why) each time the reason changes, then ("box", box) once. Over a cap it
+    waits for a box to go idle, at most settings.vm_box_wait_seconds, then raises the
+    BoxCapError with the reason; one that could never fit raises at once. The caller
+    binds its op with NO await after the box: until then it counts as idle."""
+    me, said, t0 = object(), None, time.monotonic()
+    try:
+        while True:
+            err = None
+            # behind others there is nothing to try, unless a turn of the same project
+            # got its box meanwhile
+            if (me not in _waiting or _waiting[0] is me or registry.live_box(slug or SCRATCH)
+                    or registry.get(f"p-{slug or SCRATCH}")):
+                tok = _ticket.set(me)
+                try:
+                    box = await for_project(slug)
+                    break
+                except BoxCapError as e:
+                    err = e
+                finally:
+                    _ticket.reset(tok)
+                if err.never or settings.vm_box_wait_seconds <= 0:
+                    raise err
+                if me not in _waiting:
+                    _waiting.append(me)
+            waited = time.monotonic() - t0
+            if waited >= settings.vm_box_wait_seconds:
+                raise BoxCapError(f"no box became free in {_mins(waited)}: {err or said}")
+            if err is not None and str(err) != said:
+                said = str(err)
+                yield "wait", f"waiting for a box: {said}"
+            await asyncio.sleep(WAIT_POLL_SECONDS)
+    finally:
+        if me in _waiting:
+            _waiting.remove(me)
+    others = registry.other_projects(box, slug) if getattr(box, "joined", None) else None
+    if others:
+        yield "wait", (f"waiting for {box.id}: it is running a turn of "
+                       f"{', '.join(sorted(map(str, others)))}")
+    yield "box", await wait_turn_slot(box, slug)
+
+
+def turn_key(project: str | None, conversation_id=None, parent_op: str | None = None,
+             store: str | None = None) -> str | None:
+    """What a turn's box is found by: its project, and without KVM the chat (or the run)
+    for one outside a project. A turn started by another one outside a project shares
+    that one's box; never a project's, whose traffic would then be its own."""
+    if project or not settings.vm_boxes_enabled or not docker_only():
+        return project
+    parent = registry.get(registry.op_box(parent_op) or "") if parent_op else None
+    if parent is not None and is_chat_store(parent.project):
+        return parent.project
+    if store and is_chat_store(store):
+        return store
+    n = conversation_id if isinstance(conversation_id, int) and conversation_id > 0 else 0
+    return f"chat-{n}"
 
 
 JOIN_WAIT_SECONDS = 600.0
@@ -1146,6 +1250,7 @@ def status_json(box: Box) -> dict:
     now = box.booted_image if running and box.booted_image else target
     row["image"] = {"variant": now[0], "version": now[1]}
     inflight = getattr(ctl, "inflight", 0) if ctl else 0
+    gone = box.is_shared and docker_only()          # it cannot run on this host
     return {**row,
             "restart_needed": bool(running and box.booted_image
                                    and box.booted_image != target),
@@ -1158,7 +1263,8 @@ def status_json(box: Box) -> dict:
             # what it is doing, when the reaper acts, what last went wrong
             "projects": ([box.project] if box.project else []) + sorted(
                 box.joined - {box.project}),
-            "ram_cost_mb": ram_cost(box.mem_mb, box.runtime),
+            "ram_cost_mb": 0 if gone else ram_cost(box.mem_mb, box.runtime),
+            "available": not gone, "unavailable": NO_KVM if gone else None,
             "started_at": _wall(booted) if running and booted else None,
             "activity": _activity(ctl, running, inflight),
             "last_error": _last_error(ctl),

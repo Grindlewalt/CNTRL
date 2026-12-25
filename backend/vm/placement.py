@@ -117,8 +117,34 @@ def normalize(body: dict | None, slug: str) -> dict:
     return out
 
 
-def resolve(setting: dict | None, profile: dict | None, slug: str) -> dict:
-    """Project setting > profile default. Pure. Returns
+def resolve(setting: dict | None, profile: dict | None, slug: str,
+            docker_only: bool | None = None) -> dict:
+    """Project setting > profile default, on this host (`docker_only`: it has no KVM;
+    asked for here when not given)."""
+    if docker_only is None:
+        docker_only = boxes.docker_only()
+    eff = _resolve(setting, profile, slug)
+    return _without_kvm(eff, profile, slug) if docker_only else eff
+
+
+def _without_kvm(eff: dict, profile: dict | None, slug: str) -> dict:
+    """The same choice on a host that cannot run KVM: the shared VM and a project's own
+    VM both become the project's own Docker box, so a profile written for a KVM host, or
+    the default one, simply works. `asked` keeps what was chosen (stored unchanged: it
+    applies again on a host with KVM) and `note` says why it differs. An image other
+    than `main` is not swapped: the box says that there is no Docker one."""
+    if eff["mode"] == "own" and eff.get("runtime") == "docker" or eff["mode"] == "join":
+        return eff
+    mem = eff.get("mem_mb")
+    return {**eff, "mode": "own", "box_id": f"p-{slug}", "runtime": "docker",
+            "image": eff.get("image") or "main", "owner": slug,
+            # a size picked for a VM never makes the container smaller than its default
+            "mem_mb": max(int(mem), settings.docker_box_mem_mb) if mem else None,
+            "asked": "shared" if eff["mode"] == "shared" else "kvm", "note": boxes.NO_KVM}
+
+
+def _resolve(setting: dict | None, profile: dict | None, slug: str) -> dict:
+    """Pure. Returns
     {mode: shared|own|join, source: project|profile, box_id, runtime, image,
     mem_mb, owner}. runtime/image/mem_mb are what an own box is allocated
     with (None for shared/join)."""
@@ -178,7 +204,11 @@ async def load_setting(slug: str) -> dict | None:
 async def effective(slug: str) -> dict:
     """Where the project's next turn runs (setting > profile default). A
     chat-<id> store always runs in the shared box (boxes.for_project), so it
-    answers that (source "chat") rather than what its profile would pick."""
+    answers that (source "chat") rather than what its profile would pick; without
+    KVM, in a small Docker box of its own."""
+    if boxes.is_chat_store(slug) and boxes.docker_only():
+        return {"mode": "own", "source": "chat", "box_id": f"p-{slug}", "runtime": "docker",
+                "image": "main", "mem_mb": settings.docker_chat_box_mem_mb, "owner": slug}
     if boxes.is_chat_store(slug):
         return {"mode": "shared", "source": "chat", "box_id": boxes.SHARED_ID,
                 "runtime": None, "image": None, "mem_mb": None, "owner": None}
@@ -233,7 +263,7 @@ def cap_warning(eff: dict) -> str | None:
         boxes.registry._check_caps("project", mem, eff["runtime"] or "kvm")
     except boxes.BoxCapError as e:
         return (f"over a cap right now ({e}); at the next turn an idle project box "
-                "gives way, otherwise the turn is refused")
+                "gives way, otherwise the turn waits for one")
     return None
 
 
@@ -250,7 +280,8 @@ async def put(db, slug: str, body: dict, *, actor: str = "operator",
     new = normalize(body, slug)
     if boxes.is_chat_store(slug) and new["mode"] in ("own", "join"):
         # it would never apply: boxes.for_project runs these in the shared box
-        raise PlacementError("a chat's own files always run in the shared box", 409)
+        raise PlacementError("a chat's own files always run in " + (
+            "the chat's own small box" if boxes.docker_only() else "the shared box"), 409)
     if new["mode"] == "own" and new["runtime"] == "docker" and not settings.docker_enabled:
         raise PlacementError("the docker runtime is off on this server (docker_enabled)", 409)
     if new["mode"] == "join":
@@ -287,6 +318,8 @@ async def put(db, slug: str, body: dict, *, actor: str = "operator",
             actor=security.OPERATOR if by_operator else None)
     if new["mode"] == "join":
         warnings.append(JOIN_WARNING)
+    if eff.get("note") and new["mode"] != "profile":
+        warnings.append(eff["note"])
     w = cap_warning(eff)
     if w:
         warnings.append(w)
@@ -347,7 +380,8 @@ async def overview(db, slug: str) -> dict:
                      "runtime": b.runtime, "image": b.image[0], "mem_mb": b.mem_mb,
                      "state": "running" if running else "stopped",
                      "used_by": users, "joined": sorted(b.joined),
-                     "in_use": running or bool(users), "current": b.id == eff["box_id"]})
+                     "in_use": running or bool(users), "current": b.id == eff["box_id"],
+                     "available": not (b.is_shared and boxes.docker_only())})
     rows.sort(key=lambda r: (not r["in_use"], r["kind"] != "shared", r["id"]))
     images = []
     try:
@@ -362,7 +396,7 @@ async def overview(db, slug: str) -> dict:
             "docker_enabled": bool(settings.docker_enabled),
             "setting": setting or {"mode": "profile", "runtime": None, "image": None,
                                    "mem_mb": None, "box_id": None},
-            "effective": eff, "described": describe(eff),
+            "effective": eff, "described": describe(eff), "note": eff.get("note"),
             "profile": {"id": prof.get("id"), "name": prof.get("name"),
                         "separate_box": bool(prof.get("separate_box")),
                         "box_runtime": prof.get("box_runtime") or "kvm",

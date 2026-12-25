@@ -95,9 +95,15 @@ def _limits(cpu_seconds: int) -> None:
     # tracks the run's own wall-clock timeout (times a few cores of headroom) so
     # a legitimate long build isn't SIGXCPU'd early while a runaway still can't
     # outlast its deadline.
+    #
+    # No process limit in a Docker box: the kernel counts this one per user on the
+    # whole host, and every box runs as the same user, so twenty agents' commands
+    # failed with "Resource temporarily unavailable" together. The container has its
+    # own (--pids-limit).
+    nproc = () if os.environ.get("JAV3_TRANSPORT") == "unix" else ((resource.RLIMIT_NPROC, 512),)
     for limit, val in (
         (resource.RLIMIT_CPU, cpu_seconds),
-        (resource.RLIMIT_NPROC, 512),
+        *nproc,
         (resource.RLIMIT_FSIZE, FSIZE_LIMIT),
     ):
         try:

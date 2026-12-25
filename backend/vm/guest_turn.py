@@ -185,13 +185,24 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
     active_slug = _rt.work_key.get() or active_slug
     proj = project_of(active_slug)
     # which box runs this turn: the shared box unless boxes are enabled and
-    # the project's profile gives it its own. Resolved BEFORE anything is
-    # registered, so a refusal (BoxCapError) leaks no budget or token.
-    box = await boxes.for_project(proj)
-    # a joined box (placement "join") runs one project's turns at a time so its
-    # egress is attributed to the right project; nothing awaits between here
-    # and bind_op below, so the slot cannot be taken in between
-    box = await boxes.wait_turn_slot(box, proj)
+    # the project's profile gives it its own (or there is no KVM here). Resolved
+    # BEFORE anything is registered, so a refusal (BoxCapError) leaks no budget or
+    # token. With no room it waits, and says so: `waiting` for a client that knows the
+    # event, a line of `think` for one that does not. A joined box (placement "join")
+    # runs one project's turns at a time so its egress is attributed to the right
+    # project; nothing awaits between the box and bind_op below, so neither the slot
+    # nor the box can be taken in between.
+    box_key = boxes.turn_key(proj, conversation_id, getattr(envelope, "parent_op", None),
+                             getattr(envelope, "artifact_slug", None))
+    waited = False
+    async with contextlib.aclosing(boxes.turn_box(box_key)) as room:   # a stop leaves the queue
+        async for what, got in room:
+            if what == "box":
+                box = got
+                continue
+            waited = True
+            yield {"type": "waiting", "reason": got}
+            yield {"type": "think", "text": f"({got})\n"}
     guest_vm = boxes.controller(box)  # the shared box: lifecycle.vm, as before
     holds_ws = bool(active_slug)
     # What this turn has registered, so the ONE finally below undoes exactly that
@@ -231,7 +242,9 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
         broker.register_token(op_id, op_token)
         if boxes.enabled():
             bound = True
-            boxes.bind_op(op_id, box, proj)      # the gateway refuses it from any other box
+            boxes.bind_op(op_id, box, box_key)   # the gateway refuses it from any other box
+        if waited:
+            yield {"type": "waiting", "reason": None}
         # /persist is a shared-box mechanism (retired in favour of service boxes)
         want_persist = bool(persist and push_workspace and holds_ws and box.is_shared
                             and not (envelope is not None and envelope.ephemeral)
@@ -605,18 +618,23 @@ async def prime_workspace(slug: str) -> None:
 
 
 @contextlib.asynccontextmanager
-async def hold_workspace(slug: str):
+async def hold_workspace(slug: str, on_wait=None):
     """Hold a project's workspace (or a plan item's copy of it) for a whole job: pin
     the box the project really runs in, push one copy its turns share, and bring the
     edits home at the end (orchestrator.job_workspace).
 
     Every step that fails raises, with the reason. It used to pin the shared KVM guest
     whatever the project's box was, and to go on without a word when that failed: on a
-    host without KVM the workers then ran on an empty directory and reported "done"."""
+    host without KVM the workers then ran on an empty directory and reported "done".
+    `on_wait(why)` is told when there is no room for the box yet."""
     proj = project_of(slug)
     op = f"job:{secrets.token_hex(8)}"
-    box = await boxes.for_project(proj)
-    box = await boxes.wait_turn_slot(box, proj)
+    async with contextlib.aclosing(boxes.turn_box(proj)) as room:
+        async for what, got in room:
+            if what == "box":
+                box = got
+            elif on_wait is not None:
+                on_wait(got)
     # bound like a turn is: the box is in use from here on (never handed to another
     # project that needs room), and the job's turns all land in this one
     if boxes.enabled():

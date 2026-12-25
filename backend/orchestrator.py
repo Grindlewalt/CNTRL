@@ -286,7 +286,12 @@ async def job_workspace(project: str | None, *, top_level: bool):
         yield
         return
     from .vm.guest_turn import hold_workspace
-    async with hold_workspace(project):
+
+    def waiting(why: str) -> None:
+        # the operation's id is the job's (run_job, plan.run_plan)
+        if job_id := budget_mod.active_op_id.get():
+            bus.publish(job_id, {"type": "waiting", "node_id": None, "reason": why})
+    async with hold_workspace(project, on_wait=waiting):
         yield
 
 
