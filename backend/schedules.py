@@ -13,9 +13,10 @@ from pydantic import BaseModel
 from . import autonomy, narration
 from .agent.loop import db_tool_sink
 from .agent.tools.registry import load_registry, openai_tool_specs
+from .vm import broker
 from .vm.turn import run_agent_turn
-from . import providers
-from .agents_run import _project_autonomy, record_failure, run_agent_headless
+from . import providers, subagents
+from .agents_run import _project_autonomy, run_agent_headless, settle
 from .auth import require_user
 from .db import get_db, open_conversation
 from .memory import assemble_system_prompt
@@ -346,6 +347,7 @@ async def _run_jarvis_headless(task: str, project_slug: str | None,
         cidtoken = runtime.conversation_id.set(conversation_id)
         final, reasoning = "", None
         rec = narration.Recorder(db, conversation_id)
+        await subagents.run_started(db, conversation_id)
         try:
             async for ev in run_agent_turn(conversation_id, system_prompt,
                                            [{"role": "user", "content": task}], tools=tools,
@@ -354,6 +356,9 @@ async def _run_jarvis_headless(task: str, project_slug: str | None,
                 await rec.feed(ev)
                 if ev["type"] == "final":
                     final, reasoning = ev["content"], ev.get("reasoning")
+            # agents it left at work: nobody will prompt this chat to read them
+            late, tainted = await subagents.join(conversation_id)
+            final += late
         finally:
             runtime.conversation_id.reset(cidtoken)
             runtime.active_project.reset(ptoken)
@@ -364,12 +369,17 @@ async def _run_jarvis_headless(task: str, project_slug: str | None,
             (conversation_id, final, providers.turn_model_id(model), reasoning))
         await db.commit()
         await rec.link(cur.lastrowid)
+        tainted = broker.take_ended_taint(f"guest:{conversation_id}")[0] or tainted
+        await subagents.run_ended(db, conversation_id, "done", tainted=tainted)
         return final
     except (Exception, asyncio.CancelledError) as e:
         if conversation_id is not None:
-            await record_failure(db, conversation_id, e, rec)
+            subagents.stop_children(conversation_id)
+            await settle(db, conversation_id, e, rec)
         raise
     finally:
+        if conversation_id is not None:
+            subagents.run_gone(conversation_id)
         await db.close()
 
 

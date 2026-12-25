@@ -6,7 +6,7 @@ import pytest
 
 from backend import agents_run, runtime
 from backend.agents_api import _read
-from backend.autonomy import MAX_SPAWN_DEPTH, NON_DELEGABLE
+from backend.autonomy import MAX_SPAWN_DEPTH, NON_DELEGABLE, SPAWN_TOOLS
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -18,7 +18,7 @@ def _names(specs):
 def test_agent_gets_spawn_below_the_cap():
     names = _names(agents_run._agent_tools({}))
     assert "spawn_agent" in names                       # depth 0
-    for t in NON_DELEGABLE - {"spawn_agent", "spawn_temp_agent"}:
+    for t in NON_DELEGABLE - SPAWN_TOOLS:
         assert t not in names                           # infra tools never
 
 

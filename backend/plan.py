@@ -47,7 +47,6 @@ says why (`interrupted`), and waits for one step from the operator (mark_interru
 import asyncio
 import contextlib
 import json
-import os
 import re
 import sys
 import time
@@ -123,19 +122,12 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def default_concurrency(cpus: int | None = None, ram_mb: int | None = None) -> int:
-    """How many items a new plan runs at once when nothing says otherwise: two per CPU,
-    one per GB of RAM, whichever is less, in 3..32. An agent mostly waits for the
-    model, but each has files and commands of its own."""
-    if settings.plan_max_concurrent > 0:
-        return min(settings.plan_max_concurrent, settings.plan_concurrent_cap)
-    if ram_mb is None:
-        try:
-            ram_mb = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2**20
-        except (ValueError, OSError, AttributeError):
-            ram_mb = 4096
-    n = min((cpus or os.cpu_count() or 2) * 2, round(ram_mb / 1024))
-    return min(max(3, min(32, n)), settings.plan_concurrent_cap)
+def default_concurrency() -> int:
+    """How many items a new plan runs at once when nothing says otherwise: as many as
+    this server lets agents work at once (agentslots.limit, sized from the host)."""
+    from . import agentslots
+    return min(settings.plan_max_concurrent if settings.plan_max_concurrent > 0
+               else agentslots.limit(), settings.plan_concurrent_cap)
 
 
 # --- the file ----------------------------------------------------------------
@@ -2147,6 +2139,8 @@ async def _run_item(slug: str, job_id: str, root_id: int, plan: dict, it: dict,
                 agent, task, active=slug, job_id=job_id,
                 title=f"[item {item_id}] {title[:50]}", on_open=on_open, on_event=on_event,
                 extra_tools=("plan_report",), work_key=wk)
+            if isinstance(res, dict) and res.get("ended") == "stopped":
+                raise asyncio.CancelledError      # just this agent was: _settle reads it so
             await _report_from_reply(slug, m.get("cid"), res)
         if isinstance(res, dict) and res.get("stop") not in ("budget", "cap", "dead_end"):
             # how the loop ended, for _settle (the final event names only a budget stop)

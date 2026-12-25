@@ -285,15 +285,21 @@ async def _requested_jobs() -> set[str]:
 
 
 async def reap() -> list[str]:
-    """At startup and hourly: copies with no live or pending job. Returns removed keys."""
+    """At startup and hourly: copies with no live or pending job, and no agent whose
+    changes are still only in there (agentcopies.py). Returns removed keys."""
     out: list[str] = []
     r = root()
     if not r.is_dir():
         return out
-    live = _live_jobs() | await _requested_jobs()
+    from . import agentcopies
+    try:
+        keep = await agentcopies.working_keys()
+        live = _live_jobs() | await _requested_jobs()
+    except Exception:  # noqa: BLE001 — cannot tell what is in use: remove nothing
+        return out
     for d in sorted(r.iterdir()):
         m = KEY_RE.match(d.name)
-        if m and m["job"] not in live:
+        if m and m["job"] not in live and d.name not in keep:
             await remove(d.name)
             out.append(d.name)
     return out
@@ -306,6 +312,7 @@ async def merge_tree(git_dir: Path, a: str, b: str) -> tuple[str, list[str]]:
     no paths. A conflicted tree holds the conflict markers in the files. The merge base
     is found from history, so both must descend from the job's base."""
     from . import gitsafe
+    # -z: a name that is not plain ASCII comes back as it is, not quoted
     rc, out, err = await gitsafe.git(git_dir, "merge-tree", "--write-tree", "--name-only",
                                      "-z", a, b)
     parts = out.split("\0")          # -z: names as they are, not quoted

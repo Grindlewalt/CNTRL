@@ -389,6 +389,17 @@ class Settings(BaseSettings):
     # a plan item builds a whole slice of a project; 12 rounds went entirely on
     # recon in the 2026-09-27 Voxelcraft run (every item "ran out of budget")
     plan_item_max_iterations: int = 60
+    # Agents working at once on this server, across every chat, plan and schedule
+    # (backend/agentslots.py); the rest queue, fairly between their parents. 0 =
+    # sized from the host: 3 per CPU, 1 per GB of RAM, in 3..32. Not a box cap:
+    # vm_box_cpus and the memory settings bound what one box may use.
+    agents_max_working: int = 0
+    # The most agents one batch spawn may ask for, and the most a chat and
+    # everything under it may have unfinished (working, queued or waiting).
+    agents_max_batch: int = 50
+    agents_max_open: int = 100
+    # How long an agent of a batch may work when its task names no limit.
+    agents_run_seconds: int = 3600
     # plan runs have NO hard token budget (a 1M-output cap killed five items
     # mid-work, 2026-09-27). Instead, every plan_pause_tokens (in + out, over the
     # plan's whole life, across relaunches) the run stops starting items, lets
@@ -401,8 +412,9 @@ class Settings(BaseSettings):
     # may go without a tool call or a message before the runner nudges it (and,
     # one window later, re-spawns it once). The tick is how often the runner
     # reconciles operator edits.
-    # plan_max_concurrent is a new plan's default: 0 = from the host's cores and
-    # memory (plan.default_concurrency); a plan may ask for up to plan_concurrent_cap.
+    # plan_max_concurrent is a new plan's default: 0 = as many as the server lets work
+    # at once (agents_max_working); a plan may ask for up to plan_concurrent_cap, and
+    # what is over that limit queues.
     plan_max_concurrent: int = 0
     plan_concurrent_cap: int = 64
     # Items one plan may hold, and agents one run may start before it stops to ask

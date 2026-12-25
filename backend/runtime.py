@@ -53,8 +53,13 @@ conversation_id = contextvars.ContextVar("jav3_conversation_id", default=None)
 # How many spawn_agent hops deep the current operation is (head chat = 0; the
 # spawn_agent handler increments around each child run). Read when a headless
 # agent's toolset is built: below autonomy.MAX_SPAWN_DEPTH the child gets
-# spawn_agent back, at the cap it becomes a leaf.
+# spawn_agent back, at the cap it becomes a leaf. The broker's TurnEnvelope
+# carries it from one generation to the next.
 spawn_depth = contextvars.ContextVar("jav3_spawn_depth", default=0)
+
+# The tools the running agent's own definition leaves out, carried on the
+# TurnEnvelope like the depth: a temporary agent it spawns does not get them.
+denied_tools = contextvars.ContextVar("jav3_denied_tools", default=frozenset())
 
 # Taint stamp for a memory_write happening in an operation that has ALREADY
 # consumed untrusted external content (web/research). The broker sets this to

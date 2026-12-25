@@ -6,6 +6,9 @@ from backend.db import get_db
 async def run(task: str, prompt: str, duplicate: bool = False,
               label: str = "", model: str | None = None,
               max_rounds: int | None = None) -> str:
+    refused = agents_run.too_deep()
+    if refused:
+        return refused
     if not (task or "").strip() or not (prompt or "").strip():
         return ("error: spawn_temp_agent needs both a task and a role prompt "
                 "for the agent.")

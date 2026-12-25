@@ -5,7 +5,7 @@ frontmatter and `backend/agent/tools/toolsections.py`; do not edit by hand
 (tests/test_toolcatalog.py fails when it is stale). The Tools page shows the same
 list, and searching it by an old name finds the action.
 
-The model can be offered **26 tools with 87 actions** (1 of the actions is switched off in its folder).
+The model can be offered **26 tools with 93 actions** (1 of the actions is switched off in its folder).
 2 more tools with 4 more actions are internal (`plan_status`, `plan_fix`, `plan_report`, `inbox_fetch`): the harness grants or calls them, and the model is not offered them on a normal turn. A TOOL.md marks one with `internal: true`; nothing else reads the key, so it changes what the Tools page lists and nothing about what is granted.
 
 A turn lists only the core tools (at most 11 names, with `tools`) until the model loads a section with `tools(section=...)`. Every old name still works when called directly, and a transcript's tool call keeps its old name.
@@ -124,13 +124,19 @@ The project's long-running services: status, logs, request one.
 
 ## agents
 
-Run or define agents, agent teams, plan runs, message a running agent, propose recurring headless runs (schedules).
+Run one agent or many at once, define agents, teams, plan runs, message a running agent, propose recurring headless runs (schedules).
 
 | Old name | The model calls | Core | Gating |
 | --- | --- | --- | --- |
 | `spawn_agent` | `agents(action="spawn")` |  |  |
 | `spawn_temp_agent` | `agents(action="spawn_temp")` |  |  |
+| `spawn_batch` | `agents(action="batch")` |  |  |
+| `agents_wait` | `agents(action="wait")` |  |  |
+| `agents_status` | `agents(action="status")` |  |  |
+| `agents_read` | `agents(action="read")` |  |  |
 | `send_message` | `agents(action="send")` |  |  |
+| `agents_cancel` | `agents(action="cancel")` |  |  |
+| `agents_copy` | `agents(action="copy")` |  |  |
 | `create_agent` | `agents(action="create")` |  |  |
 | `deploy_agents` | `agents(action="deploy")` |  | needs project |
 | `orchestrate` | `agents(action="orchestrate")` |  | needs project |

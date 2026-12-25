@@ -120,9 +120,11 @@ SECTIONS: dict[str, dict] = {
         "triggers": r"\b(services?|daemons?|systemd|logs?|keep (it )?running|long[- ]running|"
                     r"server|bot|worker)\b"},
     "agents": {
-        "about": "run or define agents, agent teams, plan runs, message a running agent, "
+        "about": "run one agent or many at once, define agents, teams, plan runs, message "
+                 "a running agent, "
                  "propose recurring headless runs (schedules)",
-        "merged": "Other agents: run a saved one, spawn a disposable one, deploy a team, "
+        "merged": "Other agents: run a saved one, spawn a disposable one, start many at once "
+                  "and follow them (batch, wait, status, read, cancel, copy), deploy a team, "
                   "define a new agent, turn a big ask into a plan, message a running agent, "
                   "or propose a recurring schedule (action schedule; it starts paused until "
                   "the operator approves).",
@@ -130,7 +132,8 @@ SECTIONS: dict[str, dict] = {
                     r"checklist|schedules?|scheduled|every (day|morning|evening|night|hour|week|"
                     r"weekday|monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
                     r"\d+ ?(m|min|mins|minutes|h|hours))|daily|weekly|hourly|cron|remind)\b",
-        "hold": True, "lead": ["spawn", "spawn_temp", "send"]},
+        "hold": True, "lead": ["spawn", "spawn_temp", "batch", "wait", "status", "read", "send", "cancel",
+                               "copy"]},
     "plans": {"about": "the running plan: status, repairs, an item's report",
               "merged": "The running plan, the team's checklist: follow it, repair a failed "
                         "or blocked item, report your own item's outcome.",

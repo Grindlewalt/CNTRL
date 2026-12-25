@@ -421,6 +421,10 @@ async def send(db, *, sender_cid: int, to: str, body: str,
             return {"error": f"conversation {to_cid} is a temporary chat — it is "
                              "erased when its turn ends, so a message to it "
                              "could never be read. Nothing was sent."}
+        from . import subagents
+        ended = await subagents.ended(db, to_cid)
+        if ended:
+            return {"error": f"{ended} Nothing was sent."}
     else:
         to_slug = addr
         if not _agent_exists(to_slug) and not any(p["agent"] == to_slug for p in peers):
@@ -440,7 +444,10 @@ async def send(db, *, sender_cid: int, to: str, body: str,
     # live item of the same plan, from a live item or its head, qualifies: a chat,
     # an agent of another project, or a slug-addressed message is a plain peer,
     # and an unknown sender state (the default) fails closed.
-    trusted = int(not sender_tainted and await _plan_run_peers(sender_cid, to_cid))
+    # An agent and the ones above it in a batch spawn (subagents.py) are one job too.
+    from . import subagents
+    trusted = int(not sender_tainted and (await _plan_run_peers(sender_cid, to_cid)
+                                          or subagents.related(sender_cid, to_cid)))
     cur = await db.execute(
         "INSERT INTO agent_messages (from_conversation_id, from_label, "
         "to_conversation_id, to_agent_slug, project_slug, body, trusted_peer) "
@@ -455,6 +462,40 @@ async def send(db, *, sender_cid: int, to: str, body: str,
     _nudge(running, me, body)
     return {"id": cur.lastrowid, "to_cid": to_cid, "to_slug": to_slug,
             "running": running}
+
+
+async def note(*, to: int, sender: int | None, label: str, body: str,
+               trusted: bool = False) -> int:
+    """A message the host itself writes for a conversation: a child's result, "wrap
+    up now". Same row, same delivery as an agent's. `trusted` = its text holds
+    nothing that came from outside. Returns the row's id, so it can be taken back."""
+    from .db import get_db
+    db = await get_db()
+    try:
+        cur = await db.execute(
+            "INSERT INTO agent_messages (from_conversation_id, from_label, "
+            "to_conversation_id, body, trusted_peer) VALUES (?, ?, ?, ?, ?)",
+            (sender, label, to, body[:MAX_BODY], int(trusted)))
+        await db.commit()
+        mid = cur.lastrowid
+    finally:
+        await db.close()
+    _nudge([{"conversation_id": to}], {"label": label, "conversation_id": sender}, body)
+    return mid
+
+
+async def waiting(cid: int, but=()) -> int:
+    """Messages in the inbox of `cid` that it has not read, not counting the rows in
+    `but`. A call that waits ends early for one: the inbox is read between rounds."""
+    from .db import get_db
+    db = await get_db()
+    try:
+        async with db.execute(
+                "SELECT id FROM agent_messages WHERE delivered_at IS NULL "
+                "AND to_conversation_id = ?", (cid,)) as cur:
+            return len({r["id"] for r in await cur.fetchall()} - set(but))
+    finally:
+        await db.close()
 
 
 def _nudge(running: list[dict], me: dict, body: str) -> None:

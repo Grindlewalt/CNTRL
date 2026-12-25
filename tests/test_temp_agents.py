@@ -5,7 +5,7 @@ import importlib.util
 from pathlib import Path
 
 from backend import agents_run, runtime
-from backend.autonomy import MAX_SPAWN_DEPTH, NON_DELEGABLE, allows
+from backend.autonomy import MAX_SPAWN_DEPTH, NON_DELEGABLE, allows, SPAWN_TOOLS
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -33,7 +33,7 @@ def test_temp_toolset_below_and_at_cap():
     names = _names(agents_run._agent_tools(agent))
     assert "spawn_temp_agent" in names and "spawn_agent" in names   # depth 0
     assert "memory_write" in names                # the report-back channel
-    for t in NON_DELEGABLE - {"spawn_agent", "spawn_temp_agent"}:
+    for t in NON_DELEGABLE - SPAWN_TOOLS:
         assert t not in names                     # infra tools never
     tok = runtime.spawn_depth.set(MAX_SPAWN_DEPTH)
     try:
