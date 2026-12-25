@@ -459,3 +459,70 @@ async def test_a_delegated_result_is_built_on_and_spot_checked(monkeypatch):
         "it: don't re-fetch its sources one by one. Before you rely on it, check the one or two "
         "claims that matter most (run the test, open the changed file, follow a cited source). If "
         "it is partial or leaves a gap, name the gap and delegate that, or say what is missing.]")
+
+
+# --- a lead whose team is still at work ------------------------------------------
+
+TEAM = [tool("orchestrate", "items"), tool("plan_status", "wait_seconds", "until"),
+        tool("plan_fix", "action"), tool("read_file", "path")]
+
+
+def _plan(running, status="running"):
+    from backend import plan as plan_mod
+    return plan_mod._status_text(
+        {"title": "Shapes — v2", "status": status, "root_id": 7, "items": [
+            {"id": "i1", "title": "area", "status": "done"},
+            {"id": "i2", "title": "volume", "status": "running" if running else "done"}]},
+        running, None, "x")
+
+
+def _team(*states):
+    """A dispatcher whose plan is in states[k] at the k-th look; the last one repeats."""
+    looks = []
+
+    async def dispatch(name, args):
+        if name != "plan_status":
+            return "Plan 'Shapes' — 2 items, saved"
+        looks.append(args)
+        return states[min(len(looks), len(states)) - 1]
+    return dispatch, looks
+
+
+async def test_a_lead_cannot_leave_while_its_team_works(monkeypatch):
+    dispatch, looks = _team(_plan(True), _plan(False), _plan(False))
+    m = Model([("orchestrate", {"items": "2"})], "OK", "All done: area, volume.")
+    evs = await run(monkeypatch, m, dispatch, TEAM)
+    assert [e["content"] for e in evs if e["type"] == "final"] == ["All done: area, volume."]
+    # the harness itself waited, for trouble or the end, and showed what came of it
+    assert looks[1] == {"wait_seconds": 300, "until": "problem"}
+    assert "your team was at work" in m.last(2) and "not running" in m.last(2)
+    assert any(e["type"] == "retry" and "team is still working" in e["reason"] for e in evs)
+
+
+@pytest.mark.parametrize("state", [_plan(False), _plan(True, "paused"), "error: no plan"])
+async def test_a_lead_may_finish_when_nothing_is_left_to_wait_for(monkeypatch, state):
+    dispatch, looks = _team(state)
+    m = Model([("orchestrate", {"items": "2"})], "Report.")
+    evs = await run(monkeypatch, m, dispatch, TEAM)
+    assert evs[-1]["content"] == "Report." and looks == [{}] and m.n == 2
+
+
+async def test_a_lead_that_only_answers_a_question_is_not_held(monkeypatch):
+    dispatch, looks = _team(_plan(True))
+    evs = await run(monkeypatch, Model([("read_file", {"path": "a"})], "Two of five are done."),
+                    dispatch, TEAM)
+    assert evs[-1]["content"] == "Two of five are done." and not looks
+
+
+async def test_a_chat_that_cannot_watch_its_plan_is_not_held(monkeypatch):
+    dispatch, looks = _team(_plan(True))
+    evs = await run(monkeypatch, Model([("orchestrate", {"items": "2"})], "It is running."),
+                    dispatch, TEAM[:1])
+    assert evs[-1]["content"] == "It is running." and not looks
+
+
+async def test_a_lead_that_never_waits_is_let_go_in_the_end(monkeypatch):
+    dispatch, looks = _team(_plan(True))
+    m = Model([("orchestrate", {"items": "2"})], "OK")
+    evs = await run(monkeypatch, m, dispatch, TEAM, max_iterations=60)
+    assert evs[-1]["content"] == "OK" and len(looks) == 2 * loop_mod._TEAM_WAITS

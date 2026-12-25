@@ -344,6 +344,11 @@ _BLANK_NOTE = ("(the model sent an empty reply twice, so there is no answer to s
                "tools did in this turn still stands; send a message to go on.)")
 # Rounds that must be left for "run what you changed": run it, fix it, answer.
 _CHECK_ROUNDS = 3
+# How often the harness waits for a team whose lead tried to end its turn, and how long
+# each time (plan_status ends a wait earlier: a failed item, the end of the run, a message)
+_TEAM_WAITS, _TEAM_WAIT_S = 12, 300
+_TEAM_AT_WORK = re.compile(r"Plan '.*' — RUNNING \(status ")     # plan._status_text's first line
+_TEAM_PAUSED = "\nPAUSED for the operator's review"               # theirs to resume: the lead stops
 _RULES_WAIT_S = 10           # the longest single wait the rules pass sits through
 
 
@@ -857,6 +862,8 @@ async def _run_turn(
     unchecked = check_tool = ""  # a file edited since anything was last run, and what runs it
     check_asked = False          # the one nudge about it has been given
     reported = False             # a plan_report went through
+    launched = False             # this turn started a team (orchestrate, plan_fix)
+    team_waits = 0               # times its lead tried to leave while it was at work
     turn_start = len(messages)   # where this turn's own messages begin
     low_at = _rounds_low_round(n_iter)
     rounds_nudged = False        # the one rounds-left note has ridden a result
@@ -971,6 +978,30 @@ async def _run_turn(
                     "as plain text, so nothing ran. Make the call again through "
                     "the tool-calling interface, not as text.")})
                 continue
+            if (launched and "plan_status" in offered and call_tools and not report_only
+                    and rewrite_rules and team_waits < _TEAM_WAITS
+                    and n_iter - (i + 1) >= _CHECK_ROUNDS):
+                # a lead that answers while its team works leaves nobody to fix what fails,
+                # and its "done" is not true yet. The harness waits in its place, so this
+                # does not hang on the model remembering to (2026-12-24, a local model)
+                state = await registry.dispatch("plan_status", {})
+                if _TEAM_AT_WORK.match(state) and _TEAM_PAUSED not in state:
+                    team_waits += 1
+                    yield {"type": "retry", "kind": "check",
+                           "reason": "its team is still working, waiting for it"}
+                    state = await registry.dispatch(
+                        "plan_status", {"wait_seconds": _TEAM_WAIT_S, "until": "problem"})
+                    messages.append(_said(final, final["content"] or "(no answer)"))
+                    messages.append({"role": "user", "content": (
+                        "Harness note: you ended your turn while your team was at work, so your "
+                        "reply was not sent. The plan now:\n\n"
+                        f"{_cap_result('plan_status', state, None, offered)}\n\n"
+                        "While it is RUNNING: plan_status with wait_seconds to wait, plan_fix for "
+                        "an item that failed, and leave the items' own work to their agents. Once "
+                        "it is over: check the result and give the operator your final report.")})
+                    carry.clear()
+                    blanks = 0
+                    continue
             canned = not content.strip()      # what is said then is the harness's own text
             if canned:
                 if reported:
@@ -1217,6 +1248,7 @@ async def _run_turn(
             elif not failed and (runner := _run_tool(name, path, offered)):
                 unchecked, check_tool = path, runner
             reported = reported or (name == "plan_report" and not failed)
+            launched = launched or (name in ("orchestrate", "plan_fix") and not failed)
         # one round is one step of a streak, however many calls it made side by side,
         # and any call that worked ends it
         if n_calls:

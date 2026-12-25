@@ -365,3 +365,12 @@ def test_guest_package_exposes_tools_the_same_way(monkeypatch):
 def test_shared_modules_are_in_the_guest_package(module):
     from backend.vm import guest_pkg
     assert module in guest_pkg._COPY_MODULES
+
+
+def test_a_made_up_plan_tool_leads_to_the_one_that_plans(monkeypatch):
+    v = View(_all_specs(monkeypatch), _hist("split this over a team"))
+    for name in ("plan", "plan_create", "create_plan"):
+        _, _, _, err = v.resolve(name, {"title": "x"})
+        assert 'call agents(action="orchestrate")' in err and "'plans'" not in err
+    _, _, _, err = v.resolve("plan_the_garden", {})
+    assert "orchestrate" not in err

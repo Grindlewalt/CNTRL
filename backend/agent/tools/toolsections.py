@@ -696,9 +696,17 @@ class View:
             sec = self.section_of(self.member_of.get(c, (c,))[0])
             where = f", in section '{sec}'" if self.active and sec and not self.visible(c) else ""
             hint = f" Did you mean '{c}'{where}?"
+        if "orchestrate" in self.by_name and _MAKE_PLAN.fullmatch(name):
+            # the nearest name is `plans`, which only reads and repairs a plan that exists
+            group, act = self.member_of.get("orchestrate", ("orchestrate", None))
+            hint = (f" To plan work and run a team on it, call {group}"
+                    + (f'(action="{act}").' if act else "."))
         return (f"error: there is no tool named '{name}' in this turn.{hint} "
                 "Nothing ran. Tools that need a connected computer, browser or "
                 "project are offered only while one is there.")
+
+
+_MAKE_PLAN = re.compile(r"plan|(create|make|start|run|new)_?plan|plans?_?(create|make|start|run|new)")
 
 
 def sections_for(names, specs) -> set[str]:
