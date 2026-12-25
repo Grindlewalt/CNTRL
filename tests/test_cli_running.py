@@ -102,6 +102,11 @@ def test_result_hints_say_what_came_back():
              "--- stdout ---\na") == "exit -9 · KILLED after 300s timeout · 1 line"
     assert h("run_code", {}, True, "exit 0 · 0.1s") == "exit 0 · no output"
     assert h("edit_file", {"find": "a\nb", "replace": "a\nc\nd"}, True, "edited") == "+2 −1"
+    # every edit of the call counts, and odd arguments never break the row
+    assert h("edit_file", {"find": "b", "replace": "c", "more": [
+        {"find": "x", "replace": "y\nz"}, "odd", {"find": "gone", "replace": ""}]},
+        True, "edited") == "+3 −3"
+    assert h("edit_file", {"find": "b", "replace": "c", "more": "odd"}, True, "ok") == "+1 −1"
     assert h("write_file", {"content": "x"}, True, "wrote a (1 chars)") == ""
     assert h("todo_update", {}, True, "0. [x] one\n1. [ ] two") == "1/2 done"
     assert h("read_file", {}, False, "error: no such file 'x'\nmore") == "no such file 'x'"
