@@ -1,8 +1,8 @@
 """Did an in-guest tool just touch a file a tainted turn wrote?
 
 Pure, and shipped verbatim into the guest (vm/guest_pkg._COPY_MODULES): the guest
-registry calls `touches` after read_file, search_codebase, crawl_codebase and
-run_code, and when it names a path the turn was given as tainted
+registry calls `touches` after read_file, edit_file, search_codebase, crawl_codebase
+and run_code, and when it names a path the turn was given as tainted
 (backend/taintpaths.py, in the turn spec) it sends the gateway `taint_note` op
 BEFORE the result reaches the model. Best effort by design: a run_code program
 that opens a tainted file by a name it computes is not seen. The network side
@@ -34,7 +34,9 @@ def touches(name: str, args, result, tainted) -> str | None:
     """The tainted path `name(args) -> result` touched, or None."""
     if not tainted or not isinstance(args, dict):
         return None
-    if name == "read_file":
+    if name == "edit_file" and not (isinstance(result, str) and "\n" in result):
+        return None             # only the "nearest text" of a failed edit shows the file
+    if name in ("read_file", "edit_file"):
         rel = _norm(args.get("path"))
         if not rel:
             return None

@@ -587,6 +587,14 @@ async def record_failure(db, conversation_id: int, e: BaseException, rec=None,
     not the operator). Without it the run has no answer and no reason, which is
     what one still running looks like."""
     from .chat import _persist_failure
+    async with db.execute("SELECT id, role, content FROM messages WHERE conversation_id = ? "
+                          "ORDER BY id DESC LIMIT 1", (conversation_id,)) as cur:
+        last = await cur.fetchone()
+    if last and last["role"] == "assistant" and last["content"] == INTERRUPTED_MARKER:
+        # chat._stop_node marked it already: whatever the run died of is that stop
+        if rec is not None:
+            await rec.link(last["id"])
+        return
     if not isinstance(e, asyncio.CancelledError):
         await _persist_failure(db, conversation_id, str(e) or type(e).__name__, None, None, rec)
         return

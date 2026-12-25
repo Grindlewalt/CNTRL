@@ -1,6 +1,9 @@
 [Unit]
 Description=CNTRL published pages (static, read-only)
 After=network-online.target
+# a port it cannot get stops it after five tries, not one every 3 s for good
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 WorkingDirectory=%h/cntrl

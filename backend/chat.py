@@ -18,7 +18,7 @@ from . import narration
 from .agent.loop import db_tool_sink
 from .agent.tools import toolctx, toolsections
 from .agent.tools.registry import load_registry, openai_tool_specs, read_only_names
-from .auth import require_actor
+from .auth import is_agent_token, own_runs, require_actor, require_own_run
 from .config import settings
 from .db import get_db, open_conversation
 from .memory import (assemble_system_prompt, estimate_tokens,
@@ -202,10 +202,11 @@ async def _drop_references(db, conversation_id: int) -> None:
 
 
 @router.delete("/conversations/{conversation_id}")
-async def delete_conversation(conversation_id: int):
+async def delete_conversation(conversation_id: int, actor: dict = Depends(require_actor)):
     """Delete a chat. A turn still running on it is stopped first and given a
     moment to settle: deleting the rows under it let it carry on in the guest
     until its next INSERT died on a FOREIGN KEY error (ROBUST-24)."""
+    await require_own_run(actor, conversation_id)
     if conversation_id in _posting:
         raise HTTPException(status_code=409, detail="turn_in_progress")
     # hold the claim so a POST cannot start a turn on it while it goes
@@ -261,10 +262,12 @@ async def _delete_conversation(conversation_id: int) -> dict:
 
 
 @router.patch("/conversations/{conversation_id}")
-async def assign_conversation(conversation_id: int, body: AssignProject):
+async def assign_conversation(conversation_id: int, body: AssignProject,
+                              actor: dict = Depends(require_actor)):
     """Rename, star, file and/or re-bind a chat. Only the fields present in the
     body are touched: a star toggle or a rename must never reset the project
     binding, which is what an absent `project` used to mean."""
+    await require_own_run(actor, conversation_id)
     sent = body.model_fields_set
     out: dict = {"ok": True}
     db = await get_db()
@@ -378,6 +381,29 @@ async def chat_options():
             "active_project": active, "agents": agents}
 
 
+async def _usage(db, ids) -> dict[int, dict]:
+    """conversation id -> {calls, input_tokens, output_tokens, cost_usd} for all of
+    `ids` in one query, priced per model like the Costs page."""
+    from .logs_api import _cost_usd
+    out = {int(i): {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
+           for i in ids}
+    async with db.execute(
+        "SELECT conversation_id AS cid, model, COUNT(*) n, COALESCE(SUM(input_tokens),0) i, "
+        "COALESCE(SUM(output_tokens),0) o, COALESCE(SUM(cache_hit),0) ch, "
+        "COALESCE(SUM(cache_miss),0) cm FROM model_calls "
+        "WHERE conversation_id IN (SELECT value FROM json_each(?)) "
+        "GROUP BY conversation_id, model", (json.dumps(list(out)),)) as cur:
+        for m in await cur.fetchall():
+            u = out[m["cid"]]
+            u["calls"] += m["n"]
+            u["input_tokens"] += m["i"]
+            u["output_tokens"] += m["o"]
+            u["cost_usd"] += _cost_usd(m["ch"], m["cm"], m["o"], m["model"])
+    for u in out.values():
+        u["cost_usd"] = round(u["cost_usd"], 6)
+    return out
+
+
 _FILE_TOOLS = ("write_file", "edit_file")
 
 
@@ -386,7 +412,6 @@ async def conversation_info(conversation_id: int):
     """One chat's running totals for the terminal client's sidebar: tokens and
     cost (priced like the Costs page), the last call's context against the
     model's window, and the files its turns wrote or edited."""
-    from .logs_api import _cost_usd
     db = await get_db()
     try:
         async with db.execute(
@@ -397,12 +422,7 @@ async def conversation_info(conversation_id: int):
             row = await cur.fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="no such conversation")
-        async with db.execute(
-            "SELECT model, COUNT(*) n, COALESCE(SUM(input_tokens),0) i, "
-            "COALESCE(SUM(output_tokens),0) o, COALESCE(SUM(cache_hit),0) ch, "
-            "COALESCE(SUM(cache_miss),0) cm FROM model_calls "
-            "WHERE conversation_id = ? GROUP BY model", (conversation_id,)) as cur:
-            by_model = [dict(r) for r in await cur.fetchall()]
+        usage = (await _usage(db, [conversation_id]))[conversation_id]
         async with db.execute(
             "SELECT model, input_tokens FROM model_calls WHERE conversation_id = ? "
             "ORDER BY id DESC LIMIT 1", (conversation_id,)) as cur:
@@ -429,11 +449,7 @@ async def conversation_info(conversation_id: int):
         ctx = {"used": last["input_tokens"], "window": (info or {}).get("ctx")}
     return {"title": row["summary"], "model": row["model"],
             "agent": row["agent_slug"], "project": row["project_slug"],
-            "calls": sum(m["n"] for m in by_model),
-            "input_tokens": sum(m["i"] for m in by_model),
-            "output_tokens": sum(m["o"] for m in by_model),
-            "cost_usd": round(sum(_cost_usd(m["ch"], m["cm"], m["o"], m["model"])
-                                  for m in by_model), 6),
+            **usage,
             "context": ctx,
             "local": localexec.parse_spec(row["local"]),
             "files": [{"path": p, "writes": n} for p, n in files.items()]}
@@ -1027,13 +1043,17 @@ async def _run_chat_turn(conversation_id: int, ephemeral: bool,
         # which silently drops the front of the prompt, tool specs included.
         # The tool specs are measured, not guessed: they are the biggest and
         # most variable part of that budget, and they are right here.
-        # A turn that DIED right before this message gets its tool calls back
+        # Everything else is sized by the model this turn runs on.
+        # A past turn leaves a short record of its tool work (turn_trace), and
+        # one that DIED right before this message gets its tool calls back
         # (failed_trace) so "continue" resumes instead of rediscovering; the
         # guest takes this same history, so it needs nothing of its own.
         history = await compaction.assemble(
             db, conversation_id, system_prompt,
             tool_trace=settings.voice_local_tool_trace_chars if tools_only else 0,
             failed_trace=0 if voice else settings.failed_turn_trace_chars,
+            turn_trace=0 if voice else settings.turn_trace_chars,
+            model_name=model_name, base_url=base_url,
             window=(settings.voice_local_context_window
                     - settings.voice_local_max_tokens
                     - estimate_tokens(json.dumps(tools))
@@ -1528,7 +1548,8 @@ def _tail_head(cid: int, job_id: str) -> StreamingResponse:
 
 
 @router.post("/chat/{conversation_id}/message")
-async def operator_message(conversation_id: int, body: OperatorMessage):
+async def operator_message(conversation_id: int, body: OperatorMessage,
+                           actor: dict = Depends(require_actor)):
     """The operator talking into a turn that is already running — a chat, or
     any agent/job node with a loop (a spawned agent, a plan item, a funnel
     leaf). The words go into that turn's inbox (agentmsg: the same drain as
@@ -1541,6 +1562,7 @@ async def operator_message(conversation_id: int, body: OperatorMessage):
     (it runs no loop), or a turn that just finished: the client then starts a
     normal turn. A message that arrives too late for a turn that is ending
     comes back on that turn's `final` as `undelivered`."""
+    await require_own_run(actor, conversation_id)
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="text is required")
@@ -1564,19 +1586,16 @@ WHERE c.parent_conversation_id IS NULL AND c.ephemeral = 0
                   WHERE k.parent_conversation_id = c.id AND k.kind != 'chat'))
 """
 
-# ...and its nodes: the roots plus every descendant that is not itself a plain
-# chat (voice continues a conversation as a kind='chat' child; that is the same
-# conversation carried on, not an agent). UNION, not UNION ALL, so a malformed
-# parent cycle terminates. The message subqueries feed agenttree: the task
-# (first user message) for the title, the last message for how and when the
-# node ended — each an index hit on idx_messages_conv.
-_TREE_SQL = """
-WITH RECURSIVE tree(id) AS (
-    SELECT value FROM json_each(?)
-    UNION
-    SELECT c.id FROM conversations c JOIN tree t ON c.parent_conversation_id = t.id
-    WHERE c.kind != 'chat' AND c.ephemeral = 0
-)
+# ?chats=1: every conversation nothing started is a root, agent work or not
+_ALL_ROOT_SQL = """
+SELECT c.id FROM conversations c
+WHERE c.parent_conversation_id IS NULL AND c.ephemeral = 0
+"""
+
+# what agenttree reads of a node, whichever nodes are asked for. The message
+# subqueries: the task (first user message) for the title, the last message for
+# how and when the node ended (each an index hit on idx_messages_conv).
+_NODE_COLS = """
 SELECT c.id, c.parent_conversation_id AS parent_id, c.kind, c.mode,
        c.summary, c.title AS gen_title, c.agent_slug, c.model, c.started_at,
        c.job_id, c.rollup, p.slug AS project,
@@ -1585,13 +1604,34 @@ SELECT c.id, c.parent_conversation_id AS parent_id, c.kind, c.mode,
         ORDER BY m.id LIMIT 1) AS task,
        (SELECT m.role FROM messages m WHERE m.conversation_id = c.id
         ORDER BY m.id DESC LIMIT 1) AS last_role,
-       (SELECT substr(m.content, 1, 64) FROM messages m WHERE m.conversation_id = c.id
+       (SELECT substr(m.content, 1, 600) FROM messages m WHERE m.conversation_id = c.id
         ORDER BY m.id DESC LIMIT 1) AS last_head,
        (SELECT m.created_at FROM messages m WHERE m.conversation_id = c.id
-        ORDER BY m.id DESC LIMIT 1) AS last_at
-FROM conversations c JOIN tree t ON t.id = c.id
-LEFT JOIN projects p ON p.id = c.project_id
+        ORDER BY m.id DESC LIMIT 1) AS last_at"""
+_NODE_FROM = """
+FROM conversations c LEFT JOIN projects p ON p.id = c.project_id
 """
+# a run object also names the model a run that follows the default really ran on
+_NODE_SELECT = _NODE_COLS + """,
+       COALESCE((SELECT m.model FROM messages m WHERE m.conversation_id = c.id
+                 AND m.model IS NOT NULL ORDER BY m.id DESC LIMIT 1),
+                (SELECT k.model FROM model_calls k WHERE k.conversation_id = c.id
+                 ORDER BY k.id DESC LIMIT 1)) AS ran_on""" + _NODE_FROM
+
+# ...and its nodes: the roots plus every descendant that is not itself a plain
+# chat (voice continues a conversation as a kind='chat' child; that is the same
+# conversation carried on, not an agent; ?chats=1 lists it too). UNION, not
+# UNION ALL, so a malformed parent cycle terminates.
+def _tree_sql(chats: bool) -> str:
+    return ("""
+WITH RECURSIVE tree(id) AS (
+    SELECT value FROM json_each(?)
+    UNION
+    SELECT c.id FROM conversations c JOIN tree t ON c.parent_conversation_id = t.id
+    WHERE c.ephemeral = 0""" + ("" if chats else " AND c.kind != 'chat'") + """
+)""" + (_NODE_SELECT if chats else _NODE_COLS + _NODE_FROM)
+            + "WHERE c.id IN (SELECT id FROM tree)")
+
 
 # walk up from a running (or waiting) node to its root
 _ROOT_OF_SQL = """
@@ -1607,19 +1647,21 @@ SELECT id FROM up ORDER BY d DESC LIMIT 1
 # every tree root with the time of the latest thing in its subtree (a message,
 # or a node starting): the finished list's newest-first order, computed for all
 # roots in one pass so a page does not have to load every subtree to sort
-_ROOT_LAST_SQL = """
+def _root_last_sql(chats: bool) -> str:
+    return ("""
 WITH RECURSIVE tree(root, id) AS (
-    SELECT id, id FROM (""" + _TREE_ROOT_SQL + """)
+    SELECT id, id FROM (""" + (_ALL_ROOT_SQL if chats else _TREE_ROOT_SQL) + """)
     UNION
     SELECT t.root, c.id FROM conversations c JOIN tree t ON c.parent_conversation_id = t.id
-    WHERE c.kind != 'chat' AND c.ephemeral = 0
+    WHERE c.ephemeral = 0""" + ("" if chats else " AND c.kind != 'chat'") + """
 )
 SELECT t.root AS id,
-       MAX(MAX(COALESCE((SELECT MAX(m.created_at) FROM messages m
-                         WHERE m.conversation_id = t.id), ''), c.started_at)) AS last
+       MAX(MAX(COALESCE((SELECT m.created_at FROM messages m
+                         WHERE m.conversation_id = t.id ORDER BY m.id DESC LIMIT 1), ''),
+               c.started_at)) AS last
 FROM tree t JOIN conversations c ON c.id = t.id
 GROUP BY t.root
-"""
+""")
 
 
 def _running_loops() -> set[int]:
@@ -1646,15 +1688,17 @@ async def _roots_of(db, ids) -> list[int]:
 
 
 async def _tree_groups(db, roots: list[int], live: set[int], needs: dict,
-                       plans) -> dict[int, list[dict]]:
+                       plans, chats: bool = False) -> dict[int, list[dict]]:
     """root id -> its nodes in the wire shape, the root first and then its
     descendants depth-first. A root that is a plain chat with nothing under it
     (pulled in only because its own turn runs, or waits) is not agent work and
-    has no entry."""
+    has no entry, unless `chats` asks for those too: each node then also carries
+    the rest of a run object (agenttree.run_object)."""
     if not roots:
         return {}
-    async with db.execute(_TREE_SQL, (json.dumps(roots),)) as cur:
+    async with db.execute(_tree_sql(chats), (json.dumps(roots),)) as cur:
         rows = [dict(r) for r in await cur.fetchall()]
+    usage = await _usage(db, [r["id"] for r in rows]) if chats else {}
     agenttree.decorate(rows, live, needs, plans)
     by_id = {r["id"]: r for r in rows}
     rootset = set(roots)
@@ -1665,13 +1709,13 @@ async def _tree_groups(db, roots: list[int], live: set[int], needs: dict,
     out: dict[int, list[dict]] = {}
 
     def walk(r: dict, acc: list[dict]) -> None:
-        if r["kind"] == "chat" and not r["mode"] and not r["agent_slug"] \
+        if not chats and r["kind"] == "chat" and not r["mode"] and not r["agent_slug"] \
                 and r["id"] not in kids:
             return
         acc.append({
             "id": r["id"],
             "parent_id": r["parent_id"] if r["parent_id"] in by_id else None,
-            "kind": "orchestrator" if r["mode"] == "orchestrate" else r["kind"],
+            "kind": agenttree.node_kind(r),
             # `title` was the raw summary; it is now the clean one, and the raw
             # text stays available as `summary`
             "title": r["clean_title"], "summary": r["summary"] or "",
@@ -1679,6 +1723,13 @@ async def _tree_groups(db, roots: list[int], live: set[int], needs: dict,
             "agent_slug": r["agent_slug"], "project": r["project"],
             "model": r["model"], "running": r["id"] in live,
             "started_at": r["started_at"], "ended_at": r["ended_at"]})
+        if chats:
+            # the answer stays out of a list (it can be long, and there may be
+            # hundreds): GET /api/chat/{id}/result has it
+            acc[-1].update(
+                agent=r["agent_slug"], model=r["model"] or r["ran_on"], final=None,
+                error=agenttree.error_of(r, plans) if r["status"] == "failed" else None,
+                cost_usd=usage[r["id"]]["cost_usd"])
         for k in sorted(kids.get(r["id"], ()), key=lambda k: k["id"]):
             walk(k, acc)
 
@@ -1702,7 +1753,8 @@ async def running_ids():
 
 @router.get("/chat/agents")
 async def agents_tree(scope: Literal["active", "finished", "all"] = "active",
-                      limit: int = agenttree.FINISHED_DEFAULT, offset: int = 0):
+                      limit: int = agenttree.FINISHED_DEFAULT, offset: int = 0,
+                      chats: bool = False):
     """Every orchestrator, agent and job across all projects, as one flat list
     of nodes the client nests by parent_id: each root followed by its
     descendants depth-first. Each node carries a clean `title`, a `role`, a
@@ -1714,7 +1766,9 @@ async def agents_tree(scope: Literal["active", "finished", "all"] = "active",
     scope=finished: every other root, newest first by when its subtree last
     did anything, paged by limit (default 100, max 500) and offset, with
     `total` = how many finished roots there are.
-    scope=all: the historic view — the newest 50 roots plus every active one."""
+    scope=all: the historic view — the newest 50 roots plus every active one.
+    chats=1: plain chats that spawned nothing are roots as well, in every scope,
+    and each node has all the keys of a run object (`final` always null here)."""
     limit = max(1, min(limit, agenttree.FINISHED_MAX))
     offset = max(0, offset)
     live = _running_loops()
@@ -1731,26 +1785,27 @@ async def agents_tree(scope: Literal["active", "finished", "all"] = "active",
         # those really are active is decided on the decorated subtree (a
         # waiting plain-chat child is not in the tree, so it activates nothing)
         seeds = await _roots_of(db, live | set(needs))
-        groups = await _tree_groups(db, seeds, live, needs, plans)
+        groups = await _tree_groups(db, seeds, live, needs, plans, chats)
         active = [i for i in seeds if i in groups and any(
             n["status"] in ("running", "needs_you") for n in groups[i])]
         total = None
         if scope == "finished":
-            async with db.execute(_ROOT_LAST_SQL) as cur:
+            async with db.execute(_root_last_sql(chats)) as cur:
                 order = sorted(((r["last"] or "", r["id"]) for r in await cur.fetchall()),
                                reverse=True)
             skip = set(active)
             finished = [i for _, i in order if i not in skip]
             total = len(finished)
             roots = finished[offset:offset + limit]
-            groups = await _tree_groups(db, roots, live, needs, plans)
+            groups = await _tree_groups(db, roots, live, needs, plans, chats)
         elif scope == "all":
             async with db.execute(
-                _TREE_ROOT_SQL + " ORDER BY c.started_at DESC, c.id DESC LIMIT ?",
+                (_ALL_ROOT_SQL if chats else _TREE_ROOT_SQL)
+                + " ORDER BY c.started_at DESC, c.id DESC LIMIT ?",
                 (agenttree.ALL_ROOTS,)) as cur:
                 roots = [r["id"] for r in await cur.fetchall()]
             roots += [i for i in active if i not in roots]
-            groups = await _tree_groups(db, roots, live, needs, plans)
+            groups = await _tree_groups(db, roots, live, needs, plans, chats)
         else:
             roots = active
     finally:
@@ -1763,12 +1818,201 @@ async def agents_tree(scope: Literal["active", "finished", "all"] = "active",
     return {"nodes": nodes} if total is None else {"nodes": nodes, "total": total}
 
 
+async def _read_run(cid: int) -> dict | None:
+    """One run as it stands now (agenttree.run_object), None when there is none.
+
+    It says how the run itself stands, where the agents tree says what of it is
+    left for the operator: a finished run whose commit waits for approval is done
+    here (with that in `needs`), and a running one is needs_you only while it, or
+    an agent beneath it, is parked on an answer."""
+    from . import agents_run
+    from . import plan as plan_mod
+    db = await get_db()
+    try:
+        async with db.execute(_NODE_SELECT + "WHERE c.id = ? AND c.ephemeral = 0",
+                              (cid,)) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        r = dict(row)
+        plans = (await agenttree.Plans.load(db, r["project"]) if r["project"]
+                 else agenttree.Plans())
+        item = plans.items.get(cid)
+        if cid in _active_turns or cid in agents_run._active_runs \
+                or agenttree.was_interrupted(r):
+            # the answer (or the marker of a stop) is the last thing a turn writes:
+            # once it is there the run is over, though its bookkeeping holds the
+            # running flag a moment more
+            live = r["last_role"] != "assistant" or cid in _posting
+        else:
+            live = (cid in _running_loops() or cid in _posting
+                    or (r["kind"] == "head" and _head_running(r))
+                    # an item is over when the plan runner has judged its report
+                    or (item is not None and item["status"] == "running"
+                        and plan_mod.is_running(r["project"])))
+        if live:
+            needs = agenttree.parked_on(cid)
+            status = "needs_you" if needs else "running"
+        else:
+            needs = (await agenttree.collect_needs(db, plans)).get(cid)
+            status = agenttree._ended_status(r, plans)
+        answer = r["rollup"] if r["kind"] == "head" else None
+        if status == "done" and answer is None:
+            async with db.execute(
+                "SELECT content FROM messages WHERE conversation_id = ? "
+                "AND role = 'assistant' ORDER BY id DESC LIMIT 1", (cid,)) as cur:
+                last = await cur.fetchone()
+            answer = last["content"] if last else r["rollup"]
+        cost = (await _usage(db, [cid]))[cid]["cost_usd"]
+        return agenttree.run_object(r, plans, status=status, needs=needs,
+                                    answer=answer, cost_usd=cost)
+    finally:
+        await db.close()
+
+
+# an agent run being opened, or storing its answer, has no loop and no answer for
+# an instant, which reads as a run that died without a word
+RESULT_RECHECK_S = 0.5
+
+
+@router.get("/chat/{conversation_id}/result")
+async def run_result(conversation_id: int):
+    """One run object (docs/simple-contract.md): a chat, a named agent, a plan, a
+    plan item or a sub-agent, how it stands and, once done, its last answer."""
+    run = await _read_run(conversation_id)
+    if run is not None and run["error"] == agenttree.NO_ANSWER:
+        await asyncio.sleep(RESULT_RECHECK_S)
+        run = await _read_run(conversation_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="no such conversation")
+    return run
+
+
+@router.get("/chat/asks")
+async def open_asks():
+    """Every question and permission ask waiting for a person, oldest first.
+    Answer one with POST /api/chat/{conversation_id}/answer."""
+    return {"items": operator_ask.open_asks()}
+
+
+# --- stopping one run --------------------------------------------------------------
+
+_SUBTREE_SQL = """
+WITH RECURSIVE tree(id) AS (
+    SELECT id FROM conversations WHERE id = ?
+    UNION
+    SELECT c.id FROM conversations c JOIN tree t ON c.parent_conversation_id = t.id
+)
+SELECT id FROM tree
+"""
+
+
+async def _plan_heads(db) -> dict[int, str]:
+    """head conversation -> project of every plan run in flight. The runner
+    is known by its project; its head is the newest plan head there (the file
+    names it only once the run has its workspace)."""
+    from . import plan as plan_mod
+    out = {}
+    for slug, t in list(plan_mod._runs.items()):
+        if t.done():
+            continue
+        async with db.execute(
+            "SELECT c.id FROM conversations c JOIN projects p ON p.id = c.project_id "
+            "WHERE p.slug = ? AND c.kind = 'head' AND c.summary LIKE '[head] Plan:%' "
+            "ORDER BY c.id DESC LIMIT 1", (slug,)) as cur:
+            row = await cur.fetchone()
+        if row is not None:
+            out[row["id"]] = slug
+    return out
+
+
+async def _stop_node(db, cid: int) -> bool:
+    """Stop an agent whose loop runs in the guest, inside its parent's tool call:
+    there is no task here to cancel. Giving its turn's token up cancels what it has
+    in flight and refuses its next call, which ends the loop; its parent gets an
+    error for that call and carries on. The loop dies of an error too, so the
+    marker a stopped chat leaves goes in first: it reads as stopped, not failed
+    (agents_run.record_failure keeps it)."""
+    ops = [e.op_id for e in vm_broker.live_turns() if e.conversation_id == cid]
+    if ops:
+        await db.execute(
+            "INSERT INTO messages (conversation_id, role, content) VALUES (?, 'assistant', ?)",
+            (cid, INTERRUPTED_MARKER))
+        await db.commit()
+    for op in ops:
+        vm_broker.release_token(op)
+    return bool(ops)
+
+
+async def _stop_item(db, cid: int, item: dict) -> bool:
+    """Stop a plan item and keep it stopped. The runner drops an item that is no
+    longer running in the file; `failed` is the state it does not start again by
+    itself, and what depends on it waits."""
+    from . import plan as plan_mod
+    try:
+        async with plan_mod.edit(item["project"]) as plan:
+            it = plan_mod.index(plan).get(item["item_id"])
+            if it is None or it["status"] != "running" or it.get("conversation_id") != cid:
+                return False
+            plan_mod.apply_item_edit(plan, it, {"status": "failed"})
+            it["last_error"] = "stopped on request"
+    except LookupError:
+        return False
+    await _stop_node(db, cid)    # now, not at the runner's next look at the file
+    return True
+
+
+async def _stop_run(db, cid: int, heads: dict[int, str]) -> bool:
+    """Stop one run whatever its kind, through what already stops that kind."""
+    from . import agents_run
+    from . import plan as plan_mod
+    if _stop(cid):
+        # its own asks now; those of a plan it launched are still that plan's
+        operator_ask.cancel_conversation(cid)
+        return True
+    if cid in heads:
+        stopped = plan_mod.stop_run(heads[cid])
+    elif (await agents_run.stop_run(cid))["stopped"]:
+        vm_broker.cancel_conversations({cid})
+        stopped = True
+    elif item := plan_mod.live_item(cid):
+        stopped = await _stop_item(db, cid, item)
+    else:
+        stopped = await _stop_node(db, cid)
+    if stopped:
+        operator_ask.cancel_tree({cid})
+    return stopped
+
+
+class StopRun(BaseModel):
+    # also what the run started that goes on by itself: a plan it launched
+    tree: bool = False
+
+
 @router.post("/chat/{conversation_id}/stop")
-async def stop_chat_turn(conversation_id: int):
-    """Cancel an in-flight turn. The turn's CancelledError handler records
-    the interruption and publishes a final event, so every attached tail
-    (and the transcript) settles on its own — nothing else to clean up here."""
-    return {"stopped": _stop(conversation_id)}
+async def stop_run(conversation_id: int, body: StopRun | None = None,
+                   actor: dict = Depends(require_actor)):
+    """Stop a run: a chat turn, an agent run, a plan, a plan item or a sub-agent.
+    A cancelled turn's handler records the interruption and publishes a final
+    event, so every attached tail (and the transcript) settles on its own.
+
+    `stopped` is false when nothing was running there. A plan an orchestrator
+    launched is a run of its own and goes on: `still_running` names such plans,
+    and {"tree": true} stops them as well."""
+    await require_own_run(actor, conversation_id)
+    db = await get_db()
+    try:
+        async with db.execute(_SUBTREE_SQL, (conversation_id,)) as cur:
+            tree = {r["id"] for r in await cur.fetchall()}
+        heads = {h: slug for h, slug in (await _plan_heads(db)).items() if h in tree}
+        stopped = await _stop_run(db, conversation_id, heads)
+        still = set(heads) - {conversation_id}
+        if body and body.tree:
+            rest = _bulk_stop(_live_within(tree - {conversation_id}, heads), False, tree=tree)
+            stopped, still = stopped or rest["count"] > 0, ()
+    finally:
+        await db.close()
+    return {"stopped": stopped, "still_running": sorted(still)}
 
 
 class LocalResult(BaseModel):
@@ -1792,6 +2036,11 @@ async def local_result(conversation_id: int, body: LocalResult,
     return {"ok": True}
 
 
+PERMISSION_NEEDS_PERSON = (
+    "an agent token cannot answer a permission ask: a person does, in the web chat or with "
+    "`cntrl inbox` under their own login. Wait for them, or stop the run")
+
+
 class AskAnswer(BaseModel):
     id: str
     answers: list | None = None
@@ -1804,7 +2053,14 @@ async def answer_ask(conversation_id: int, body: AskAnswer,
     """The operator's answer to an `ask_user` event (operator_ask.py): posted
     to the asking conversation or to an ancestor that showed it. 404 when
     nothing waits under that id; 422 when the answers do not fit the
-    questions."""
+    questions; 403 for an agent token when it is a permission ask (only a person
+    allows something) or another's run that asks."""
+    if is_agent_token(actor):
+        ask = next((a for a in operator_ask.open_asks() if a["id"] == body.id), None)
+        if ask is not None:
+            if ask["kind"] != "question":
+                raise HTTPException(status_code=403, detail=PERMISSION_NEEDS_PERSON)
+            await require_own_run(actor, ask["conversation_id"])
     got = operator_ask.answer(conversation_id, body.id, body.answers, body.skipped)
     if got == "missing":
         raise HTTPException(status_code=404, detail="no such pending question")
@@ -1851,10 +2107,11 @@ def stop_actor_turns(key: str) -> int:
 
 
 # Bulk stop (/stop-all and /stop-project in the cntrl TUI). A device token stops
-# only the chat turns it started itself; the operator's session (full access)
-# stops every chat turn, interactive agent run and plan runner. Stopping a
-# parent turn cancels what it is awaiting (its agents), and each cancelled task
-# settles its own transcript exactly as the single /stop does.
+# only the chat turns it started itself, an agent token the runs it started and all
+# beneath them (it is the kill switch of a program that runs many); the operator's
+# session (full access) stops every chat turn, interactive agent run and plan
+# runner. Stopping a parent turn cancels what it is awaiting (its agents), and each
+# cancelled task settles its own transcript exactly as the single /stop does.
 class BulkStop(BaseModel):
     dry_run: bool = False
 
@@ -1894,6 +2151,28 @@ def _stoppable(actor: dict, only: set[int] | None = None,
     return turns, runs, plans
 
 
+def _live_within(ids: set[int], heads: dict[int, str]) -> tuple[list[int], list[int], list[str]]:
+    """_stoppable's answer for a set of conversations: what of them is in flight."""
+    from . import agents_run
+    turns = sorted(cid for cid, t in list(_active_turns.items()) if cid in ids and not t.done())
+    runs = sorted(cid for cid, t in list(agents_run._active_runs.items())
+                  if cid in ids and not t.done() and cid not in turns)
+    return turns, runs, sorted(slug for h, slug in heads.items() if h in ids)
+
+
+async def stop_token_runs(device_id: int, only: set[int] | None = None,
+                          dry_run: bool = False) -> dict:
+    """Stop what an agent token has running, all of it or what of it is in `only`."""
+    db = await get_db()
+    try:
+        ids = await own_runs(db, device_id)
+        heads = await _plan_heads(db)
+    finally:
+        await db.close()
+    ids = ids if only is None else ids & only
+    return _bulk_stop(_live_within(ids, heads), dry_run, tree=ids)
+
+
 def _bulk_stop(targets, dry_run: bool, tree: set[int] | None = None,
                all_asks: bool = False) -> dict:
     turns, runs, plans = targets
@@ -1926,8 +2205,11 @@ def _bulk_stop(targets, dry_run: bool, tree: set[int] | None = None,
 async def stop_all_turns(body: BulkStop | None = None,
                          actor: dict = Depends(require_actor)):
     """Stop every running turn the caller may stop (a device: its own chat
-    turns; the operator: everything). dry_run only counts."""
+    turns; an agent token: its runs and theirs; the operator: everything).
+    dry_run only counts."""
     body = body or BulkStop()
+    if is_agent_token(actor):
+        return await stop_token_runs(actor["device_id"], dry_run=body.dry_run)
     return _bulk_stop(_stoppable(actor), body.dry_run,
                       all_asks=not actor.get("is_device"))
 
@@ -1946,6 +2228,8 @@ async def stop_project_turns(body: ProjectStop, actor: dict = Depends(require_ac
             ids = {r["id"] for r in await cur.fetchall()}
     finally:
         await db.close()
+    if is_agent_token(actor):
+        return await stop_token_runs(actor["device_id"], ids, body.dry_run)
     return _bulk_stop(_stoppable(actor, ids, body.project), body.dry_run,
                       tree=None if actor.get("is_device") else ids)
 
@@ -1961,8 +2245,10 @@ _posting: set[int] = set()
 
 @router.post("/chat")
 async def chat(body: ChatRequest, request: Request, actor: dict = Depends(require_actor)):
-    if body.permission_mode and not permissions.may_set(body.permission_mode, actor):
-        raise HTTPException(status_code=403, detail=permissions.FULL_NEEDS_LOGIN)
+    if body.conversation_id is not None:
+        await require_own_run(actor, body.conversation_id)
+    if body.permission_mode:
+        await permissions.require_may_set(body.permission_mode, actor, body.conversation_id)
     if body.helper:
         from . import helper as _h
         _h.request_base.set(str(request.base_url).rstrip('/'))
@@ -2002,6 +2288,7 @@ async def resume_chat(conversation_id: int, body: ResumeRequest | None = None,
     409 turn_in_progress while a turn runs; 409 with a plain sentence when the
     conversation's last message is not a failed turn (nothing to resume, or the
     operator has already moved on); 404 for an unknown chat."""
+    await require_own_run(actor, conversation_id)
     if conversation_id in _posting or conversation_id in _running_loops():
         raise HTTPException(status_code=409, detail="turn_in_progress")
     _posting.add(conversation_id)
@@ -2151,7 +2438,11 @@ async def _post_chat(body: ChatRequest, actor: dict):
         _h._pending[conversation_id] = _h.request_base.get()
     start_turn(conversation_id, ephemeral=body.ephemeral,
                user_msg=body.message, tab=body.tab, actor=actor_key(actor))
-    return _tail(conversation_id, q)
+    resp = _tail(conversation_id, q)
+    # which conversation this is, before the first event: a client that starts a
+    # run and leaves reads only the headers
+    resp.headers["X-Conversation-Id"] = str(conversation_id)
+    return resp
 
 
 async def _open_local(db, conversation_id: int, spec: dict, actor: dict) -> None:

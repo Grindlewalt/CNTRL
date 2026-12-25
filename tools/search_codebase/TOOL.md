@@ -1,7 +1,7 @@
 ---
 name: search_codebase
-description: Search the project's files (code + notes) for a string or regex. Returns path:line matches like grep.
-when_to_use: Finding where a symbol, string or pattern lives in an uploaded codebase. Run crawl_codebase first for an overview; use read_file to open the files this finds.
+description: Search the project's files (your edits included) for text or a regex, line by line, any case. Results show line numbers and keep the indentation.
+when_to_use: Finding where something lives; read_file then opens it.
 enabled: true
 section: files
 core: true
@@ -12,12 +12,15 @@ parameters:
   properties:
     query:
       type: string
-      description: Substring (case-insensitive) or regex to search for.
+      description: The text to find.
     subdir:
       type: string
-      description: Limit to one project subdirectory (e.g. "code"). Default searches the whole project.
+      description: Only this folder or file.
+    glob:
+      type: string
+      description: Only these files, e.g. "*.py" or "src/**/*.{ts,tsx}".
     regex:
       type: boolean
-      description: Treat query as a regular expression (default false).
+      description: query is a regular expression.
   required: [query]
 ---

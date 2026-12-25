@@ -1,3 +1,5 @@
+import errno
+import os
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -10,8 +12,15 @@ SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", "d
 LIST_SKIP_DIRS = SKIP_DIRS - {"dist"}
 
 
+NAME_MAX = 255      # bytes in one path component, on every filesystem we run on
+
+
 def safe_join(base: Path, rel: str) -> Path:
     """Resolve rel against base, refusing anything that escapes base."""
+    # said here because from Python 3.14 is_file() answers False for a name no
+    # filesystem takes, and "no such file" sends the model looking for it
+    if any(len(os.fsencode(part)) > NAME_MAX for part in Path(rel).parts):
+        raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG), rel)
     p = (base / rel).resolve()
     if not p.is_relative_to(base.resolve()):
         raise HTTPException(status_code=400, detail="path escapes base directory")

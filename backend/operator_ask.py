@@ -349,6 +349,19 @@ def pending_list() -> list[dict]:
             if not a.fut.done()]
 
 
+def open_asks() -> list[dict]:
+    """Every unanswered ask with all a client needs to show and answer it
+    (GET /api/chat/asks), oldest first. `kind` is "question", or the permission
+    ask's own; `detail` is the whole call a permission ask is about, since its
+    question names only the start of a long command."""
+    return [{"id": a.id, "conversation_id": a.conversation_id,
+             "kind": a.event.get("kind", "question"),
+             "label": a.event.get("agent") or f"run {a.conversation_id}",
+             "questions": a.event["questions"], "detail": a.event.get("detail")}
+            for a in sorted(_pending.values(), key=lambda x: x.created)
+            if not a.fut.done()]
+
+
 def render_result(questions: list[dict], got: dict) -> str:
     """ask_user's tool result, as the model reads it."""
     if got.get("error"):

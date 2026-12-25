@@ -45,6 +45,11 @@ class TurnEnvelope:
     parent_op: str | None = None
     # nov2: the work key of the item's copy on a branch (None = the project itself)
     work_key: str | None = None
+    # the real names of the tools this turn was handed, set by guest_turn from the
+    # specs it ships. The guest resolves merged tools and hides what was not granted,
+    # but it is the side that runs the model's code: what it may call is decided here.
+    # None: opened without specs being shipped (a direct call), nothing to compare with
+    granted: frozenset[str] | None = None
     # how many spawns down this turn is (a chat = 0). A brokered spawn runs in a
     # gateway task, not in the turn's own context, so without this every
     # generation arrived at depth 0 and autonomy.MAX_SPAWN_DEPTH stopped nothing
@@ -498,6 +503,23 @@ def mark_tainted(op_id: str, source: str | None = None,
         _taint_op(op_id, source, detail)
 
 
+# what the guest's loop itself asks for, never the model: a turn's own mail
+_LOOP_OPS = frozenset({"inbox_fetch"})
+
+
+def _not_granted(env: TurnEnvelope, name, args) -> str | None:
+    """The refusal for a tool this turn was not handed, None when it may run. For the
+    permission gate the tool is the one it asks about: an ungranted one must not put
+    a question in front of the operator either."""
+    from .. import permissions
+    if name == permissions.GATE_OP:
+        name = args.get("tool") if isinstance(args, dict) else None
+    if env.granted is None or name in env.granted or name in _LOOP_OPS:
+        return None
+    return (f"error: this agent was not given the tool '{str(name)[:80]}'. Nothing ran. "
+            "Use the tools in your list, or say in your answer what is missing.")
+
+
 async def broker_dispatch(op_id: str, name: str, args: dict,
                           call_id: str | None = None) -> dict:
     """Restore the turn's ambient context and run one host tool. Returns a
@@ -514,6 +536,9 @@ async def broker_dispatch(op_id: str, name: str, args: dict,
     if env is None:
         return {"result": f"error: broker has no turn context for op_id {op_id!r}",
                 "taint": "trusted"}
+    refusal = _not_granted(env, name, args)
+    if refusal is not None:
+        return {"result": refusal, "taint": "trusted", "refused": "not_granted"}
     vars_ = (runtime.web_session, runtime.ephemeral, runtime.artifact_slug,
              runtime.event_chan, runtime.active_project, runtime.conversation_id,
              runtime.agent_memory, runtime.work_key, runtime.spawn_depth,

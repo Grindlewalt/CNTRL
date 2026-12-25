@@ -20,7 +20,7 @@ import socket  # noqa: F401 -- tests patch gt.socket.socket
 from ..agent import budget as budget_mod
 from ..agent.budget import Budget
 from .. import runtime as _rt
-from .. import taintpaths
+from .. import compaction, taintpaths
 from ..worktrees import project_of
 from .. import turnstats
 from ..config import settings
@@ -167,6 +167,8 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
                 settings.max_op_input_tokens, settings.max_op_output_tokens))
         if envelope is not None:
             registered_env = True
+            # the names the guest is about to be handed are the ones it may call
+            envelope.granted = frozenset(t["function"]["name"] for t in tool_specs or [])
             broker.register_turn(envelope)
         # The turn's capability token: an op_id names a turn, this proves one. Minted
         # here because this is the single place op_ids are handed out, registered
@@ -210,6 +212,9 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
             "inject_rules": inject_rules,
             "max_iterations": max_iterations,
             "config": config_snapshot(),
+            # the pressure knob above, less for a model with a small context. Its
+            # own key: the config is shared by every turn in the guest
+            "evict_chars": compaction.eviction_chars(model_name, base_url),
             "active_slug": active_slug,
             # WP5: whether this turn is addressable. On, the guest loop drains its
             # inbox over the broker between iterations; off, it never asks and pays
