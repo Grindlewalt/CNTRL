@@ -62,6 +62,12 @@ def _note_seen(conversation_id: int, path: str) -> None:
         _files_seen.popitem(last=False)
 
 
+# read_file found the file by its bare name and says which one it read, or says which
+# lines a slice really holds (it can hold fewer than were asked for)
+_READ_AS = re.compile(r"\(read '([^'\n]+)' — the only file matching")
+_READ_LINES = re.compile(r"(?:\(read '[^\n]*\n)?\(lines (\d+)-(\d+) of \d+ — [^\n]*\n")
+
+
 def _triage_note(tool_names: set[str]) -> str:
     """Round-1 triage: the orchestrate-or-not fork happens on the FIRST model
     call, so the steering has to already be in context — the mid-flight
@@ -786,6 +792,8 @@ async def _run_turn(
             if (name in ("read_file", "write_file") and isinstance(path, str)
                     and not result.startswith("error:")):
                 _note_seen(conversation_id, path)
+                if name == "read_file" and (m := _READ_AS.match(result)):
+                    _note_seen(conversation_id, m[1])   # the name an edit has to use
             elif (name == "run_code" and isinstance(args.get("command"), str)
                     and result.startswith("exit 0")):
                 # `cat src/a.py`, `sed -n 1,80p src/a.py`: the text came back,
@@ -999,6 +1007,8 @@ def _stub(t: dict, content: str) -> str:
     carries an outline of them."""
     if t["name"] == "read_file" and "path" in t:
         lo, hi = t["span"]
+        if m := _READ_LINES.match(content):
+            lo, hi, content = int(m[1]), int(m[2]), content[m.end():]
         rng = (f"lines {lo}-{int(hi)}" if hi != float("inf") else
                "whole file" if lo == 1 else f"from line {lo}")
         outline = _outline(content, lo)
