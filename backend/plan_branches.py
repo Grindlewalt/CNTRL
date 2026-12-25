@@ -185,8 +185,10 @@ async def integrate(slug: str, job_id: str, root_id: int, plan_mod) -> None:
         try:
             rtree = await _resolve_conflict(slug, plan, job_id, root_id, tip, tree, conflicts,
                                             it, prev, agents_run, plan_mod)
-        except Exception:  # noqa: BLE001 — a failed resolver is a conflict left out
+        except Exception as e:  # noqa: BLE001 — a failed resolver is a conflict left out
             rtree = None
+            bus.publish(job_id, {"type": "error", "node_id": root_id, "message":
+                                 f"could not resolve the conflict in {', '.join(conflicts)}: {e}"})
         if rtree:
             tip = await worktrees.commit_tree(gd, rtree, [tip, sha],
                                               f"cntrl: merge {it['title']} (conflicts resolved)")

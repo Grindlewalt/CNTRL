@@ -41,6 +41,15 @@ def a_host_with_kvm(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def pi_sized_box_caps(monkeypatch):
+    """The box caps follow the machine's RAM and CPUs (config.box_defaults): every test
+    gets the Raspberry Pi's, whatever it runs on. test_box_caps covers the rest."""
+    from backend.config import Settings, box_defaults
+    for name in box_defaults(None, None):
+        monkeypatch.setattr(settings, name, Settings.model_fields[name].default)
+
+
+@pytest.fixture(autouse=True)
 def fresh_gitea_checks():
     """gitea.ensure_remote_repo trusts a full check of a repo for 15 minutes, in the
     process: a test's fake Gitea must not inherit the previous test's checks."""
