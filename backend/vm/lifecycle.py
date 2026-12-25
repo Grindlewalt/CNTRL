@@ -109,9 +109,9 @@ def no_image_message() -> str:
     without /dev/kvm build_base.sh cannot run either, so saying "run it" alone
     sends the operator into a second failure."""
     if docker_only_host():
-        return ("this project runs in the shared KVM guest, which this host cannot run "
-                "(no /dev/kvm); agent turns run in Docker boxes here: give the project "
-                "its own box on the docker runtime (Runs in)")
+        return ("the shared box is a KVM guest, which this host cannot run (no /dev/kvm). "
+                "Nothing needs it: projects and chats run in boxes of their own on the "
+                "docker runtime here")
     b = blockers()
     if len(b) > 1:
         return "cannot run an agent turn on this host yet:\n" + "\n".join(
@@ -579,6 +579,8 @@ class GuestVM:
         guest_turn (the loop runs in the guest, its model calls dialing back to
         the host gateway). Returns the guest's answer + the isolation report.
         Tears the guest down after."""
+        if docker_only_host():
+            return await self._docker_selftest()
         if not base_built():
             raise VMError(no_image_message())
         if not gateway.enabled:
@@ -607,6 +609,32 @@ class GuestVM:
         if final is None:
             raise VMError("guest run-turn server did not become reachable in time")
         return {"reply": final, "isolation": isolation}
+
+
+    async def _docker_selftest(self) -> dict:
+        """The same turn where there is no KVM: in a scratch Docker box, removed after."""
+        from .guest_turn import guest_turn
+        final = None
+        try:
+            async for ev in guest_turn(
+                    conversation_id=0, system_prompt="You are terse.",
+                    history=[{"role": "user",
+                              "content": "Reply with exactly the word PONG and nothing else."}],
+                    op_id="vm-selftest-loop", self_check=False):
+                if ev.get("type") == "final":
+                    final = ev.get("content")
+            box = _boxes_mod.get(f"p-{_boxes_mod.SCRATCH}")
+            iso = getattr(getattr(box, "ctl", None), "isolation", None)
+        except (_boxes_mod.BoxError, ConnectionError, OSError) as e:
+            raise VMError(str(e)) from e
+        finally:
+            box = _boxes_mod.get(f"p-{_boxes_mod.SCRATCH}")
+            if box is not None and not _boxes_mod._bound(box):
+                await _boxes_mod.destroy(box, reason="self-test done")
+        return {"reply": final, "isolation": {
+            "runtime": "docker", "network": "none", "userns": getattr(iso, "userns", None),
+            "oci_runtime": getattr(iso, "oci_runtime", None) or "runc",
+            "warnings": list(getattr(iso, "warnings", None) or [])}}
 
 
 # module-level singleton, driven by the vm_api router: the SHARED box

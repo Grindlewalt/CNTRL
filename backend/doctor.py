@@ -165,9 +165,9 @@ def _provider() -> tuple[bool, str]:
 
 
 async def turn_facts() -> dict:
-    """Where an agent turn of a new project would run and what is in the way, as
-    THIS process sees it: its groups, its settings. The running service answers
-    with it on /api/local/status."""
+    """Where an agent turn of a new project, and one of a chat without a project,
+    would run and what is in the way, as THIS process sees it: its groups, its
+    settings. The running service answers with it on /api/local/status."""
     from . import profiles
     from .db import get_db
     from .vm import boxes, docker_runtime, lifecycle, placement
@@ -193,6 +193,7 @@ async def turn_facts() -> dict:
                 "image", "inspect", settings.docker_image_turn, timeout=20)
             problem = None if rc == 0 else NO_BOX_IMAGE
     return {"runs_in": "docker" if in_docker else "kvm",
+            "chats_in": "docker" if placement.for_chat()["runtime"] == "docker" else "kvm",
             "place": profiles.setup_choices(prof)["placement"],
             "kvm_missing": kvm, "docker_on": on, "docker_problem": problem}
 
@@ -243,8 +244,9 @@ def _docker_fix(facts: dict, inside: bool, shell_problem: str | None,
 
 
 def _runtime_stages(facts: dict, inside: bool, repo, py: str, unit: str) -> list[dict]:
-    """KVM, Docker, and whether the one the default profile picks can run a turn.
-    Only that one has to work; the other is reported, never required."""
+    """KVM, Docker, and whether a turn can run where the default profile puts projects
+    and where chats without a project go. What those two use has to work; the rest is
+    reported, never required."""
     out = []
     missing = facts["kvm_missing"]
     devices = [m for m in missing if m.startswith("/dev/")]
@@ -254,19 +256,25 @@ def _runtime_stages(facts: dict, inside: bool, repo, py: str, unit: str) -> list
         shell_problem = check_docker()
     docker_ready = facts["docker_on"] and not facts["docker_problem"]
     in_docker = facts["runs_in"] == "docker"
+    chats = facts.get("chats_in")          # None: a service from before this was asked
+    # this host has KVM, so chats without a project stay in the shared box whatever
+    # Docker can do. (Without /dev/kvm they move to Docker once its boxes are on.)
+    chats_need_kvm = chats == "kvm" and (facts["docker_on"] or "/dev/kvm" not in missing)
 
     if devices:
-        out.append(_stage("kvm", "KVM runtime", None if docker_ready else False,
+        out.append(_stage("kvm", "KVM runtime",
+                          None if docker_ready and not chats_need_kvm else False,
                           "missing " + ", ".join(devices)
-                          + ("" if docker_ready else "; or use Docker instead"),
+                          + ("" if docker_ready or chats_need_kvm
+                             else "; or use Docker instead"),
                           f"bash {repo}/scripts/install.sh --check", who="human",
-                          optional=docker_ready or in_docker))
+                          optional=(docker_ready or in_docker) and not chats_need_kvm))
         kvm_fix = out[-1]
     else:
         out.append(_stage("image", "guest golden image (KVM)", not missing,
                           str(settings.vm_dir) + ("" if not missing else ", not built (~10 min)"),
                           f"VM_DIR={settings.vm_dir} bash {repo}/vm/build_base.sh",
-                          optional=in_docker and docker_ready))
+                          optional=in_docker and docker_ready and not chats_need_kvm))
         kvm_fix = out[-1]
 
     if docker_ready:
@@ -300,6 +308,17 @@ def _runtime_stages(facts: dict, inside: bool, repo, py: str, unit: str) -> list
         via = docker_fix if in_docker or devices else kvm_fix
         out.append(_stage("turns", title, False, f"{where}: {via['detail']} ({seen})",
                           via["fix"], who=via["who"]))
+    if chats is None:
+        return out
+
+    title = "chats without a project can run"
+    if chats_need_kvm or not missing:
+        where, ok, via = "in KVM, the shared box", not missing, kvm_fix
+    else:
+        where, ok, via = "in Docker, a small container per chat", docker_ready, docker_fix
+    out.append(_stage("chats", title, ok,
+                      f"{where} ({seen})" if ok else f"{where}: {via['detail']} ({seen})",
+                      via["fix"], who=via["who"]))
     return out
 
 

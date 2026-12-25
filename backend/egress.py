@@ -57,10 +57,11 @@ _context: dict = dict(_EMPTY)
 _stack: list[dict] = []
 
 # A safety valve, not a design limit: every push is paired with a pop in
-# guest_turn's `finally`, so real depth is the number of turns in flight (a
-# handful). If that pairing is ever broken, drop the oldest rather than grow a
-# list forever in a process that runs for weeks.
-_STACK_CAP = 64
+# guest_turn's `finally`, so real depth is the number of turns in flight. If that
+# pairing is ever broken, drop the oldest rather than grow a list forever in a
+# process that runs for weeks. Far above what a server runs at once: a dropped
+# context is a live turn whose traffic no longer taints it (it was 64).
+_STACK_CAP = 1024
 
 
 def set_context(project: str | None, op_id: str | None = None,

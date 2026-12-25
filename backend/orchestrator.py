@@ -33,7 +33,7 @@ from .agent.loop import db_tool_sink
 from .agenttree import LOST, STOPPED     # the rollups of a node cut off
 from .autonomy import NON_DELEGABLE
 from .compaction import FAILED_TURN_PREFIX
-from .vm.guest_turn import GuestLoopError
+from .vm.guest_turn import BoxRestarted, GuestLoopError, GuestStreamError, WorkspaceError
 from .vm.turn import run_agent_turn
 from .agent.model import billed_to, complete_text
 from .config import settings
@@ -113,10 +113,14 @@ def transient(e: BaseException) -> bool:
     dropped model stream. A worker's loop runs in the guest, so its model error
     arrives as text (GuestLoopError) and is judged by that.
 
-    A lost guest (GuestStreamError) is not: the job's one copy of the workspace
-    was in it, so a second try would see an empty project and could write new
-    files over the real ones."""
-    if isinstance(e, httpx.TransportError):
+    So is a lost guest (GuestStreamError: it ran out of memory, its box died). The
+    box that comes back gets the project's files again before any turn works in it
+    (guest_turn._claim_push), so a second try never writes over real files from an
+    empty project. Files that did not go in or come back (WorkspaceError) are not: a
+    project too big for its box still is."""
+    if isinstance(e, WorkspaceError):
+        return False
+    if isinstance(e, (httpx.TransportError, GuestStreamError)):
         return True
     if not isinstance(e, (ModelError, GuestLoopError)):
         return False
@@ -413,8 +417,10 @@ async def _work(*, job_id: str, cid: int, kind: str, brief: str, project: str,
         why = reason_of(e)
         bus.publish(job_id, {"type": "node_status", "node_id": cid, "status": "running",
                              "retry": why})
-        task = (f"{brief}\n\n[An earlier attempt at this was cut off ({why}). What it wrote is "
-                "still in the workspace: look at what is already done, then finish the rest.]")
+        kept = ("What it wrote is still in the workspace" if not isinstance(e, GuestStreamError)
+                else "What it wrote is in the workspace, but the last minute of it may be missing")
+        task = (f"{brief}\n\n[An earlier attempt at this was cut off ({why}). {kept}: "
+                "look at what is already done, then finish the rest.]")
 
     async def attempt():
         # the place is given back between the tries: a rate limit is no reason
@@ -440,6 +446,10 @@ async def _work(*, job_id: str, cid: int, kind: str, brief: str, project: str,
                 rounds, ended = await agents_run.turn_outcome(db, cid, stop, final)
             finally:
                 await db.close()
+        # a part is done when its files are in the project: until then they exist only
+        # in the box, and a sibling's command can take that down
+        from . import runtime
+        await flush_workspace(runtime.work_key.get() or project, cid, lost_raises=True)
         return final or "", rounds, ended, cap
 
     bus.publish(job_id, {"type": "node_status", "node_id": cid, "status": "queued"})
@@ -637,47 +647,42 @@ async def settle_rollup(cid: int, rollup: str) -> None:
         pass
 
 
+async def _write_rollup(cid: int, rollup: str) -> None:
+    db = await get_db()
+    try:
+        await db.execute("UPDATE conversations SET rollup = ? WHERE id = ?", (rollup, cid))
+        await db.commit()
+    finally:
+        await db.close()
+
+
 @contextlib.asynccontextmanager
 async def job_workspace(project: str | None, *, top_level: bool):
     """Hold the project's guest workspace for a whole job.
 
     The leaves of a job are NESTED turns (the job's Budget is in scope), so
     run_agent_turn never pushes a workspace for them — somebody has to. A
-    top-level job pins the guest, primes one copy every concurrent leaf reuses,
-    and reconciles the shared write buffer at the end; a nested job (under a
-    guest chat that already pushed and will pack) does neither. Best-effort: a
-    guest hiccup must not sink the job — the leaves surface guest errors
-    themselves. Shared by the funnel and the explicit plan runner (plan.py)."""
-    acquired = False
-    if top_level and project:
-        from .vm.guest_turn import acquire_workspace, prime_workspace
-        from .vm.lifecycle import vm as guest_vm
-        try:
-            await guest_vm.acquire()        # pin the guest for the whole job
-            acquired = True
-            # only prime when first in on this slug — a concurrent chat turn on
-            # the same project may already own the guest copy (re-priming would
-            # wipe its in-flight edits); we then reuse it like a nested turn.
-            if acquire_workspace(project):
-                await prime_workspace(project)
-        except Exception:  # noqa: BLE001 — fall through; leaves surface guest errors
-            pass
-    try:
+    top-level job pins the project's box, primes one copy every concurrent leaf
+    reuses, and reconciles the shared write buffer at the end; a nested job (under
+    a guest chat that already pushed and will pack) does neither. A box that will
+    not start, files that do not arrive and edits that cannot come back all fail
+    the job with the reason: a worker without its files reports "done" with
+    nothing done. Shared by the funnel and the explicit plan runner (plan.py)."""
+    if not (top_level and project):
         yield
-    finally:
-        if acquired:
-            from .vm.guest_turn import pull_writes, release_workspace
-            from .vm.lifecycle import vm as guest_vm
-            if release_workspace(project):     # last out sweeps the shared buffer
-                try:
-                    await pull_writes(project)
-                except Exception:  # noqa: BLE001 — reconcile is best-effort
-                    pass
-            guest_vm.release()
+        return
+    from .vm.guest_turn import hold_workspace
+
+    def waiting(why: str) -> None:
+        # the operation's id is the job's (run_job, plan.run_plan)
+        if job_id := budget_mod.active_op_id.get():
+            bus.publish(job_id, {"type": "waiting", "node_id": None, "reason": why})
+    async with hold_workspace(project, on_wait=waiting):
+        yield
 
 
 async def flush_workspace(project: str | None, cid: int | None = None, *,
-                          timeout: float = 60) -> bool:
+                          timeout: float = 60, lost_raises: bool = False) -> bool:
     """Pull the shared guest write buffer home NOW (PLANS-02). A plan's items
     write into the one guest copy, and the buffer only came home when the last
     holder of the workspace let go, i.e. when the orchestrator's own turn ended:
@@ -685,7 +690,9 @@ async def flush_workspace(project: str | None, cid: int | None = None, *,
     an empty project, and a guest crash or scrub lost every file. Idempotent (the
     guest's pull does not clear the buffer, applying it again is a no-op), and a
     no-op unless a guest workspace is held for the project. `cid` is the turn
-    the write flags should name (the item that just finished). Best-effort."""
+    the write flags should name (the item that just finished). Best-effort: a pull
+    that failed is tried again later. One that never can be, because the box has
+    restarted, raises BoxRestarted with `lost_raises`."""
     if not project:
         return False
     from . import runtime
@@ -696,6 +703,10 @@ async def flush_workspace(project: str | None, cid: int | None = None, *,
     try:
         await asyncio.wait_for(guest_turn.pull_writes(project), timeout=timeout)
         return True
+    except BoxRestarted:
+        if lost_raises:
+            raise
+        return False
     except Exception:  # noqa: BLE001 — the next flush, or the turn-end pack, retries
         return False
     finally:
@@ -779,12 +790,22 @@ async def run_job(job_id: str, brief: str, project: str, *,
     # guest workspace: a TOP-LEVEL job (we created the budget) owns the workspace
     # lifecycle; a NESTED job (under a guest chat that already pushed + will
     # pack) reuses its parent's copy.
+    result = None
     try:
         async with job_workspace(project, top_level=optok is not None):
             result = await run_node(job_id=job_id, cid=root_id, kind="head", brief=brief,
                                     project=project, depth=0, budget=ncap,
                                     leaf_tools=leaf_tools, max_rounds=max_rounds,
                                     spent=spent, title=title or brief[:60], failed=failed)
+    except Exception as e:  # noqa: BLE001 — the job must end with a rollup and an end event
+        # the workspace did not go in or come back: what the workers reported (if they
+        # ran) stays under it, the reason belongs at the top
+        why = reason_of(e)
+        failed.append({"title": title or brief[:60], "reason": why})
+        bus.publish(job_id, {"type": "error", "node_id": root_id, "message": why})
+        rollup = f"error: {why}" + (f"\n\n{result['rollup']}" if result is not None else "")
+        result = {"rollup": rollup, "status": "failed"}
+        await _write_rollup(root_id, rollup)
     finally:
         runtime.web_session.reset(wtoken)
         if optok is not None:
@@ -794,12 +815,7 @@ async def run_job(job_id: str, brief: str, project: str, *,
     rollup, status = result["rollup"], result.get("status", "done")
     if spent:
         rollup += _spent_note(spent)
-        db = await get_db()
-        try:
-            await db.execute("UPDATE conversations SET rollup = ? WHERE id = ?", (rollup, root_id))
-            await db.commit()
-        finally:
-            await db.close()
+        await _write_rollup(root_id, rollup)
     bus.publish(job_id, {"type": "job_final", "job_id": job_id, "root_id": root_id,
                          "status": status, "rollup": rollup, "usage": tbudget.summary()})
     bus.close_job(job_id)

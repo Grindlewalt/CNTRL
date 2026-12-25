@@ -166,7 +166,9 @@ def run(args: list[str]) -> int:
     from .doctor import unit_name       # cntrl-<name> for a named instance
     print("done. Docker boxes are available (restart CNTRL to pick it up: "
           f"systemctl --user restart {unit_name().removesuffix('.service')}). "
-          "A profile set to 'Runs in: own container' uses them.")
+          + ("A profile set to 'Runs in: own container' uses them."
+             if os.path.exists("/dev/kvm") else
+             "There is no KVM here, so every project and every chat runs in one."))
     return 0
 
 

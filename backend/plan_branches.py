@@ -434,6 +434,8 @@ async def integrate(slug: str, job_id: str, root_id: int, plan_mod) -> None:
             else:
                 results[it["id"]] = {"state": "conflict", "conflict_with": conflicts,
                                      "conflict_why": why}
+                bus.publish(job_id, {"type": "error", "node_id": root_id, "message":
+                                     f"could not resolve the conflict in {', '.join(conflicts)}: {why}"})
             await save(state="merging")
         left_out = [i for i, r in results.items() if r["state"] == "conflict"]
         shas = {it["id"]: it["work"]["sha"] for it in done}

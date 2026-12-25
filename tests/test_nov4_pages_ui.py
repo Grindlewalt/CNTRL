@@ -101,12 +101,12 @@ async def test_pages_lists_live_pages_and_unpublishes_after_a_confirm():
         assert await _until(pilot, lambda: mounted_name(app.top) == "Picker")
         assert [r[1] for r in app.top.rows] == ["site"]
         assert "http://h:8090/p/pg1/" in app.top.rows[0][2]
-        await pilot.press("u")
+        await pilot.press("ctrl+r")
         assert await _until(pilot, lambda: mounted_name(app.top) == "Confirm")
         await pilot.press("n")                              # cancelled: nothing sent
         assert await _until(pilot, lambda: mounted_name(app.top) == "Picker")
         assert srv.writes == []
-        await pilot.press("u")
+        await pilot.press("ctrl+r")
         assert await _until(pilot, lambda: mounted_name(app.top) == "Confirm")
         await pilot.press("y")
         assert await _until(pilot, lambda: srv.writes)

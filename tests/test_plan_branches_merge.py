@@ -3,7 +3,8 @@ import subprocess
 
 import pytest
 
-from backend import agents_run, gitgate, plan as plan_mod, plan_branches, worktrees
+from backend import (agents_run, bus, gitgate, orchestrator, plan as plan_mod, plan_branches,
+                     worktrees)
 from backend.config import settings
 from backend.db import init_db
 
@@ -67,6 +68,10 @@ async def test_two_items_different_files_merge_clean(proj, monkeypatch):
 
 async def test_conflict_resolved_by_resolver(proj, monkeypatch):
     _fake_mr(monkeypatch)
+    # the resolver's files go into a real box; there is none here, and that is an error
+    # now (test_job_workspace covers the hold itself)
+    monkeypatch.setattr(orchestrator, "job_workspace",
+                        lambda key, *, top_level: plan_branches.nothing())
     await _setup(proj, {"a": {"a.txt": "one\nAAA\nthree\n"},
                         "b": {"a.txt": "one\nBBB\nthree\n"}})
 
@@ -99,3 +104,23 @@ async def test_resolver_fails_pr_filed_without_it(proj, monkeypatch):
     assert p["items"][1]["work"]["state"] == "conflict"
     assert "AAA" in sh(proj, "git", "show", f"{p['merge']['sha']}:a.txt")
     assert calls and "i2" in calls[0]["summary"]
+
+
+async def test_a_resolver_that_cannot_run_says_why(proj, monkeypatch):
+    """It used to read as one more conflict: nobody learned that its box never started."""
+    import contextlib
+    _fake_mr(monkeypatch)
+    await _setup(proj, {"a": {"a.txt": "one\nAAA\nthree\n"},
+                        "b": {"a.txt": "one\nBBB\nthree\n"}})
+
+    @contextlib.asynccontextmanager
+    async def no_box(key, *, top_level):
+        raise RuntimeError("docker daemon unavailable")
+        yield
+    monkeypatch.setattr(orchestrator, "job_workspace", no_box)
+    said = []
+    monkeypatch.setattr(bus, "publish", lambda chan, ev: said.append(ev))
+    await plan_branches.integrate("demo", "run1", 1, plan_mod)
+    assert plan_mod.load("demo")["merge"]["state"] == "conflict"
+    assert any(e["type"] == "error" and "docker daemon unavailable" in e["message"]
+               for e in said)

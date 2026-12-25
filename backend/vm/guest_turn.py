@@ -12,16 +12,18 @@ persistence reconstructed here from the tool/tool_result events.
 """
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import secrets
 import socket  # noqa: F401 -- tests patch gt.socket.socket
+import weakref
 
 from ..agent import budget as budget_mod
 from ..agent.budget import Budget
 from .. import runtime as _rt
 from .. import compaction, taintpaths
-from ..worktrees import project_of
+from ..worktrees import is_work_key, project_of
 from .. import turnstats
 from ..config import settings
 from ..memory import with_today
@@ -50,9 +52,19 @@ class GuestLoopError(RuntimeError):
     a failure to report, never an answer to store."""
 
 
+class WorkspaceError(GuestLoopError):
+    """The project's files did not get into its box, or the edits did not come back.
+    Always told: an agent without its files works on an empty project and says "done"."""
+
+
 class GuestStreamError(ConnectionError):
     """The guest's stream ended before the turn did: the socket closed with no
     `final` (the guest crashed or ran out of memory, or its VM was reaped)."""
+
+
+class BoxRestarted(GuestStreamError):
+    """The box a project's copy was in has restarted: what was written there and not
+    brought home yet is gone."""
 
 
 # One guest, one workspace dir per slug. Unpacking rmtree's that dir, so only
@@ -61,6 +73,30 @@ class GuestStreamError(ConnectionError):
 # sweeps the shared write buffer home. Single event loop: plain dict, but the
 # check+increment must happen with no await in between.
 _ws_holds: dict[str, int] = {}
+
+
+class _Push:
+    """One copy on its way into the guest, for as long as the slug is held. Joiners
+    wait for `settled`; when it settled without `ok` (the turn that was sending it was
+    stopped, or it did not fit) the first of them sends the copy instead.
+
+    `began` counts the turns that worked in it, `running` those that still do, and
+    `home` is `began` as of the last pull with none running: while the two differ, there
+    may be edits that exist only in the box."""
+
+    def __init__(self, boot):
+        self.settled, self.ok, self.boot = asyncio.Event(), False, boot
+        self.began = self.running = self.home = 0
+
+    def settle(self, ok: bool) -> None:
+        if not self.settled.is_set():
+            self.ok = ok
+            self.settled.set()
+
+
+_pushes: dict[str, _Push] = {}
+# one pull per slug at a time: a buffer applied after a newer one puts old text back
+_pulls: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
 
 
 def acquire_workspace(slug: str) -> bool:
@@ -75,9 +111,38 @@ def release_workspace(slug: str) -> bool:
     n = _ws_holds.get(slug, 1) - 1
     if n <= 0:
         _ws_holds.pop(slug, None)
+        _pushes.pop(slug, None)
         return True
     _ws_holds[slug] = n
     return False
+
+
+async def _claim_push(slug: str, first_in: bool, ctl) -> _Push | None:
+    """For a caller that just took its hold: the _Push it must carry out (and settle),
+    or None when the copy is in the guest already. Waits for one that is on its way: a
+    joiner that ran ahead of it found an empty project. A copy from before the box
+    restarted is gone with that box, so it is sent again."""
+    boot = getattr(ctl, "booted_at", None)
+    while not first_in:
+        p = _pushes.get(slug)
+        if p is None:                   # the holder pushed it some other way
+            return None
+        await p.settled.wait()
+        if _pushes.get(slug) is not p:
+            continue
+        if p.ok and p.boot == boot:
+            return None
+        break                           # no await from here to the line below
+    mine = _pushes[slug] = _Push(boot)
+    return mine
+
+
+def _did_not_arrive(slug: str, why: str) -> WorkspaceError:
+    msg = f"the project's files could not be put in its box ({slug}): {why}"
+    if "No space left" in why:
+        msg += (". The box is out of memory for them: give the project more (Runs in, "
+                "or CNTRL_DOCKER_BOX_MEM_MB)")
+    return WorkspaceError(msg[:500])
 
 _CONFIG_KNOBS = (
     "max_react_iterations", "subagent_max_iterations", "dead_end_force_answer",
@@ -106,13 +171,13 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
     turn's tool_broker_calls; the guest never carries it.
 
     `active_slug` is the project the guest's in-guest file tools operate on.
-    `push_workspace` asks for that project's workspace in the guest, with its
-    write buffer coming back at turn end — set for a TOP-LEVEL turn. A NESTED
-    turn (spawn_agent/deploy_agents child) leaves it False: it reuses the copy its
-    parent already pushed into the same guest and its edits ride home on the
-    parent's turn-end pack. Among CONCURRENT top-level turns on one slug, only
-    the first actually ships a copy (see _ws_holds above); the last one out
-    sweeps the shared buffer. A turn that stops before its edits came home (an
+    `push_workspace` marks a TOP-LEVEL turn, a NESTED one (a spawn_agent /
+    deploy_agents child, a plan item) leaves it False. Either way the turn holds
+    the project's workspace while it runs: the first in ships a copy (see _ws_holds
+    above), everyone else works on that one, and the last one out sweeps the shared
+    write buffer home. So a nested turn normally reuses its parent's copy, and one
+    whose parent has none (another project, a job that could not push) gets its own
+    instead of an empty directory. A turn that stops before its edits came home (an
     operator stop, a dropped stream) pulls them in its `finally`.
 
     The workspace owner's `final` is held until its edits are applied, so a file
@@ -134,15 +199,26 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
     active_slug = _rt.work_key.get() or active_slug
     proj = project_of(active_slug)
     # which box runs this turn: the shared box unless boxes are enabled and
-    # the project's profile gives it its own. Resolved BEFORE anything is
-    # registered, so a refusal (BoxCapError) leaks no budget or token.
-    box = await boxes.for_project(proj)
-    # a joined box (placement "join") runs one project's turns at a time so its
-    # egress is attributed to the right project; nothing awaits between here
-    # and bind_op below, so the slot cannot be taken in between
-    box = await boxes.wait_turn_slot(box, proj)
+    # the project's profile gives it its own (or there is no KVM here). Resolved
+    # BEFORE anything is registered, so a refusal (BoxCapError) leaks no budget or
+    # token. With no room it waits, and says so: `waiting` for a client that knows the
+    # event, a line of `think` for one that does not. A joined box (placement "join")
+    # runs one project's turns at a time so its egress is attributed to the right
+    # project; nothing awaits between the box and bind_op below, so neither the slot
+    # nor the box can be taken in between.
+    box_key = boxes.turn_key(proj, conversation_id, getattr(envelope, "parent_op", None),
+                             getattr(envelope, "artifact_slug", None))
+    waited = False
+    async with contextlib.aclosing(boxes.turn_box(box_key)) as room:   # a stop leaves the queue
+        async for what, got in room:
+            if what == "box":
+                box = got
+                continue
+            waited = True
+            yield {"type": "waiting", "reason": got}
+            yield {"type": "think", "text": f"({got})\n"}
     guest_vm = boxes.controller(box)  # the shared box: lifecycle.vm, as before
-    holds_ws = bool(push_workspace and active_slug)
+    holds_ws = bool(active_slug)
     # What this turn has registered, so the ONE finally below undoes exactly that
     # however the generator exits. A flag is set before the call it guards (an
     # undo of something never done is a no-op; a missed undo is a leak) except
@@ -151,6 +227,8 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
     # behind, and every later turn on the project then lost its workspace push.
     owns_budget = registered_env = registered_token = bound = pinned = False
     ws_held = owns_ws = staged_done = saw_final = False
+    push = None                       # the copy this turn is sending (_Push)
+    copy = None                       # the copy it works in, sent by whoever
     ckpt = None                       # the mid-turn checkpoint task (owner only)
     persist_fact, persist_gen = None, 0
     held_final = None       # the owner's `final`, held until its edits are applied
@@ -181,9 +259,11 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
         broker.register_token(op_id, op_token)
         if boxes.enabled():
             bound = True
-            boxes.bind_op(op_id, box, proj)      # the gateway refuses it from any other box
+            boxes.bind_op(op_id, box, box_key)   # the gateway refuses it from any other box
+        if waited:
+            yield {"type": "waiting", "reason": None}
         # /persist is a shared-box mechanism (retired in favour of service boxes)
-        want_persist = bool(persist and holds_ws and box.is_shared
+        want_persist = bool(persist and push_workspace and holds_ws and box.is_shared
                             and not (envelope is not None and envelope.ephemeral)
                             and await persist_mod.approved(proj))
         spec = {
@@ -230,18 +310,20 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
         # Only now is the hold taken and the copy built: everything above can
         # fail (no image, boot timeout, no KVM) and none of it may leave a hold
         # behind. First-in pushes a fresh copy; joiners reuse it (no await between
-        # the check and the set).
+        # the check and the set) once it is in the guest.
         if holds_ws:
             ws_held = True
-            owns_ws = acquire_workspace(active_slug)
+            push = await _claim_push(active_slug, acquire_workspace(active_slug), guest_vm)
+            owns_ws = push is not None
+            if copy := _pushes.get(active_slug):
+                copy.began += 1
+                copy.running += 1
         if owns_ws:
             # ship the workspace so the in-guest file tools work on a copy; the
-            # guest's write buffer comes back after the turn. Built inline, not in a
-            # thread: a joiner that takes its hold while this awaited would reach
-            # the guest before the copy does (a stalled loop for a big project is
-            # the smaller harm; a joiner needs the shipped-ack a thread would add).
-            spec["workspace_tar_b64"] = _workspace_b64(active_slug)
-        if holds_ws and (note := workspace_xfer.workspace_note(active_slug)):
+            # guest's write buffer comes back after the turn. Built in a thread: with
+            # dozens of agents, packing one project must not stop everyone's streams.
+            spec["workspace_tar_b64"] = await asyncio.to_thread(_workspace_b64, active_slug)
+        if (push_workspace or owns_ws) and (note := workspace_xfer.workspace_note(active_slug)):
             # what the copy leaves out (a dist/ over the cap), told once per turn
             spec["system_prompt"] = f"{system_prompt or ''}\n\n{note}"
         if want_persist:
@@ -257,7 +339,8 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
         # chokes on an AF_VSOCK (cid, port) tuple) or a docker box's unix
         # socket. Either way a connected non-blocking socket.
         s = await box.transport.connect(GUEST_RUNTURN_PORT)
-        await loop.sock_sendall(s, (json.dumps(spec) + "\n").encode())
+        await loop.sock_sendall(s, await asyncio.to_thread(_line, spec) if owns_ws
+                                else _line(spec))
         if owns_ws and settings.turn_flush_seconds > 0:
             ckpt = asyncio.create_task(_checkpoints(active_slug, op_id))
         buf = bytearray()
@@ -282,6 +365,15 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
             if not isinstance(ev, dict):
                 raise GuestStreamError("guest sent a line that is not an event (not a JSON object)")
             kind = ev.get("type")
+            if push is not None:
+                # the guest unpacks before it does anything else, so its first word
+                # says the copy is in, unless it says that it is not
+                push.settle(not (kind == "workspace" and ev.get("ok") is False))
+            if kind == "workspace":
+                if ev.get("ok") is False:
+                    staged_done = True          # nothing was unpacked: nothing to bring back
+                    raise _did_not_arrive(active_slug, str(ev.get("error") or "no reason given"))
+                continue
             if kind == "staged":
                 # the guest's write buffer, sent AFTER `final` — apply it
                 # host-side (writes.apply_write: secret refusal + advisory diff
@@ -335,10 +427,14 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
         getattr(broker, "cancel_inflight", lambda _op: None)(op_id)
         if s is not None:
             s.close()
+        if push is not None:
+            push.settle(False)        # (no-op once it arrived) a joiner sends it instead
+        if copy is not None:
+            copy.running -= 1
         last_out = False
         ckpt = await _stop_checkpoints(ckpt)      # before the rescue: no pull races it
         try:
-            if owns_ws and not staged_done:
+            if owns_ws and push.ok and not staged_done:
                 # stopped (or failed) before the edits came home: bring them now,
                 # while the copy is still whole. The next turn's unpack would wipe
                 # them, and the history would still say the writes succeeded.
@@ -353,9 +449,11 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
                     # pack already happened (or never will): sweep the buffer home.
                     # Repeat applies of the same bytes are idempotent.
                     try:
-                        await asyncio.wait_for(pull_writes(active_slug), RESCUE_TIMEOUT)
-                    except Exception:  # noqa: BLE001 — best-effort sweep
-                        pass
+                        await asyncio.wait_for(pull_writes(active_slug, copy=copy),
+                                               RESCUE_TIMEOUT)
+                    except Exception as e:  # noqa: BLE001 — a finished turn stays finished
+                        log.warning("could not bring the last edits home for %s: %s: %s",
+                                    active_slug, type(e).__name__, e)
                 if persist_fact:
                     # last one out unmounts + unplugs, while the guest is still pinned
                     try:
@@ -405,6 +503,25 @@ async def _lost_message(box, guest_vm, lost: str | None) -> str:
 
 def _workspace_b64(slug: str) -> str:
     return base64.b64encode(workspace_xfer.build_merged_tar(slug)).decode()
+
+
+def _line(spec: dict) -> bytes:
+    return (json.dumps(spec) + "\n").encode()
+
+
+async def _drop_copy(slug: str, box) -> None:
+    """Delete a finished plan item's copy from its box. Only hold_workspace calls this,
+    right after a pull that worked: the copy may be the only one of the edits. Every
+    item has one and they all live in the box's memory. A project's own copy stays:
+    a shell or a server the agent started may still use it, and the next turn
+    replaces it. Best-effort."""
+    if not is_work_key(slug) or _ws_holds.get(slug):
+        return
+    try:
+        await asyncio.wait_for(_guest_rpc({"mode": "drop", "active_slug": slug}, box),
+                               RESCUE_TIMEOUT)
+    except Exception as e:  # noqa: BLE001
+        log.info("could not drop the finished copy %s: %s: %s", slug, type(e).__name__, e)
 
 
 async def _apply_staged(slug: str, ev: dict, op_id: str | None) -> str:
@@ -486,7 +603,8 @@ async def _guest_rpc(spec: dict, box=None) -> dict | None:
     loop = asyncio.get_running_loop()
     s = await (box or boxes.shared()).transport.connect(GUEST_RUNTURN_PORT)
     try:
-        await loop.sock_sendall(s, (json.dumps(spec) + "\n").encode())
+        await loop.sock_sendall(s, await asyncio.to_thread(_line, spec)
+                                if spec.get("workspace_tar_b64") else _line(spec))
         line = await _recv_line(loop, s, bytearray(), MAX_LINE)
         return json.loads(line) if line is not None else None
     finally:
@@ -512,22 +630,117 @@ async def prime_workspace(slug: str) -> None:
     """Push ONE fresh workspace copy for an operation whose turns will reuse it
     (orchestrator leaves fan out concurrently on one project — priming once up
     front avoids each leaf racing a fresh unpack of the shared guest dir).
-    Callers hold the slug via acquire_workspace and prime only when first in."""
-    tar_b64 = _workspace_b64(slug)
-    await _pinned_rpc({"mode": "prime", "active_slug": slug,
-                       "workspace_tar_b64": tar_b64}, await boxes.for_project(project_of(slug)))
+    Callers hold the slug via acquire_workspace and prime only when first in.
+    Raises WorkspaceError unless the guest says that it has the files."""
+    tar_b64 = await asyncio.to_thread(_workspace_b64, slug)
+    ev = await _pinned_rpc({"mode": "prime", "active_slug": slug,
+                            "workspace_tar_b64": tar_b64},
+                           await boxes.for_project(project_of(slug)))
+    if not isinstance(ev, dict) or ev.get("type") != "primed" or ev.get("ok") is False:
+        why = (ev or {}).get("error") if isinstance(ev, dict) else None
+        raise _did_not_arrive(slug, str(why or "the guest hung up while unpacking them"))
 
 
-async def pull_writes(slug: str, op_id: str | None = None) -> dict | None:
+@contextlib.asynccontextmanager
+async def hold_workspace(slug: str, on_wait=None):
+    """Hold a project's workspace (or a plan item's copy of it) for a whole job: pin
+    the box the project really runs in, push one copy its turns share, and bring the
+    edits home at the end (orchestrator.job_workspace).
+
+    Every step that fails raises, with the reason. It used to pin the shared KVM guest
+    whatever the project's box was, and to go on without a word when that failed: on a
+    host without KVM the workers then ran on an empty directory and reported "done".
+    `on_wait(why)` is told when there is no room for the box yet."""
+    proj = project_of(slug)
+    op = f"job:{secrets.token_hex(8)}"
+    async with contextlib.aclosing(boxes.turn_box(proj)) as room:
+        async for what, got in room:
+            if what == "box":
+                box = got
+            elif on_wait is not None:
+                on_wait(got)
+    # bound like a turn is: the box is in use from here on (never handed to another
+    # project that needs room), and the job's turns all land in this one
+    if boxes.enabled():
+        boxes.bind_op(op, box, proj)
+    ctl = boxes.controller(box)
+    pinned = held = arrived = broke = False
+    push = ckpt = None
+    try:
+        await ctl.acquire()             # boot + pin for the whole job
+        pinned = held = True
+        push = await _claim_push(slug, acquire_workspace(slug), ctl)
+        if push is not None:
+            await prime_workspace(slug)
+            push.settle(True)
+            if settings.turn_flush_seconds > 0:
+                ckpt = asyncio.create_task(_checkpoints(slug, None))
+        arrived = True
+        yield
+    except BaseException:
+        broke = True
+        raise
+    finally:
+        if push is not None:
+            push.settle(False)          # (no-op once it arrived)
+        await _stop_checkpoints(ckpt)
+        copy = _pushes.get(slug)            # (the release forgets it)
+        try:
+            # last out sweeps the shared buffer; with others still on the copy, theirs do
+            if held and release_workspace(slug) and arrived:
+                try:
+                    res = await pull_writes(slug, copy=copy) or {}
+                    if res.get("failed"):
+                        raise WorkspaceError(workspace_xfer.describe_unapplied(res).strip())
+                    if note := workspace_xfer.describe_unapplied(res).strip():
+                        log.warning("a job's edits in %s: %s", slug, note)   # refused, held
+                except Exception as e:  # noqa: BLE001
+                    why = f"{type(e).__name__}: {e}"
+                    log.warning("could not bring a job's edits home for %s: %s", slug, why)
+                    if not broke:       # the job's own error says more than this one
+                        raise WorkspaceError(
+                            f"the edits made in {slug} could not be brought back from "
+                            f"{box.id}: {why}"[:500]) from e
+                else:
+                    await _drop_copy(slug, box)
+        finally:
+            if pinned:
+                ctl.release()
+            boxes.unbind_op(op)
+
+
+async def pull_writes(slug: str, op_id: str | None = None, *,
+                      copy: _Push | None = None) -> dict:
     """Pull the operation's accumulated guest write buffer and apply it host-side
     (secret refusal + advisory diff gate) — the counterpart to prime_workspace.
-    Returns what apply_guest_writes did, or None when the guest had nothing."""
-    ev = await _pinned_rpc({"mode": "pull", "active_slug": slug},
-                           await boxes.for_project(project_of(slug)))
-    if ev and ev.get("type") == "staged":
-        return await workspace_xfer.apply_guest_writes(
+    Returns what apply_guest_writes did. Raises when the guest did not hand the buffer
+    over (one that hung up while packing it looked like one with nothing to give), and
+    BoxRestarted when the guest the copy went into is gone with edits nobody fetched.
+    `copy`: which one, for a caller that has released its hold."""
+    copy = copy or _pushes.get(slug)          # before any wait: it may be sent again
+    lock = _pulls.get(slug)
+    if lock is None:
+        lock = _pulls[slug] = asyncio.Lock()
+    async with lock:
+        # a turn that runs now may still write after this pull has read the buffer
+        seen = copy.began if copy is not None and not copy.running else None
+        box = await boxes.for_project(project_of(slug))
+        ev = await _pinned_rpc({"mode": "pull", "active_slug": slug}, box)
+        if (copy is not None and copy.ok
+                and getattr(boxes.controller(box), "booted_at", None) != copy.boot):
+            if copy.home == copy.began:
+                return {}                     # nothing was in it that is not here
+            raise BoxRestarted(f"{box.id} restarted: what was written in {slug} since its "
+                               "edits were last brought home is lost")
+        if not isinstance(ev, dict) or ev.get("type") != "staged":
+            why = ev.get("error") if isinstance(ev, dict) else None
+            raise WorkspaceError(f"the guest did not hand over the edits in {slug}: "
+                                 f"{why or 'it hung up'}"[:500])
+        res = await workspace_xfer.apply_guest_writes(
             slug, base64.b64decode(ev.get("tar_b64") or ""), op_id)
-    return None
+        if seen is not None:
+            copy.home = max(copy.home, seen)
+        return res
 
 
 # What one push_files call may carry: a file the host just wrote and told the
