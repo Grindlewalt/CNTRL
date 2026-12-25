@@ -366,7 +366,9 @@ def stages() -> list[dict]:
     else:
         out.append(_stage("frontend", "web UI built", dist.exists(),
                           str(dist.parent) + ("" if dist.exists() else " is not there"),
-                          f"cd {repo}/frontend && npm ci && npm run build"))
+                          # without npm the installer brings a Node of its own
+                          f"cd {repo}/frontend && npm ci && npm run build" if shutil.which("npm")
+                          else f"bash {repo}/scripts/install.sh"))
 
     env = CONFIG_DIR / "env"
     out.append(_stage("config", "config file", env.exists(),
@@ -435,7 +437,22 @@ def stages() -> list[dict]:
                       gitea_detail, gitea_fix, optional=True))
     out.append(_search_stage())
     out.append(pages_stage())
+    out.append(_backup_stage())
     return out
+
+
+def _backup_stage() -> dict:
+    """Off is fine; on and not running is not, and the timer does not fail over it."""
+    from . import backup
+    title = "backups"
+    cfg = backup.load_config()
+    if not backup.valid_remote(cfg["remote"]):
+        return _stage("backups", title, None, "off (no remote set: Settings > Backup)", optional=True)
+    if not backup.rclone_path(cfg):
+        return _stage("backups", title, False, "a remote is set, but rclone is not installed: "
+                      "nothing is backed up", backup.INSTALL_COMMAND or backup.INSTALL_HINT,
+                      who="human", optional=True)
+    return _stage("backups", title, True, f"to {cfg['remote']}", optional=True)
 
 
 def pages_stage() -> dict:
