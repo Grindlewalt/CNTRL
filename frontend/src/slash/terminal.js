@@ -24,7 +24,7 @@ export const TERMINAL_ONLY = {
   dnd: 'do not disturb is in Settings → Alerts; while it is on, the top bar says so',
   update: 'the terminal client updates itself: /update there, or cntrl update in a shell; '
     + 'this page is always the server’s newest',
-  'new-panel': 'panels are the terminal client’s /new-panel — the Work page has its own windows',
+  tile: 'tiles are the terminal client’s /tile — the Work page has its own windows',
   transcript: 'the terminal client’s /transcript puts the whole chat on the clipboard — here '
     + '/export downloads it as markdown',
   pull: 'the clone and pull commands for a project are the terminal client’s /pull — the web '
@@ -40,7 +40,7 @@ export const TERMINAL_ONLY = {
 
 // the terminal client's aliases for the above
 const ALIASES = { theme: 'themes', 'stop-project': 'stop-a', quit: 'exit',
-  perms: 'permissions', mode: 'permissions' }
+  perms: 'permissions', mode: 'permissions', 'new-panel': 'tile' }
 
 // name (any case, an alias fine) -> the line, or null
 export function terminalAnswer(name) {

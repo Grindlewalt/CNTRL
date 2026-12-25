@@ -701,7 +701,7 @@ def state_command(cmd: str, args: list[str]) -> None:
         ap.add_argument("--to", type=Path)
     elif cmd == "backup":
         ap.add_argument("--if-configured", action="store_true",
-                        help="exit 0 quietly when no remote is set (the timer)")
+                        help="exit 0 when no remote is set or rclone is missing (the timer)")
     else:
         ap.add_argument("remote", nargs="?")
         ap.add_argument("--to", type=Path)
@@ -715,6 +715,10 @@ def state_command(cmd: str, args: list[str]) -> None:
         elif cmd == "backup":
             if a.if_configured and not backup.valid_remote(backup.load_config()["remote"]):
                 print("backups not configured (no remote) — skipping")
+                return
+            if a.if_configured and not backup.rclone_path():
+                # not a failed unit every hour: Settings and the doctor say it
+                print(f"NOT backed up, rclone is not installed: {backup.INSTALL_HINT}")
                 return
             st = backup.run_backup()
             lines = [f"backed up {st['bytes']:,} bytes to {st['remote']} "

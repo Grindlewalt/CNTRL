@@ -46,9 +46,14 @@ DIRS = ("memory", "projects", "agents", "skills")
 EXCLUDES = ("__pycache__/**", "*.pyc", ".venv/**", "node_modules/**",
             ".ephemeral-notes/**")
 CRYPT_NAME = "JAV3CRYPT"          # the on-the-fly crypt remote's config name
-# One line, surfaced by /status for the GUI's empty state and by the refusals.
-# A pointer rather than a distro command: the install differs per system.
-INSTALL_HINT = "see https://rclone.org/install/"
+# One line, surfaced by /status for the GUI's empty state and by the refusals. The
+# installer leaves rclone out (scripts/install.sh), so this is where a person who
+# turns backups on learns how to get it, with and without root.
+INSTALL_COMMAND = next((cmd for tool, cmd in (
+    ("apt-get", "sudo apt-get install rclone"), ("pacman", "sudo pacman -S rclone"),
+    ("dnf", "sudo dnf install rclone")) if shutil.which(tool)), None)
+INSTALL_HINT = (f"{INSTALL_COMMAND}, or without root: " if INSTALL_COMMAND else "") + (
+    "unzip the one program from https://rclone.org/downloads/ into ~/.local/bin")
 # Restoring must never plant executable git hooks: a restored project's
 # .git/hooks would run on the HOST the next time CNTRL commits there, so a
 # tampered remote would be code execution. Hooks are never backed up either.
@@ -135,9 +140,13 @@ def _join(remote: str, sub: str) -> str:
 
 def rclone_path(cfg: dict | None = None) -> str | None:
     """The rclone binary to run, or None — also None for a setting that is not
-    a plausible rclone (valid_rclone), whichever source it came from."""
+    a plausible rclone (valid_rclone), whichever source it came from. A bare name
+    is also looked up in ~/.local/bin, which a systemd service has not on its PATH."""
     name = (cfg or load_config())["rclone"] or "rclone"
-    return shutil.which(name) if valid_rclone(name) else None
+    if not valid_rclone(name):
+        return None
+    own = Path.home() / ".local" / "bin" / name      # (an absolute name stays itself)
+    return shutil.which(name) or (str(own) if own.is_file() and os.access(own, os.X_OK) else None)
 
 
 # ------------------------------------------------------------------ rclone ---
@@ -191,7 +200,9 @@ def _secret_files() -> dict[str, Path]:
 
 def _preflight(cfg: dict) -> str:
     if not valid_remote(cfg["remote"]):
-        raise BackupError("no backup remote configured (e.g. myremote:cntrl-backup)")
+        raise BackupError("no backup remote configured (e.g. myremote:cntrl-backup): set one "
+                          "in Settings > Backup" + ("" if rclone_path(cfg) else
+                          f". rclone is not installed yet: {INSTALL_HINT}"))
     if not valid_rclone(cfg["rclone"] or "rclone"):
         raise BackupError("the rclone setting must be `rclone` or an absolute "
                           "path to an rclone binary")

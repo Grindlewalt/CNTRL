@@ -15,14 +15,25 @@
 # root step.
 #
 # WHAT NEEDS ROOT, AND WHY (the list is deliberately short)
-#   packages          python, node, git, rsync, rclone (backups), acl; for KVM
-#                     also qemu, its firmware and a seed-image tool
+#   packages          only what is missing of: python, git, curl, acl; for KVM
+#                     also qemu, its firmware and a seed-image tool (and rsync,
+#                     with --from)
 #   linger            so the systemd --user service survives logout/reboot
 #   for KVM           the kvm and vhost_vsock modules, and the kvm group, so
 #                     rootless qemu can open /dev/kvm
 #   for Docker        the docker group, only when asked for (--docker-group):
 #                     whoever is in it can become root on this machine. And
 #                     Docker itself, only with --install-docker
+#
+# WHAT IT FETCHES FOR ITSELF, WITHOUT ROOT
+#   Node              builds the web app. The system's is used when it is new
+#                     enough, else a private copy: the official build, its
+#                     checksum checked, in .private/ of this checkout, on
+#                     nobody's PATH
+#   Python            the same, with --private-python, or when the system's is
+#                     older or newer than the tested ones
+#   rclone            is not installed at all: only backups need it, and they are
+#                     off until you set a remote
 #
 # WHY IT IS SPLIT IN TWO
 # The old setup_pi.sh assumed passwordless sudo and `apt`. On the main server we
@@ -48,6 +59,7 @@ fi
 DO_CHECK=0 DO_ROOT=0 DO_USER=1 BUILD_FRONTEND=1 BUILD_IMAGE=1 RENAME_ONLY=0
 FROM_HOST="" FORCE=0 ASSUME_YES=0 TARGET_HOST="" STATE_DIR_OPT="" PORT_OPT="" NAME_OPT="" CFG_DIR_OPT=""
 DO_GITEA=auto GITEA_DRY=0 DO_DOCKER=1 DOCKER_GROUP=0 INSTALL_DOCKER=0 JSON_OUT=0 DEV=0 NESTED=0
+PRIVATE_PYTHON=0
 # The flags to repeat in every command this prints or runs next (the root phase,
 # the run after it): all of them but the ones that only pick a mode.
 KEPT=()
@@ -98,6 +110,9 @@ Options
   --rename-only        only move an install from before the rename to CNTRL
                        (units, config dir, state dir, env file names), install
                        the new units and restart; nothing else is built
+  --private-python     run on a private copy of Python (see above) instead of the
+                       system's: no root, no system upgrade. Remembered: it stays
+                       in use until .private/python is deleted
   --no-build           skip the frontend build
   --no-image           skip building the guest golden image (slow, ~10 min)
   --gitea              also set up Gitea, a local git server agents file pull
@@ -138,6 +153,7 @@ while [ $# -gt 0 ]; do
     --port)       PORT_OPT="$2"; KEPT+=("$1" "$2"); shift ;;
     --name)       NAME_OPT="$2"; KEPT+=("$1" "$2"); shift ;;
     --config-dir) CFG_DIR_OPT="$2"; KEPT+=("$1" "$2"); shift ;;
+    --private-python) PRIVATE_PYTHON=1; KEPT+=("$1") ;;
     --no-build)   BUILD_FRONTEND=0; KEPT+=("$1") ;;
     --no-image)   BUILD_IMAGE=0; KEPT+=("$1") ;;
     --force)      FORCE=1; KEPT+=("$1") ;;
@@ -299,26 +315,164 @@ open_anyway() {
 }
 manager_can() { manager_has_group "$1" || open_anyway "$2"; }     # manager_can <group> <path>
 
-# acl is setfacl: Docker boxes need it for their sockets.
-case "$PKG" in
-  apt)    PACKAGES=(python3-venv python3-pip nodejs npm git curl rsync rclone acl)
-          VM_PACKAGES=("$QEMU_ARCH_PKG_APT" qemu-utils "$FW_PKG_APT" cloud-image-utils) ;;
-  pacman) PACKAGES=(python nodejs npm git curl rsync rclone acl)
-          VM_PACKAGES=("$QEMU_PKG_PAC" qemu-img "$FW_PKG_PAC" libisoburn) ;;
-  dnf)    PACKAGES=(python3 python3-pip nodejs npm git curl rsync rclone acl)
-          VM_PACKAGES=(qemu-kvm qemu-img "$FW_PKG_DNF" xorriso) ;;
-  *)      PACKAGES=() VM_PACKAGES=() ;;
+# ---------------------------------------------------------- private copies ---
+# What this install needs and the system lacks, fetched for it alone: the official
+# build, its version and checksum pinned here, unpacked in .private/ of the
+# checkout (git ignores it). No root, no package manager, on nobody's PATH.
+#
+# Node: nodejs.org's own builds. Checksums: https://nodejs.org/dist/v24.24.0/SHASUMS256.txt
+# Python: the relocatable CPython builds uv installs too, of the version CI runs
+# the tests with. Checksums: SHA256SUMS of the release in PY_URL.
+NODE_VERSION=v24.24.0
+PY_VERSION=3.13.18
+PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261215"
+case "$ARCH" in
+  x86_64)
+    NODE_DIR="node-$NODE_VERSION-linux-x64"
+    NODE_SHA256=dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937
+    PY_SHA256=ff74eb4cbfedf13968cb04545b4626bbcd1c05bf976f7dbaa625cb5143ef44b7 ;;
+  aarch64)
+    NODE_DIR="node-$NODE_VERSION-linux-arm64"
+    NODE_SHA256=b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8
+    PY_SHA256=6ba18019c976442543df14609e3c8d32943a85dff417900cea3fc9290a61748d ;;
 esac
-case "$PKG" in
-  pacman) DOCKER_PACKAGES=(docker docker-buildx) ;;
-  dnf)    DOCKER_PACKAGES=(moby-engine) ;;
-  *)      DOCKER_PACKAGES=(docker.io) ;;
-esac
+PRIVATE="${REPO_DIR:-<checkout>}/.private"
+
+# .sha256 in a copy says which download it is, so a re-run fetches nothing and a
+# new pin replaces it. The checksum is checked before anything is unpacked.
+private_copy() (   # private_copy <name> <url> <sha256> [members to unpack...]
+  name="$1" url="$2" want="$3" tmp=""
+  shift 3
+  [ "$(cat "$PRIVATE/$name/.sha256" 2>/dev/null)" != "$want" ] || exit 0
+  rm -rf "$PRIVATE"/new.*                          # of a run that was killed
+  mkdir -p "$PRIVATE" && tmp="$(mktemp -d "$PRIVATE/new.XXXXXX")" || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  echo "  downloading $url"
+  if ! curl -fsSL --retry 2 --connect-timeout 20 -o "$tmp/download" "$url"; then
+    echo "  could not download it" >&2; exit 1
+  fi
+  got="$(sha256sum < "$tmp/download")"
+  if [ "${got%% *}" != "$want" ]; then
+    echo "  wrong checksum: ${got%% *}, expected $want. Deleted, nothing of it was run" >&2; exit 1
+  fi
+  mkdir "$tmp/out" && tar -xzf "$tmp/download" -C "$tmp/out" --strip-components=1 "$@" \
+    && echo "$want" > "$tmp/out/.sha256" && rm -rf "${PRIVATE:?}/$name" && mv "$tmp/out" "$PRIVATE/$name"
+)
+private_node() {
+  private_copy node "https://nodejs.org/dist/$NODE_VERSION/$NODE_DIR.tar.gz" "$NODE_SHA256" \
+    "$NODE_DIR/bin" "$NODE_DIR/lib" "$NODE_DIR/LICENSE"
+}
+private_python() {
+  private_copy python "$PY_URL/cpython-$PY_VERSION%2B${PY_URL##*/}-$ARCH-unknown-linux-gnu-install_only_stripped.tar.gz" "$PY_SHA256"
+}
+
+# The Pythons that tests/constraints.txt has ready-made builds for: 3.11 to 3.14.
+# 0 when $1 is one of them, 3 when it is another, anything else when it does not run.
+python_fits() { "$1" -c 'import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] <= (3, 14) else 3)' >/dev/null 2>&1; }
+
+# PYTHON makes the venv. PYTHON_FROM: system, private, or missing (the root step
+# installs it: there is none, or Debian's without the part that makes a venv).
+PYTHON=python3 PYTHON_FROM=system
+find_python() {
+  local rc=0
+  if [ "$PRIVATE_PYTHON" = 0 ] && [ ! -x "$PRIVATE/python/bin/python3" ]; then
+    python_fits python3 || rc=$?
+    if [ "$rc" = 0 ] && python3 -c 'import venv, ensurepip' >/dev/null 2>&1; then return 0; fi
+    if [ "$rc" != 3 ]; then PYTHON_FROM=missing; return 0; fi
+  fi
+  PYTHON="$PRIVATE/python/bin/python3" PYTHON_FROM=private
+}
+
+# NODE_FROM: system when there is one that Vite takes (18, or 20 and newer: its
+# "engines" in frontend/package-lock.json) with an npm that runs, else private.
+# (none: --no-build, nobody asks)
+NODE_FROM=none
+find_node() {
+  local v; v="$(node -v 2>/dev/null || true)"
+  NODE_FROM=private
+  case "${v%%.*}" in
+    v18|v[2-9][0-9]) if npm -v >/dev/null 2>&1; then NODE_FROM=system; fi ;;
+  esac
+}
+
+# ---------------------------------------------------------------- packages ---
+# What is missing here, as sets that are installed one at a time, so that one the
+# mirrors no longer have cannot stop the others:
+#   "<what>|<must or nice>|<packages>"     nice: done without when it fails
+# PACKAGES has them all in one list.
+PKG_SETS=() PACKAGES=()
+want_set() {
+  PKG_SETS+=("$1|$2|$3")
+  read -ra set_words <<<"$3"; PACKAGES+=("${set_words[@]}")
+}
+
+firmware_there() {
+  # UEFI firmware, via the same resolver the VM scripts use, so preflight and
+  # runtime can never disagree about where the firmware is. In remote mode there
+  # is no checkout to source it from, so fall back to a plain path probe.
+  if [ -n "$REPO_DIR" ] && [ -r "$REPO_DIR/vm/platform.sh" ]; then
+    ( . "$REPO_DIR/vm/platform.sh" && jarvis_platform_detect ) >/dev/null 2>&1
+    return
+  fi
+  local f
+  for f in /usr/share/AAVMF/AAVMF_CODE.fd /usr/share/edk2/aarch64/QEMU_EFI.fd \
+           /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd \
+           /usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/share/edk2/x64/OVMF_CODE.fd \
+           /usr/share/edk2/ovmf/OVMF_CODE.fd; do
+    [ ! -r "$f" ] || return 0
+  done
+  return 1
+}
+
 # Agents in Docker need nothing of QEMU. Docker itself is the root phase's to
-# install only when it was told to (its command, as printed, says so).
-if [ "$RUNTIME" != docker ]; then PACKAGES+=(${VM_PACKAGES[@]+"${VM_PACKAGES[@]}"})
-elif ! have docker && { [ "$DO_ROOT" = 0 ] || [ "$INSTALL_DOCKER" = 1 ]; }; then PACKAGES+=("${DOCKER_PACKAGES[@]}")
-fi
+# install only when it was told to (its command, as printed, says so). acl is
+# setfacl: Docker boxes need it for their sockets, and join_group is glad of it.
+plan_packages() {
+  local py=python3 vm="" docker=docker.io vm_missing=()
+  case "$PKG" in
+    apt)    py=python3-venv      # brings python3, and the pip that a venv starts with
+            vm="$QEMU_ARCH_PKG_APT qemu-utils $FW_PKG_APT cloud-image-utils" ;;
+    pacman) py=python; docker="docker docker-buildx"
+            vm="$QEMU_PKG_PAC qemu-img $FW_PKG_PAC libisoburn" ;;
+    dnf)    docker=moby-engine; vm="qemu-kvm qemu-img $FW_PKG_DNF xorriso" ;;
+  esac
+  PKG_SETS=() PACKAGES=()
+  find_python
+  if [ "$PYTHON_FROM" = missing ]; then want_set python must "$py"; fi
+  have git  || want_set git must git
+  have curl || want_set curl must curl
+  if [ -n "$FROM_HOST" ] && ! have rsync; then want_set "rsync (for --from)" must rsync; fi
+  if [ "$RUNTIME" != docker ]; then
+    have "qemu-system-$ARCH" || vm_missing+=("qemu-system-$ARCH")
+    have qemu-img            || vm_missing+=("qemu-img")
+    # any one of these can write the cloud-init seed ISO
+    if ! have cloud-localds && ! have xorriso && ! have genisoimage && ! have mkisofs; then
+      vm_missing+=("cloud-localds/xorriso (cloud-init seed)")
+    fi
+    firmware_there           || vm_missing+=("UEFI firmware for $ARCH")
+    [ ${#vm_missing[@]} -eq 0 ] || want_set "${vm_missing[*]}" must "$vm"
+  fi
+  if ! have setfacl; then
+    if [ "$RUNTIME" = docker ]; then want_set "setfacl (acl)" must acl; else want_set "setfacl (acl)" nice acl; fi
+  fi
+  if [ "$RUNTIME" = docker ] && ! have docker && { [ "$DO_ROOT" = 0 ] || [ "$INSTALL_DOCKER" = 1 ]; }; then
+    want_set docker must "$docker"
+  fi
+}
+
+# The packages of a set ($1) that are really not installed: see missing_pkgs.
+set_needs() ( read -ra PACKAGES <<<"$1"; missing_pkgs )
+
+# The command that installs packages $@ by hand.
+pkg_command() {
+  case "$PKG" in
+    apt)    echo "sudo apt-get install -y --no-upgrade $*" ;;
+    pacman) echo "sudo pacman -S $*" ;;
+    dnf)    echo "sudo dnf install -y $*" ;;
+    *)      echo "install by hand: $*" ;;
+  esac
+}
+private_python_command() { echo "bash ${REPO_DIR:-<path-to-cntrl-checkout>}/scripts/install.sh --private-python$(kept_flags)"; }
 
 # Only the packages that are NOT installed. Handing the full list to the
 # package manager "upgrades" every one whose repo version moved on — on Arch
@@ -327,6 +481,7 @@ fi
 # abseil than the system had). So: never name an installed package.
 missing_pkgs() {
   local p
+  [ ${#PACKAGES[@]} -gt 0 ] || return 0
   case "$PKG" in
     pacman) pacman -T "${PACKAGES[@]}" 2>/dev/null || true ;;   # prints the unsatisfied
     apt)    for p in "${PACKAGES[@]}"; do
@@ -336,7 +491,7 @@ missing_pkgs() {
     dnf)    for p in "${PACKAGES[@]}"; do
               rpm -q --whatprovides "$p" >/dev/null 2>&1 || echo "$p"
             done ;;
-    *)      [ ${#PACKAGES[@]} -eq 0 ] || printf '%s\n' "${PACKAGES[@]}" ;;   # bash 3.2 + set -u
+    *)      printf '%s\n' "${PACKAGES[@]}" ;;
   esac
 }
 
@@ -609,79 +764,55 @@ check_vsock() {
 }
 
 check_packages() {
-  local missing=()
-  if ! have python3; then missing+=("python3")
-  # Debian keeps ensurepip in python3-venv: without it a venv has no pip
-  elif ! python3 -c 'import venv, ensurepip' >/dev/null 2>&1; then missing+=("python3 venv module")
-  fi
-  have node                || missing+=("node")
-  have npm                 || missing+=("npm")
-  have git                 || missing+=("git")
-  have curl                || missing+=("curl")
-  have rsync               || missing+=("rsync")
-  if { [ "$RUNTIME" = docker ] || { [ "$DO_DOCKER" = 1 ] && have docker; }; } && ! have setfacl; then
-    missing+=("setfacl (acl)")
-  fi
-  if [ "$RUNTIME" != docker ]; then
-    have "qemu-system-$ARCH" || missing+=("qemu-system-$ARCH")
-    have qemu-img            || missing+=("qemu-img")
-    # any one of these can write the cloud-init seed ISO
-    if ! have cloud-localds && ! have xorriso && ! have genisoimage && ! have mkisofs; then
-      missing+=("cloud-localds/xorriso (cloud-init seed)")
-    fi
-  fi
-  # rclone only powers backups — worth a line, never a blocker
-  have rclone || warn "rclone not installed — backups unavailable until it is (the root phase installs it)"
+  local missing=() set what must pkgs list need
+  plan_packages
+  case "$PYTHON_FROM" in
+    system)  ok "Python: the system's ($(python3 -V 2>&1 || true))" ;;
+    private)
+      if [ -x "$PYTHON" ]; then ok "Python: this install's own copy ($PRIVATE/python)"
+      elif [ "$PRIVATE_PYTHON" = 1 ]; then ok "Python: a private copy ($PY_VERSION) goes into $PRIVATE, the system's stays as it is"
+      else ok "Python: $(python3 -V 2>&1 || true) is not one of the tested ones (3.11 to 3.14), so a private copy ($PY_VERSION) goes into $PRIVATE; the system's stays as it is"
+      fi ;;
+  esac
+  for set in ${PKG_SETS[@]+"${PKG_SETS[@]}"}; do
+    IFS='|' read -r what must pkgs <<<"$set"
+    if [ "$must" = must ]; then missing+=("$what")
+    else warn "not installed: $what. Nothing waits for it; the root step installs it if it can"; fi
+  done
   if [ ${#missing[@]} -eq 0 ]; then
     ok "system packages present"
   else
-    bad "missing packages: ${missing[*]}"
-    local need; need="$(missing_pkgs | tr '\n' ' ')"
-    case "$PKG" in
-      apt)    fix "sudo apt-get install -y $need" ;;
-      pacman) fix "sudo pacman -S $need   (only these; not -Sy, never the full list)" ;;
-      dnf)    fix "sudo dnf install -y $need" ;;
-    esac
-    MISSING_ROOT+=("packages")
-  fi
-  [ "$RUNTIME" = docker ] || check_firmware
-}
-
-check_firmware() {
-  # UEFI firmware, via the same resolver the VM scripts use, so preflight and
-  # runtime can never disagree about where the firmware is. In remote mode there
-  # is no checkout to source it from, so fall back to a plain path probe.
-  local found=1
-  if [ -n "$REPO_DIR" ] && [ -r "$REPO_DIR/vm/platform.sh" ]; then
-    ( . "$REPO_DIR/vm/platform.sh" && jarvis_platform_detect ) >/dev/null 2>&1 || found=0
-  else
-    found=0
-    local f
-    for f in /usr/share/AAVMF/AAVMF_CODE.fd /usr/share/edk2/aarch64/QEMU_EFI.fd \
-             /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd \
-             /usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/share/edk2/x64/OVMF_CODE.fd \
-             /usr/share/edk2/ovmf/OVMF_CODE.fd; do
-      [ -r "$f" ] && { found=1; break; }
+    printf -v list '%s, ' "${missing[@]}"
+    bad "missing packages: ${list%, }"
+    for set in "${PKG_SETS[@]}"; do
+      IFS='|' read -r what must pkgs <<<"$set"
+      need="$(set_needs "$pkgs")"
+      # shellcheck disable=SC2086  # one word per package
+      if [ "$must" = must ] && [ -n "$need" ]; then fix "$(pkg_command $need)"; fi
     done
-  fi
-  if [ "$found" = 1 ]; then
-    ok "UEFI firmware found for $ARCH"
-  else
-    bad "no UEFI firmware for $ARCH"
-    case "$PKG" in
-      apt)    fix "sudo apt-get install -y $FW_PKG_APT" ;;
-      pacman) fix "sudo pacman -S --needed $FW_PKG_PAC" ;;
-      dnf)    fix "sudo dnf install -y $FW_PKG_DNF" ;;
-    esac
+    if [ "$PYTHON_FROM" = missing ]; then fix "or, for Python, no root at all: $(private_python_command)"; fi
     MISSING_ROOT+=("packages")
   fi
 }
 
-check_node_version() {
-  have node || return 0
-  local major; major="$(node -v 2>/dev/null | sed 's/^v\([0-9]*\).*/\1/')"
-  if [ -n "$major" ] && [ "$major" -lt 18 ] 2>/dev/null; then
-    warn "node $(node -v) is older than 18 — the Vite build may fail"
+check_node() {
+  [ "$BUILD_FRONTEND" = 1 ] || return 0
+  find_node
+  if [ "$NODE_FROM" = system ]; then ok "Node: the system's ($(node -v))"
+  else ok "Node: none here that can build the web app, so a private copy ($NODE_VERSION) in $PRIVATE does; the system gets none"; fi
+}
+
+# rclone is for backups alone, and they are off until a remote is set.
+BACKUPS=off                    # or on, or broken: on, without rclone
+check_rclone() {
+  if [ -n "$(env_value BACKUP_REMOTE "$ENV_SRC")" ] \
+     || grep -E '"remote": *"[^"]' "${ENV_SRC%/env}/backup.json" >/dev/null 2>&1; then BACKUPS=on; fi
+  if have rclone || [ -x "$HOME/.local/bin/rclone" ]; then return 0; fi
+  if [ "$BACKUPS" = on ]; then
+    BACKUPS=broken
+    warn "a backup remote is set, but rclone is not installed: nothing is backed up (Settings > Backup says how to get it)"
+  else
+    ok "backups are off, so rclone is not installed (Settings > Backup says how to get it when you want them)"
   fi
 }
 
@@ -764,6 +895,12 @@ check_disk() {
   local want=() w mb dir what mount free need line
   if [ -n "$REPO_DIR" ]; then
     [ -d "$REPO_DIR/.venv" ] || want+=("600|$REPO_DIR|the python venv")
+    if [ "$PYTHON_FROM" = private ] && [ ! -d "$PRIVATE/python" ]; then
+      want+=("150|$REPO_DIR|a private Python")
+    fi
+    if [ "$BUILD_FRONTEND" = 1 ] && [ "$NODE_FROM" = private ] && [ ! -d "$PRIVATE/node" ]; then
+      want+=("250|$REPO_DIR|a private Node")
+    fi
     if [ "$BUILD_FRONTEND" = 1 ] && [ ! -d "$REPO_DIR/frontend/node_modules" ]; then
       want+=("900|$REPO_DIR|the web app build")
     fi
@@ -829,7 +966,7 @@ check_built() {
   else bad "no .venv"; fix "bash $REPO_DIR/scripts/install.sh"; MISSING_USER+=("venv"); fi
 
   if [ -f "$REPO_DIR/frontend/dist/index.html" ]; then ok "frontend built"
-  else bad "frontend not built"; fix "cd $REPO_DIR/frontend && npm install && npm run build"; MISSING_USER+=("frontend"); fi
+  else bad "frontend not built"; fix "bash $REPO_DIR/scripts/install.sh"; MISSING_USER+=("frontend"); fi
 }
 
 RENAMING=0
@@ -898,7 +1035,8 @@ preflight() {
   fi
   check_docker
   check_packages
-  check_node_version
+  check_node
+  check_rclone
   check_linger
   check_port
   check_pages_port
@@ -917,11 +1055,12 @@ CHANGES=() ROOT_FAILED=0
 # what it WOULD install, and refuse if any of it is already installed.
 pacman_install() {
   local need=("$@") plan=() q upgrades=() planned
+  # the way out of each: a decision for the person, as other services run here too
+  local upgrade="A full system upgrade, the only kind Arch supports, fixes that
+       (sudo pacman -Syu; it can bring a new kernel, and then wants a reboot)."
   planned="$(pacman -Sp --print-format '%n' "${need[@]}" 2>/dev/null)" \
     || die "pacman cannot resolve: ${need[*]}. If a package is 'not found', the
-       package database is stale: bring the system up to date first (a full
-       upgrade, the only kind Arch supports), then re-run this phase:
-           sudo pacman -Syu"
+       package database is stale. $upgrade"
   mapfile -t plan <<<"$planned"
   for q in "${plan[@]}"; do
     [ -n "$q" ] || continue
@@ -929,14 +1068,30 @@ pacman_install() {
   done
   if [ ${#upgrades[@]} -gt 0 ]; then
     die "installing ${need[*]} would also upgrade installed packages: ${upgrades[*]}
-       (the sync db is newer than your system — a partial upgrade, which Arch
-       does not support). Bring the system up to date first, then re-run:
-           sudo pacman -Syu"
+       (the sync db is newer than your system: a partial upgrade, which Arch
+       does not support). $upgrade"
   fi
-  pacman -S --noconfirm "${need[@]}" || die "pacman could not install: ${need[*]}. If a download was not found
-       (404), the mirrors have moved on from your package database: bring the
-       system up to date first, then re-run:
-           sudo pacman -Syu"
+  if ! run_install pacman -S --noconfirm "${need[@]}"; then
+    [ -n "$GONE" ] || die "pacman could not install: ${need[*]}"
+    die "pacman could not install: ${need[*]}. The mirrors no longer have
+       $GONE (404): they have moved on from this machine's
+       package database. $upgrade"
+  fi
+}
+
+# Run a package manager's install. When it fails, GONE has the files its mirrors
+# answered 404 for: a wall of output, and that is the part that matters.
+GONE=""
+run_install() {
+  local log rc=0
+  log="$(mktemp)"
+  LC_ALL=C DEBIAN_FRONTEND=noninteractive "$@" 2>&1 | tee "$log" || rc=1
+  GONE="$(sed -nE -e "s/.*failed retrieving file '([^']*)'.* 404.*/\1/p" \
+                  -e 's/.*Failed to fetch [^ ]*\/([^ \/]*) +404 .*/\1/p' \
+                  -e 's/.*Status code: 404 for [^ ]*\/([^ \/]*) .*/\1/p' "$log" | sort -u | tr '\n' ' ')"
+  GONE="${GONE% }"
+  rm -f "$log"
+  return "$rc"
 }
 
 # Load a module now and persist it for boot, but only when that means
@@ -967,35 +1122,49 @@ load_module() {
 
 install_packages() {
   case "$PKG" in
-    apt)    apt-get update -qq && apt-get install -y -qq --no-upgrade "$@" \
-              || die "apt-get could not install: $*" ;;
+    apt)    run_install apt-get install -y -qq --no-upgrade "$@" \
+              || die "apt-get could not install: $*${GONE:+. The mirrors do not have $GONE (404)}" ;;
     pacman) pacman_install "$@" ;;
-    dnf)    dnf install -y -q "$@" || die "dnf could not install: $*" ;;
+    dnf)    run_install dnf install -y -q "$@" \
+              || die "dnf could not install: $*${GONE:+. The mirrors do not have $GONE (404)}" ;;
     *)      die "unknown package manager — install these by hand: $*" ;;
   esac
 }
 
 root_packages() {
   step "packages ($PKG)"
-  local need=()
-  mapfile -t need < <(missing_pkgs)
-  if [ ${#need[@]} -eq 0 ]; then
-    ok "all packages already installed — nothing to do (installed ones are never upgraded here)"
-    return 0
-  fi
-  echo "  installing only what is missing: ${need[*]}"
-  # in a subshell, so that its `die` ends only this step: the groups and linger
-  # below do not depend on a package and must not wait for one
-  if (install_packages "${need[@]}"); then
-    ok "installed: ${need[*]}"
-    case "$PKG" in
-      pacman) CHANGES+=("packages installed: ${need[*]}   (revert: pacman -Rs ${need[*]})") ;;
-      apt)    CHANGES+=("packages installed: ${need[*]}   (revert: apt-get remove ${need[*]})") ;;
-      dnf)    CHANGES+=("packages installed: ${need[*]}   (revert: dnf remove ${need[*]})") ;;
-    esac
-  else
-    bad "packages not installed (why is above): ${need[*]}"; ROOT_FAILED=1
-  fi
+  local set what must pkgs need=() any=0 undo
+  plan_packages
+  for set in ${PKG_SETS[@]+"${PKG_SETS[@]}"}; do
+    IFS='|' read -r what must pkgs <<<"$set"
+    mapfile -t need < <(set_needs "$pkgs")
+    [ ${#need[@]} -gt 0 ] || continue
+    if [ "$any" = 0 ] && [ "$PKG" = apt ]; then
+      apt-get update -qq || warn "apt-get update failed: going on with the package lists that are here"
+    fi
+    any=1
+    echo "  installing only what is missing: ${need[*]}"
+    # in a subshell, so that its `die` ends only this set: the others, the groups
+    # and linger below do not depend on it and must not wait for it
+    if (install_packages "${need[@]}"); then
+      ok "installed: ${need[*]}"
+      case "$PKG" in
+        pacman) undo="pacman -Rs" ;;
+        apt)    undo="apt-get remove" ;;
+        *)      undo="dnf remove" ;;
+      esac
+      CHANGES+=("packages installed: ${need[*]}   (revert: $undo ${need[*]})")
+    elif [ "$must" = must ]; then
+      bad "not installed: ${need[*]} (why is above)"; ROOT_FAILED=1
+      if [ "$what" = python ]; then
+        fix "for Python there is another way, without root and without an upgrade: a copy for CNTRL alone."
+        fix "  As $TARGET_USER: $(private_python_command)"
+      fi
+    else
+      warn "not installed: ${need[*]} (why is above). Nothing waits for it, this goes on"
+    fi
+  done
+  [ "$any" = 1 ] || ok "all packages already installed — nothing to do (installed ones are never upgraded here)"
 }
 
 root_kvm() {
@@ -1306,7 +1475,7 @@ PY" || die "could not snapshot the source database"
   trap - EXIT
 
   step "  verifying the copy"
-  python3 - "$STATE_DIR/data/jarvis.db" <<'PY'
+  "$PYTHON" - "$STATE_DIR/data/jarvis.db" <<'PY'
 import sqlite3, sys
 db = sys.argv[1]
 con = sqlite3.connect(db)
@@ -1592,36 +1761,46 @@ record_port() {   # record_port <key> <port> <default>
   if env_set "$1" "$2"; then ok "port $2 recorded in $CFG_DIR/env (CNTRL_$1)"; fi
 }
 
+# The library versions the tests ran with, as ready-made builds only: a library's
+# new release cannot break an install, and nothing is compiled here.
+PINNED=(--disable-pip-version-check --only-binary :all: -c tests/constraints.txt)
+
+# The venv is rebuilt, not reused, when a run that failed left it half-made (python,
+# no pip), when the pinned libraries have no builds for its Python (the system's
+# moved on), or when it was made before --private-python.
+venv_fits() {
+  python_fits .venv/bin/python && .venv/bin/python -m pip --version >/dev/null 2>&1 || return 1
+  [ "$PYTHON_FROM" != private ] || grep -F "$PRIVATE/python" .venv/pyvenv.cfg >/dev/null 2>&1
+}
+
 user_phase() {
   [ "$(id -u)" -ne 0 ] || die "run the main phase as the service user, not root"
   cd "$REPO_DIR"
 
   step "python venv"
-  # a venv left half-made by a run that failed (no python3-venv yet: python, no
-  # pip) is rebuilt, not reused
-  if [ -d .venv ] && ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
-    python3 -m venv --clear .venv
-  fi
-  [ -d .venv ] || python3 -m venv .venv
-  .venv/bin/pip install -q --upgrade pip
-  .venv/bin/pip install -q -r requirements.txt
-  ok "dependencies installed"
+  if [ -d .venv ] && ! venv_fits; then "$PYTHON" -m venv --clear .venv; fi
+  [ -d .venv ] || "$PYTHON" -m venv .venv
+  .venv/bin/pip install -q -r requirements.txt "${PINNED[@]}" \
+    || die "the Python libraries could not be installed (why is above). Nothing else was changed: run this again."
+  ok "dependencies installed, in the versions the tests ran with"
 
   if [ "$BUILD_FRONTEND" = 1 ]; then
     step "frontend build"
-    if have npm; then
-      # a lockfile means reproducible, integrity-checked installs: npm ci
-      # installs exactly what it pins (and fails on drift) instead of
-      # resolving fresh versions on every install
-      if [ -f frontend/package-lock.json ]; then
-        ( cd frontend && npm ci --no-fund --no-audit --silent && npm run build )
-      else
-        ( cd frontend && npm install --no-fund --no-audit --silent && npm run build )
-      fi
-      ok "frontend built to frontend/dist"
-    else
-      warn "npm not installed — skipping (the API will run, the GUI will 404)"
+    local path="$PATH"
+    if [ "$NODE_FROM" = private ]; then
+      private_node || die "there is no Node to build the web app with (why is above). Run this again, install
+       Node 18 or newer yourself, or leave the web app out with --no-build."
+      path="$PRIVATE/node/bin:$PATH"           # for the two lines below, and nobody else
     fi
+    # a lockfile means reproducible, integrity-checked installs: npm ci
+    # installs exactly what it pins (and fails on drift) instead of
+    # resolving fresh versions on every install
+    if [ -f frontend/package-lock.json ]; then
+      ( cd frontend && export PATH="$path" && npm ci --no-fund --no-audit --silent && npm run build )
+    else
+      ( cd frontend && export PATH="$path" && npm install --no-fund --no-audit --silent && npm run build )
+    fi
+    ok "frontend built to frontend/dist"
   fi
 
   step "config"
@@ -1767,7 +1946,7 @@ install_client() {
   specs="$(sed -n "s/^TUI_SPECS='\(.*\)'.*/\1/p" clients/cntrl/install.sh)"
   # word-split on purpose: it may hold several specs
   # shellcheck disable=SC2086
-  if ! .venv/bin/pip install -q $specs; then
+  if ! .venv/bin/pip install -q $specs "${PINNED[@]}"; then
     warn "could not install ${specs:-the libraries} for the terminal client — run this again to retry"
     return 0
   fi
@@ -1932,6 +2111,25 @@ agents_todo() {
   fi
 }
 
+# What an owner would otherwise find out later: programs of this install's own,
+# and backups that are not being made.
+good_to_know() {
+  local notes=()
+  if [ "$PYTHON_FROM" = private ]; then
+    notes+=("CNTRL runs on its own copy of Python, in $PRIVATE/python. The system's is not used.")
+  fi
+  if [ "$NODE_FROM" = private ]; then
+    notes+=("The web app was built with a private copy of Node, in $PRIVATE/node (on nobody's PATH; needed for upgrades only).")
+  fi
+  case "$BACKUPS" in
+    off)    notes+=("Backups are off. Settings > Backup turns them on.") ;;
+    broken) notes+=("Backups are set up but NOT running: rclone is not installed. Settings > Backup says how to get it.") ;;
+  esac
+  [ ${#notes[@]} -gt 0 ] || return 0
+  step "good to know"
+  printf '  - %s\n' "${notes[@]}"
+}
+
 # The last thing on the screen: at most five lines.
 finish() {   # finish <1 when the server is up>
   local todo rc=0 help once="" address; address="$(web_address)"
@@ -1987,6 +2185,7 @@ emit_json() {
     printf '"blocked":%s,"missing_root":%s,"missing_user":%s,"conflict":%s,' \
       "$(jarr ${BLOCKED[@]+"${BLOCKED[@]}"})" "$(jarr ${MISSING_ROOT[@]+"${MISSING_ROOT[@]}"})" \
       "$(jarr ${MISSING_USER[@]+"${MISSING_USER[@]}"})" "$(jarr ${CONFLICT[@]+"${CONFLICT[@]}"})"
+    printf '"python":%s,"node":%s,' "$(jstr "$PYTHON_FROM")" "$(jstr "$NODE_FROM")"
     # shellcheck disable=SC2046  # one package name per word
     printf '"missing_packages":%s,' "$(jarr $(missing_pkgs 2>/dev/null))"
     if [ ${#MISSING_ROOT[@]} -gt 0 ]; then
@@ -2085,16 +2284,17 @@ if [ ${#MISSING_ROOT[@]} -gt 0 ]; then
     printf '    become root on this machine without a password.%s Agents run in Docker here, so\n' "$OFF"
     printf '    they need it; leave the flag out if you do not want that.\n'
   fi
-  printf '  - keeps your services running after logout (systemd linger)\n'
+  if has_reason linger; then printf '  - keeps your services running after logout (systemd linger)\n'; fi
   printf '  It ends with a list of what it changed and how to undo each.\n\n'
   printf '    %s\n' "$(root_command)"
   if [ "$DO_CHECK" = 1 ]; then
     printf '\n  The same by hand:\n\n'
-    case "$PKG" in
-      apt)    [ -z "$NEED_PKGS" ] || printf '    sudo apt-get update && sudo apt-get install -y --no-upgrade %s\n' "$NEED_PKGS" ;;
-      pacman) [ -z "$NEED_PKGS" ] || printf '    sudo pacman -S %s    # only if it would not upgrade anything installed; else pacman -Syu first\n' "$NEED_PKGS" ;;
-      dnf)    [ -z "$NEED_PKGS" ] || printf '    sudo dnf install -y %s\n' "$NEED_PKGS" ;;
-    esac
+    for set in ${PKG_SETS[@]+"${PKG_SETS[@]}"}; do
+      need="$(set_needs "${set##*|}")"
+      # shellcheck disable=SC2086  # one word per package
+      [ -z "$need" ] || printf '    %s%s\n' "$(pkg_command $need)" \
+        "$([ "$PKG" != pacman ] || echo '    # only if it would not upgrade anything installed')"
+    done
     if [ "$RUNTIME" != docker ]; then
       if cpu_flag vmx; then printf '    sudo modprobe kvm_intel && echo kvm_intel | sudo tee /etc/modules-load.d/kvm.conf\n'
       elif cpu_flag svm; then printf '    sudo modprobe kvm_amd   && echo kvm_amd   | sudo tee /etc/modules-load.d/kvm.conf\n'
@@ -2104,7 +2304,7 @@ if [ ${#MISSING_ROOT[@]} -gt 0 ]; then
     fi
     if has_reason docker; then printf '    sudo systemctl enable --now docker.service\n'; fi
     if has_reason docker-group; then printf '    sudo usermod -aG docker %s\n' "$TARGET_USER"; fi
-    printf '    sudo loginctl enable-linger %s\n' "$TARGET_USER"
+    if has_reason linger; then printf '    sudo loginctl enable-linger %s\n' "$TARGET_USER"; fi
   fi
 fi
 
@@ -2141,26 +2341,41 @@ fi
 
 # A missing root phase is not fatal for the user phase — the venv and the
 # frontend build fine without a runtime. But they need a python that can make a
-# venv and npm: on a fresh machine those are root packages too, so stop here
+# venv, and curl: on a fresh machine those are root packages too, so stop here
 # (--yes or not) rather than fail deep inside pip.
 if [ ${#MISSING_ROOT[@]} -gt 0 ]; then
   needs=()
-  if ! "$REPO_DIR/.venv/bin/python" -m pip --version >/dev/null 2>&1; then
-    vt=$(mktemp -d)
-    python3 -m venv "$vt/v" >/dev/null 2>&1 || needs+=("a python that can make a venv")
-    rm -rf "$vt"
+  if [ "$PYTHON_FROM" = missing ]; then
+    if interactive; then
+      printf '\n%s has no Python that CNTRL can use. A private copy for CNTRL alone works too: a\n' "$(uname -n)"
+      printf '32 MB download into %s, no root, nothing on the system changes.\n' "$PRIVATE"
+      read -r -p "Use a private copy? [Y/n] " reply || reply=n
+      # started again, because what the preflight finds has changed
+      case "$reply" in [nN]*) ;; *) exec bash "$REPO_DIR/scripts/install.sh" ${KEPT[@]+"${KEPT[@]}"} --private-python ;; esac
+    fi
+    needs+=("a python that can make a venv")
   fi
-  [ "$BUILD_FRONTEND" != 1 ] || have npm || needs+=("npm")
+  have curl || needs+=("curl")
   if [ ${#needs[@]} -gt 0 ]; then
+    or=""
+    [ "$PYTHON_FROM" != missing ] || or="
+       Or, for Python, without root (a private copy, nothing on the system changes):
+           $(private_python_command)"
     die "this cannot go on without ${needs[0]}${needs[1]:+ and ${needs[1]}}, which the root step installs.
        Run the sudo command above, then this again:
-           bash $REPO_DIR/scripts/install.sh$(kept_flags)"
+           bash $REPO_DIR/scripts/install.sh$(kept_flags)$or"
   fi
   if [ -z "${CNTRL_ROOT_DONE:-}" ] && [ "$ASSUME_YES" != 1 ]; then
     printf '\n'
     read -r -p "Go on without the root step? Agents may not be able to run until it is done. [y/N] " reply || reply=n
     case "$reply" in [yY]*) ;; *) echo "stopped. Next: $(root_command)"; exit 1 ;; esac
   fi
+fi
+
+if [ "$PYTHON_FROM" = private ]; then
+  step "a private Python"
+  private_python || die "there is no Python to run on (why is above). Nothing was installed: run this again."
+  ok "Python $PY_VERSION in $PRIVATE/python"
 fi
 
 [ -n "$FROM_HOST" ] && pull_state "$FROM_HOST"
@@ -2173,5 +2388,6 @@ user_phase
 up=1
 verify || up=0
 [ "$up" = 0 ] || sign_in_client
+good_to_know
 finish "$up"
 [ "$up" = 1 ]

@@ -153,8 +153,9 @@ case "$1" in
 esac
 """)
     (stub / "pacman").chmod(0o755)
-    prog = ("set -euo pipefail\nPKG=pacman\nPACKAGES=(python nodejs qemu-base)\n"
-            "die(){ echo DIE \"$*\"; exit 1; }\n" + _fn("missing_pkgs") + _fn("pacman_install")
+    prog = ("set -euo pipefail\nPKG=pacman\nPACKAGES=(python nodejs qemu-base)\nGONE=\n"
+            "die(){ echo DIE \"$*\"; exit 1; }\n" + _fn("missing_pkgs") + _fn("run_install")
+            + _fn("pacman_install")
             + 'mapfile -t need < <(missing_pkgs)\necho "need=${need[*]}"\n'
             + '[ ${#need[@]} -eq 0 ] || pacman_install "${need[@]}"\n')
     env = {"PATH": f"{stub}:/usr/bin:/bin"}
@@ -259,6 +260,26 @@ def test_an_existing_named_instance_keeps_the_state_dir_it_has_been_using(tmp_pa
     assert _state_dir_of(tmp_path, "--name", "x") == str(tmp_path / ".local/share/cntrl")
     (cfg / "env").write_text(f"CNTRL_STATE_DIR={tmp_path}/own\n")
     assert _state_dir_of(tmp_path, "--name", "x") == str(tmp_path / "own")
+
+
+def test_every_library_the_installer_asks_for_has_a_tested_version():
+    # one that tests/constraints.txt does not name would be installed as its newest
+    def name(spec):
+        return re.sub(r"[-_.]+", "-", re.match(r"[\w.-]+", spec)[0]).lower()
+    pins = {name(ln) for ln in (ROOT / "tests/constraints.txt").read_text().splitlines()
+            if "==" in ln and not ln.startswith("#")}
+    specs = [ln for ln in (ROOT / "requirements.txt").read_text().splitlines()
+             if ln.strip() and not ln.lstrip().startswith("#")]
+    client = (ROOT / "clients/cntrl/install.sh").read_text()
+    specs += re.search(r"^TUI_SPECS='(.*)'", client, re.M)[1].split()
+    assert len(specs) > 10 and {name(s) for s in specs} <= pins
+
+
+def test_private_copies_are_pinned_by_checksum_for_both_cpus():
+    text = SCRIPT.read_text()
+    for var in ("NODE_SHA256", "PY_SHA256"):
+        got = re.findall(rf"^ +{var}=([0-9a-f]{{64}})\b", text, re.M)
+        assert len(got) == len(set(got)) == 2, var
 
 
 # --- --dev (docs/DEV-INSTALL.md) ---------------------------------------------------
