@@ -4,7 +4,8 @@ With an empty tool registry this degenerates to plain chat, but the loop shape
 is what M3+ tools plug into. Yields SSE-ready events:
   {"type": "token", "text": ...}          streamed answer text
   {"type": "tool", "name", "args"}        a tool is being called
-  {"type": "final", "content": ...}       the finished assistant message
+  {"type": "final", "content": ...}       the finished assistant message; + "reasoning"
+                                          when DeepSeek wants it back later (_final)
 """
 import asyncio
 import base64
@@ -36,10 +37,11 @@ WRITE_PINNED = frozenset({"write_file", "edit_file", "journal_update",
 # which re-spends every token the delegation saved.
 DELEGATION_TOOLS = frozenset({"research", "spawn_agent", "deploy_agents"})
 
-_TRUST_NOTE = ("\n\n[system note: this is a delegated result — trust it and "
-               "build on it; do NOT re-fetch or re-verify its sources "
-               "yourself. If a specific gap remains, name it and delegate "
-               "that gap too, or answer with what you have.]")
+_TRUST_NOTE = ("\n\n[system note: this is a delegated result. Build on it rather than "
+               "redoing it: don't re-fetch its sources one by one. Before you rely on it, "
+               "check the one or two claims that matter most (run the test, open the changed "
+               "file, follow a cited source). If it is partial or leaves a gap, name the gap "
+               "and delegate that, or say what is missing.]")
 
 # Hand-rolled web gathering: past a threshold of these in one turn, the model
 # is told once to hand the remainder to research (the convo-12 failure shape:
@@ -354,6 +356,17 @@ def _said(final: dict, content: str) -> dict:
             **({"provider_blocks": blocks} if blocks.get("kind") == "deepseek" else {})}
 
 
+def _final(content: str, *replies: dict) -> dict:
+    """The turn's final event. `replies` are the model's replies the answer was written
+    in: their reasoning rides along for the host to keep with the message, because
+    DeepSeek wants it back on every later turn. It is never part of the answer."""
+    thoughts = [b["reasoning_content"] for r in replies
+                if (b := r.get("provider_blocks") or {}).get("kind") == "deepseek"
+                and isinstance(b.get("reasoning_content"), str)]
+    return {"type": "final", "content": content,
+            **({"reasoning": "\n\n".join(filter(None, thoughts))} if thoughts else {})}
+
+
 def _run_tool(name: str, path, offered) -> str:
     """The tool that could run the file this call edited: a shell for code, a browser
     for a page. "" when it is neither, or the turn holds no such tool."""
@@ -376,7 +389,7 @@ async def _force_conclusion(messages: list[dict], conversation_id: int,
     a plain-prose answer from what's already gathered, so the operator gets a real
     summary instead of a bare "(stopped)" (convo 31). Yields token events, then
     one final."""
-    conclusion = ""
+    conclusion, said = "", {}
     nudge = ("Your tool budget for this turn is exhausted. Using only "
              "what you already learned above, give your best answer "
              "now. Be explicit about anything you could not determine.")
@@ -393,7 +406,7 @@ async def _force_conclusion(messages: list[dict], conversation_id: int,
                 if ev["type"] in ("token", "think", "retry"):
                     yield ev
                 else:
-                    conclusion = ev["content"] or ""
+                    conclusion, said = ev["content"] or "", ev
                     if conclusion.strip() and ev.get("finish_reason") == "length":
                         conclusion += _CUT_NOTE
         except Exception:  # noqa: BLE001 — conclusion is best-effort
@@ -408,7 +421,7 @@ async def _force_conclusion(messages: list[dict], conversation_id: int,
         if rules and rewrite_rules:
             conclusion = await _enforce_rules(conclusion, rules, conversation_id,
                                               model_name, base_url)
-        yield {"type": "final", "content": conclusion}
+        yield _final(conclusion, said)
     else:
         yield {"type": "final", "content":
                "(stopped: hit the tool budget for this turn without "
@@ -836,7 +849,7 @@ async def _run_turn(
     seen_calls: dict[tuple, dict] = {}
     markup_retries = 0           # tool-call markup that arrived as unparsed text
     cuts = 0                     # rounds the output cap cut off (finish_reason length)
-    carry: list[str] = []        # the cut-off text of the answer being continued
+    carry: list[dict] = []       # the cut-off replies of the answer being continued
     truncated = False            # the answer is still cut off after the continues
     edited: dict[str, int] = {}  # project path -> round of its last edit/write
     runs = _Runs()               # the turn's shell commands and how they failed
@@ -930,13 +943,13 @@ async def _run_turn(
                     "middle of a tool call, so nothing ran. Make the call again "
                     "with less in it (write a large file in several smaller parts).")})
                 continue
-            yield {"type": "final", "content": "".join(carry) + (final["content"] or "")
-                   + _CUT_NOTE}
+            yield _final("".join(r["content"] for r in carry) + (final["content"] or "")
+                         + _CUT_NOTE, *carry, final)
             return
         if cut and not has_tool_markup(final["content"] or ""):
             if i < n_iter - 1 and cuts < _MAX_CUTS:
                 cuts += 1
-                carry.append(final["content"])
+                carry.append(final)
                 messages.append(_said(final, final["content"]))
                 messages.append({"role": "user", "content": (
                     "Harness note: your last reply was cut off at the output "
@@ -945,7 +958,7 @@ async def _run_turn(
                 continue
             truncated = True
         if not final["tool_calls"]:
-            content = "".join(carry) + (final["content"] or "")
+            content = "".join(r["content"] for r in carry) + (final["content"] or "")
             # tool-call markup the gateway could not parse is a harness fault,
             # not an answer: ending the turn on it voided every item of a plan
             # run (plan_report never ran). Ask for the call again, twice at most.
@@ -1010,7 +1023,8 @@ async def _run_turn(
                 stats["stop"] = "dead_end"       # the breaker withdrew the tools
             elif i == n_iter - 1:
                 stats["cap_hit"], stats["stop"] = 1, "cap"   # answered on the last round
-            yield {"type": "final", "content": content + (_CUT_NOTE if truncated else "")}
+            yield _final(content + (_CUT_NOTE if truncated else ""),
+                         *(() if canned else (*carry, final)))
             return
 
         if call_tools is None or (report_only and any(
@@ -1218,8 +1232,9 @@ async def _run_turn(
             # the last round's only tool was plan_report: it has run, so the
             # turn ends here with whatever the model said alongside it
             stats["cap_hit"], stats["stop"] = 1, "cap"
-            yield {"type": "final", "content": (final["content"] or "").strip()
-                   or "(filed the plan report at the round limit)"}
+            said = (final["content"] or "").strip()
+            yield _final(said or "(filed the plan report at the round limit)",
+                         *((final,) if said else ()))
             return
         for t in _evict_stale_results(messages, tool_msgs, i, edited, evict_chars):
             stats["evictions"] += 1

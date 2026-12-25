@@ -159,6 +159,35 @@ def _pack_staging(slug: str) -> str:
     return base64.b64encode(buf.getvalue()).decode()
 
 
+CHECK_MAX = 3600          # the longest a host-sent check may run, whatever it asks for
+
+
+async def _run_check(spec: dict) -> dict:
+    """Run one shell command in a workspace copy for the HOST (a plan item's check, the
+    tests on a merged branch) and answer with what run_code answers. It is run_code: the
+    same copy with the turn's pending writes laid over it, the same limits and proxy;
+    only the wall clock is the host's to set. No turn is involved, so no op_id."""
+    slug, command = spec.get("active_slug"), spec.get("command")
+    if not isinstance(slug, str) or not slug or not isinstance(command, str) or not command.strip():
+        return {"type": "check", "ok": False, "error": "a check needs a project and a command"}
+    if not (guest_config.settings.projects_dir / slug).is_dir():
+        return {"type": "check", "ok": False, "error": "no workspace for that project here"}
+    from .agent.tools import registry
+    secs = max(1, min(int(spec.get("timeout") or 300), CHECK_MAX))
+    tok, limit = turnctx.active_slug.set(slug), turnctx.run_limit.set(secs)
+    try:
+        run_code = registry._load_handler("run_code")
+        if run_code is None:
+            return {"type": "check", "ok": False, "error": "run_code is not in this box's package"}
+        return {"type": "check", "ok": True,
+                "output": await run_code(command=command, timeout_seconds=secs)}
+    except Exception as e:  # noqa: BLE001 — answer, never kill the server
+        return {"type": "check", "ok": False, "error": f"{type(e).__name__}: {e}"[:300]}
+    finally:
+        turnctx.active_slug.reset(tok)
+        turnctx.run_limit.reset(limit)
+
+
 async def _handle(loop, conn) -> None:
     tokens = None
     try:
@@ -234,6 +263,9 @@ async def _handle(loop, conn) -> None:
         # the model to read it; the copy was built at turn start, so it lands here.
         if mode == "put_files":
             await send(_put_files(spec.get("active_slug"), spec.get("files")))
+            return
+        if mode == "check":
+            await send(await _run_check(spec))
             return
         if mode == "pull":
             slug = spec.get("active_slug")

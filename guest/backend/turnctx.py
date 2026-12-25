@@ -40,6 +40,10 @@ tainted_paths: contextvars.ContextVar = contextvars.ContextVar(
 taint_reported: contextvars.ContextVar = contextvars.ContextVar(
     "guest_taint_reported", default=None)
 
+# The longest run_code may run when the HOST asked for the command (server.py mode
+# "check": a plan item's check, the tests on a merged branch). None = its own limit.
+run_limit: contextvars.ContextVar = contextvars.ContextVar("guest_run_limit", default=None)
+
 _VARS = (op_id, op_token, gateway_port, specs, read_only, rules, active_slug,
          tainted_paths, taint_reported)
 

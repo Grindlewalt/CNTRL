@@ -1,7 +1,8 @@
 """Permission modes and always-allow rules over HTTP (backend/permissions.py).
 
 GET/PUT /api/chat/{cid}/permission_mode   any actor that may chat (the TUI's
-    Shift+Tab and the web chat toolbar); {mode, explicit}
+    Shift+Tab and the web chat toolbar); {mode, explicit}. An agent token: its
+    own runs only, and never to a looser mode (permissions.may_set)
 GET /api/permissions/rules, DELETE /api/permissions/rules/{id}
     operator only (Settings, /security): the "always allow" rules
 """
@@ -11,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from . import permissions
-from .auth import require_actor, require_user
+from .auth import require_actor, require_own_run, require_user
 from .db import get_db
 
 router = APIRouter(prefix="/api", tags=["permissions"])
@@ -43,8 +44,8 @@ async def get_mode(cid: int):
 
 @router.put("/chat/{cid}/permission_mode")
 async def put_mode(cid: int, body: ModeBody, actor: dict = Depends(require_actor)):
-    if not permissions.may_set(body.mode, actor):
-        raise HTTPException(status_code=403, detail=permissions.FULL_NEEDS_LOGIN)
+    await require_own_run(actor, cid)
+    await permissions.require_may_set(body.mode, actor, cid)
     await _explicit(cid)                 # 404 on an unknown conversation
     db = await get_db()
     try:

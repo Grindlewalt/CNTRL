@@ -30,6 +30,7 @@ from .agent import budget as budget_mod
 from .agent.adapters import ModelError
 from .agent.agent import Agent
 from .agent.loop import db_tool_sink
+from .agenttree import LOST, STOPPED     # the rollups of a node cut off
 from .autonomy import NON_DELEGABLE
 from .compaction import FAILED_TURN_PREFIX
 from .vm.guest_turn import BoxRestarted, GuestLoopError, GuestStreamError, WorkspaceError
@@ -68,8 +69,6 @@ Start your report with a summary of at most five lines: the result first, then
 anything that failed or is left. Details, with exact paths, come after it. Your
 lead may read little more than the summary."""
 
-STOPPED = "stopped"         # the rollup of a node that was stopped
-LOST = "interrupted by a restart before it finished"
 
 
 def clip(text: str, limit: int) -> str:

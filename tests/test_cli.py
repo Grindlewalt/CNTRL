@@ -273,6 +273,9 @@ def test_tool_bodies():
     body, more = jav3.tool_body("edit_file", {"find": "a\nb", "replace": "a\nc"},
                                 True, "ok", False)
     assert "-b" in body and "+c" in body and more == 0
+    body, more = jav3.tool_body("edit_file", {"find": "b", "replace": "c", "more": [
+        {"find": "x", "replace": "y"}]}, True, "ok", False)
+    assert all(x in body for x in ("-b", "+c", "-x", "+y"))
     body, more = jav3.tool_body("run_code", {"command": "seq 30"}, True,
                                 "\n".join(map(str, range(30))), False)
     assert body.count("\n") == jav3.COLLAPSED_LINES - 1 and more == 20
