@@ -533,6 +533,7 @@ async def _run_turn(
     rewrite_rules: bool = True,
     inject_rules: bool = True,
     inbox: bool = False,
+    evict_chars: int | None = None,
     stats: dict | None = None,
 ) -> AsyncIterator[dict]:
     stats = stats if stats is not None else new_stats()
@@ -875,7 +876,7 @@ async def _run_turn(
             yield {"type": "final", "content": (final["content"] or "").strip()
                    or "(filed the plan report at the round limit)"}
             return
-        for t in _evict_stale_results(messages, tool_msgs, i, edited):
+        for t in _evict_stale_results(messages, tool_msgs, i, edited, evict_chars):
             stats["evictions"] += 1
             if t["name"] == "read_file" and "path" in t:
                 evicted_spans.append((t["path"], t["span"]))
@@ -1039,7 +1040,8 @@ def _context_chars(messages: list[dict]) -> int:
 
 
 def _evict_stale_results(messages: list[dict], tool_msgs: list[dict],
-                         current_round: int, edited: dict | None = None) -> list[dict]:
+                         current_round: int, edited: dict | None = None,
+                         pressure: int | None = None) -> list[dict]:
     """Replace big tool results from older rounds with a stub (a read keeps an
     outline). Returns the tool_msgs entries it dropped.
 
@@ -1052,10 +1054,12 @@ def _evict_stale_results(messages: list[dict], tool_msgs: list[dict],
     rest by age, and last the reads of a file being edited that were taken after
     its last edit (the model is still working from them). With the setting at 0
     it is the old rule: every big result older than `tool_result_keep_recent`
-    rounds goes."""
+    rounds goes. `pressure` is the turn's own limit, sized by the host for the
+    model it runs on (compaction.eviction_chars); without one the setting holds."""
     horizon = current_round - settings.tool_result_keep_recent
     floor = settings.tool_result_evict_chars
-    pressure = getattr(settings, "tool_result_pressure_chars", 0)
+    if pressure is None:
+        pressure = getattr(settings, "tool_result_pressure_chars", 0)
     edited = edited or {}
     cands = []
     for t in tool_msgs:

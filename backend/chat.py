@@ -1024,13 +1024,17 @@ async def _run_chat_turn(conversation_id: int, ephemeral: bool,
         # which silently drops the front of the prompt, tool specs included.
         # The tool specs are measured, not guessed: they are the biggest and
         # most variable part of that budget, and they are right here.
-        # A turn that DIED right before this message gets its tool calls back
+        # Everything else is sized by the model this turn runs on.
+        # A past turn leaves a short record of its tool work (turn_trace), and
+        # one that DIED right before this message gets its tool calls back
         # (failed_trace) so "continue" resumes instead of rediscovering; the
         # guest takes this same history, so it needs nothing of its own.
         history = await compaction.assemble(
             db, conversation_id, system_prompt,
             tool_trace=settings.voice_local_tool_trace_chars if tools_only else 0,
             failed_trace=0 if voice else settings.failed_turn_trace_chars,
+            turn_trace=0 if voice else settings.turn_trace_chars,
+            model_name=model_name, base_url=base_url,
             window=(settings.voice_local_context_window
                     - settings.voice_local_max_tokens
                     - estimate_tokens(json.dumps(tools))
