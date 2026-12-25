@@ -389,7 +389,8 @@ Then the only way out is a proxy on the server:
 - **One list for what waits.** Network hosts, packages, commits and pushes,
   skills, services, published pages, memory notes and schedules. Each has a short
   summary, and "Inspect" opens the chat at the step that asked.
-- **Teams of agents.** An agent can start others, or turn a big job into a plan.
+- **Teams of agents.** An agent can start one or many others, or turn a big job
+  into a plan.
   In a plan each item works on its own branch. An item can have a check command
   that must pass before its "done" counts, and a reviewer can send work back. At
   the end you approve one pull request. A plan that a restart cut off can be
@@ -471,7 +472,7 @@ people need none. The ones you may want:
 | `CNTRL_DOCKER_BOX_CPUS` | 1/3 of the CPUs | CPUs of a container |
 | `CNTRL_DOCKER_CHAT_BOX_MEM_MB` | 1/40 of the RAM | memory of the container of a chat outside a project |
 | `CNTRL_VM_BOX_WAIT_SECONDS` | 900 | how long a turn waits for a free sandbox (0: not at all) |
-| `CNTRL_PLAN_MAX_CONCURRENT` | from CPUs and RAM, 3 to 32 | how many items of a plan run at once |
+| `CNTRL_AGENTS_MAX_WORKING` | from CPUs and RAM, 3 to 32 | how many agents work at once on the whole server; the rest queue |
 | `CNTRL_MODEL_BUSY_WAIT_SECONDS` | 600 | how long to wait for a busy model provider |
 | `CNTRL_UNKNOWN_MODEL_CONTEXT` | 64000 | context size of a model the catalogue does not know. Set it lower for a local model with less |
 
