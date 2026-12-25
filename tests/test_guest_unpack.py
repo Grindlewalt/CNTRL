@@ -133,3 +133,23 @@ out['pulled'] = [names(e['tar_b64']) for e in await pull('alpha@j1.i1')]
     assert out["drop"] == [{"type": "dropped", "ok": True}]
     assert out["bad"][0]["ok"] is False
     assert out["left"] == ["alpha"] and out["pulled"] == [{}]
+
+
+def test_a_pull_while_a_new_copy_unpacks_never_returns_the_old_edits(tmp_path):
+    """The old copy is still there while the new one is extracted. Its write buffer went
+    home long ago; handing it over again would put old text over the project's newer."""
+    out = _script(tmp_path, """
+await prime({'a.txt': 'old'})
+st = root / 'alpha' / '.staging'
+st.mkdir(); (st / 'a.txt').write_text('an edit from an earlier turn')
+out['before'] = [names(e['tar_b64']) for e in await pull()]
+seen = []
+def spy(self, path, *a, **k):
+    seen.append(names(server._pack_staging('alpha')))
+    return real(self, path, *a, **k)
+tarfile.TarFile.extractall = spy
+await prime({'a.txt': 'new'})
+out['during'] = seen
+""")
+    assert out["before"] == [{"a.txt": "an edit from an earlier turn"}]
+    assert out["during"] == [{}]

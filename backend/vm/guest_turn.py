@@ -404,17 +404,15 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
             s.close()
         if push is not None:
             push.settle(False)        # (no-op once it arrived) a joiner sends it instead
-        last_out = swept = False
+        last_out = False
         ckpt = await _stop_checkpoints(ckpt)      # before the rescue: no pull races it
         try:
-            if owns_ws and not staged_done:
+            if owns_ws and push.ok and not staged_done:
                 # stopped (or failed) before the edits came home: bring them now,
                 # while the copy is still whole. The next turn's unpack would wipe
                 # them, and the history would still say the writes succeeded.
                 # Before the hold is released, so a newcomer's push cannot land first.
-                swept = await _rescue(active_slug, op_id) is not None
-            elif owns_ws:
-                swept = saw_final
+                await _rescue(active_slug, op_id)
         finally:
             if ws_held:
                 last_out = release_workspace(active_slug)
@@ -425,12 +423,9 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
                     # Repeat applies of the same bytes are idempotent.
                     try:
                         await asyncio.wait_for(pull_writes(active_slug), RESCUE_TIMEOUT)
-                        swept = True
                     except Exception as e:  # noqa: BLE001 — a finished turn stays finished
                         log.warning("could not bring the last edits home for %s: %s: %s",
                                     active_slug, type(e).__name__, e)
-                if last_out and swept:
-                    await _drop_copy(active_slug, box)
                 if persist_fact:
                     # last one out unmounts + unplugs, while the guest is still pinned
                     try:
@@ -487,7 +482,8 @@ def _line(spec: dict) -> bytes:
 
 
 async def _drop_copy(slug: str, box) -> None:
-    """Delete a finished plan item's copy from its box (its edits are home). Every
+    """Delete a finished plan item's copy from its box. Only hold_workspace calls this,
+    right after a pull that worked: the copy may be the only one of the edits. Every
     item has one and they all live in the box's memory. A project's own copy stays:
     a shell or a server the agent started may still use it, and the next turn
     replaces it. Best-effort."""

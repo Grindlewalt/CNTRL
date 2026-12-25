@@ -60,6 +60,9 @@ def _unpack_workspace(slug: str, tar_b64: str) -> None:
     data = base64.b64decode(tar_b64)
     fresh = dest.parent / f".new-{slug}"
     _known.pop(slug, None)
+    # the old write buffer went home when its last turn ended: a pull that arrives while
+    # this unpacks must not hand it over again, over newer files
+    shutil.rmtree(dest / ".staging", ignore_errors=True)
 
     def extract() -> set[str]:
         shutil.rmtree(fresh, ignore_errors=True)

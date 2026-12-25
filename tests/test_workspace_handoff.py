@@ -179,3 +179,20 @@ async def test_a_finished_items_copy_is_deleted_and_a_projects_is_kept(guest):
     async with gt.hold_workspace("alpha"):
         pass
     assert [s.get("mode") for s in guest.specs] == ["prime", "pull"]
+
+
+async def test_a_copy_whose_edits_did_not_come_home_is_kept(guest):
+    from backend import worktrees
+    key = worktrees.work_key("alpha", "job1", "i1")
+
+    async def serve(spec):
+        if spec.get("mode") == "pull":
+            return                          # hangs up
+        async for ev in guest._ok(spec):
+            yield ev
+    guest.serve = serve
+    with pytest.raises(gt.WorkspaceError, match="could not be brought back"):
+        async with gt.hold_workspace(key):
+            await turn(1, slug=key)
+    assert "drop" not in [s.get("mode") for s in guest.specs]
+    assert not gt._ws_holds and not gt._pushes
