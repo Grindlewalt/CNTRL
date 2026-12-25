@@ -9,12 +9,14 @@ Run as: python3 -m backend.server
 """
 import asyncio
 import base64
+import contextlib
 import errno
 import io
 import json
 import shutil
 import socket
 import tarfile
+import weakref
 from pathlib import Path
 
 from . import boxinfo
@@ -36,6 +38,29 @@ _known: dict[str, set[str]] = {}
 # the member of the staged tarball that carries that list; `.staging` is a name
 # the guest's own write tools refuse, so no file the agent writes can collide
 DELETED_MEMBER = ".staging/deleted.json"
+
+
+# slug -> the host's checks that run in its copy right now, and who may start one or
+# replace the copy next. A copy stays as it is while a check runs in it: the command
+# would go on in a directory that is gone, or in another attempt's files.
+_checks: dict[str, set[asyncio.Task]] = {}
+_copy_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
+
+
+def _copy_lock(slug) -> asyncio.Lock:
+    lock = _copy_locks.get(slug)
+    if lock is None:
+        lock = _copy_locks[slug] = asyncio.Lock()
+    return lock
+
+
+@contextlib.asynccontextmanager
+async def _copy_to_itself(slug):
+    """For whoever swaps or drops the copy: its checks have ended, and none starts."""
+    async with _copy_lock(slug):
+        while running := _checks.get(slug):
+            await asyncio.wait(running)
+        yield
 
 
 def _copy_dir(slug) -> Path:
@@ -170,10 +195,22 @@ async def _run_check(spec: dict) -> dict:
     slug, command = spec.get("active_slug"), spec.get("command")
     if not isinstance(slug, str) or not slug or not isinstance(command, str) or not command.strip():
         return {"type": "check", "ok": False, "error": "a check needs a project and a command"}
+    async with _copy_lock(slug):            # not while the copy is being swapped
+        me = asyncio.current_task()
+        _checks.setdefault(slug, set()).add(me)
+    try:
+        return await _check_in_copy(slug, command, spec.get("timeout"))
+    finally:
+        _checks[slug].discard(me)
+        if not _checks[slug]:
+            del _checks[slug]
+
+
+async def _check_in_copy(slug: str, command: str, timeout) -> dict:
     if not (guest_config.settings.projects_dir / slug).is_dir():
         return {"type": "check", "ok": False, "error": "no workspace for that project here"}
     from .agent.tools import registry
-    secs = max(1, min(int(spec.get("timeout") or 300), CHECK_MAX))
+    secs = max(1, min(int(timeout or 300), CHECK_MAX))
     tok, limit = turnctx.active_slug.set(slug), turnctx.run_limit.set(secs)
     try:
         run_code = registry._load_handler("run_code")
@@ -186,6 +223,21 @@ async def _run_check(spec: dict) -> dict:
     finally:
         turnctx.active_slug.reset(tok)
         turnctx.run_limit.reset(limit)
+
+
+async def _while_waited_for(loop, conn, work) -> dict | None:
+    """What `work` returns, or None with it cancelled when the host hangs up first (it
+    sends nothing after its request). A check nobody waits for would run on in a copy
+    that the next attempt is about to replace."""
+    task = asyncio.ensure_future(work)
+    gone = asyncio.ensure_future(loop.sock_recv(conn, 1))
+    try:
+        await asyncio.wait({task, gone}, return_when=asyncio.FIRST_COMPLETED)
+        return await task if task.done() else None
+    finally:
+        for t in (task, gone):
+            t.cancel()
+        await asyncio.gather(task, gone, return_exceptions=True)
 
 
 async def _handle(loop, conn) -> None:
@@ -213,14 +265,17 @@ async def _handle(loop, conn) -> None:
             slug = spec.get("active_slug")
             try:
                 if slug and spec.get("workspace_tar_b64"):
-                    await asyncio.to_thread(_unpack_workspace, slug, spec["workspace_tar_b64"])
+                    async with _copy_to_itself(slug):
+                        await asyncio.to_thread(_unpack_workspace, slug, spec["workspace_tar_b64"])
             except Exception as e:  # noqa: BLE001 — the host has to hear it: a job without files
                 await send({"type": "primed", "ok": False, "error": _why(e)})
                 return
             await send({"type": "primed", "ok": True})
             return
         if mode == "drop":
-            await send(await asyncio.to_thread(_drop_workspace, spec.get("active_slug")))
+            async with _copy_to_itself(spec.get("active_slug")):
+                dropped = await asyncio.to_thread(_drop_workspace, spec.get("active_slug"))
+            await send(dropped)
             return
         # approved persistence: the host has just hot-plugged (or is about to
         # unplug) the project's /persist disk; mount/unmount it here. Blocking
@@ -265,7 +320,9 @@ async def _handle(loop, conn) -> None:
             await send(_put_files(spec.get("active_slug"), spec.get("files")))
             return
         if mode == "check":
-            await send(await _run_check(spec))
+            answer = await _while_waited_for(loop, conn, _run_check(spec))
+            if answer is not None:
+                await send(answer)
             return
         if mode == "pull":
             slug = spec.get("active_slug")
@@ -293,7 +350,8 @@ async def _handle(loop, conn) -> None:
             # said out loud either way: the host lets the other turns on this project
             # start once the copy is in, and ends this one when it could not be
             try:
-                await asyncio.to_thread(_unpack_workspace, slug, spec["workspace_tar_b64"])
+                async with _copy_to_itself(slug):
+                    await asyncio.to_thread(_unpack_workspace, slug, spec["workspace_tar_b64"])
             except Exception as e:  # noqa: BLE001
                 await send({"type": "workspace", "ok": False, "error": _why(e)})
                 return

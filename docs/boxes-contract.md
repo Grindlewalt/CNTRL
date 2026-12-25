@@ -188,6 +188,8 @@ box.json = today's literals (vsock; 10.201.0.2/24 via 10.201.0.1).
 
 Existing: run_turn (no mode), `prime`, `pull`, `persist_mount`, `persist_unmount`.
 `drop` deletes a finished plan item's workspace copy (`{"type":"dropped","ok":true}`).
+`check` runs one command of the host's in a copy. A copy is not swapped or dropped while
+a check runs in it, and a check whose host hung up is ended.
 
 A workspace copy is unpacked beside the old one and swapped in whole. When that fails
 the guest keeps neither, forgets which files it was sent, and says so: `prime` answers
