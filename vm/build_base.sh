@@ -226,7 +226,9 @@ echo "$VM_ARCH" > "base-${VERSION}.arch"
 # baseline.json from the console sections the guest printed (see jav3-baseline
 # above). A missing baseline is a warning, not a failed build: WP4 then has no
 # expected-process list for this base and says so.
-python3 - provision-console.log "base-${VERSION}.baseline.json" "$BASE" <<'PY' \
+# (the checkout's Python: a machine with a private one may have no other)
+PY="$SCRIPT_DIR/../.venv/bin/python"; [ -x "$PY" ] || PY=python3
+"$PY" - provision-console.log "base-${VERSION}.baseline.json" "$BASE" <<'PY' \
   || echo "WARNING: no baseline.json for $BASE" >&2
 # --- baseline-parse (tests/test_images.py runs this block) ---
 import base64, datetime, json, sys

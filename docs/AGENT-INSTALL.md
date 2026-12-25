@@ -29,6 +29,10 @@ owner and keeps them contained. Your job is to set it up, not to use it.
   sites.
 - Optional pieces: Gitea (a local git server that agents open pull requests
   on), Docker boxes, backups with rclone.
+- It asks the system for as little as it can: Python, git, curl and `acl`, each
+  only if it is missing. Node, which only builds the web UI, comes as a private
+  copy when the system has none that is new enough: nodejs.org's own build, its
+  checksum checked, in `.private/` of the checkout, on nobody's PATH.
 
 The host is **Linux only** (Debian/Ubuntu or Arch; arm64 or x86_64). The
 installer also has a dnf branch for Fedora that no test covers; on arm64 it
@@ -51,8 +55,10 @@ machine you reach over ssh. Ask the person which machine it is.
 3. **Never upgrade the system.** Never run `apt upgrade`, `apt full-upgrade`,
    `pacman -Syu`, `pacman -Sy <pkg>`, or `dnf upgrade`. Never install packages
    outside the installer's own list. On Arch a partial upgrade has already
-   broken a production box once. If the installer says "run pacman -Syu
-   yourself", stop and tell the person. That decision is theirs.
+   broken a production box once. When the installer names a full system upgrade
+   as a way out, stop and tell the person: it can bring a new kernel and a
+   reboot, and that decision is theirs. If it is only Python that is missing,
+   offer `--private-python` first (Phase 3): it needs neither.
 4. **Never reboot, and never touch what isn't CNTRL's**: the BIOS, the kernel
    command line, other services, other Docker containers or networks, or
    firewall rules CNTRL didn't create. If something needs one of these, explain
@@ -110,6 +116,10 @@ The fields to read:
   machine without KVM is **not** blocked: `runtime` is `docker` then.
 - `missing_root` and `missing_packages`: what the one root command will do.
   `docker` and `docker-group` in it matter to the person: see Phase 3.
+- `python`: `system`, `private` (this install brings its own copy: the system's
+  is older or newer than the tested 3.11 to 3.14, or `--private-python` was
+  given) or `missing` (the root command installs it, or `--private-python`).
+- `node`: `system`, `private`, or `none` with `--no-build`. Never owed by the person.
 - `root_command`: that command, whole. Show it, never rewrite it.
 - `port`, `pages_port`: the ports it will use. A new install steps around taken
   ones by itself; a port somebody chose is never swapped.
@@ -190,7 +200,9 @@ Phase 0 already settled, and say why you left them out.
 11. **Gitea**, a local git server for agent pull requests: no (default) or yes
     (`--gitea`). It can be added any time later.
 12. **Backups** with rclone to a remote. Usually set up later
-    (`CNTRL_BACKUP_REMOTE`, or Settings). Just ask whether they want it.
+    (`CNTRL_BACKUP_REMOTE`, or Settings). Just ask whether they want it. The
+    installer does not install rclone; Settings > Backup says how to get it, with
+    or without root.
 13. **Anything special:** other services on this box to keep away from, disk or
     RAM limits, a proxy, an unusual network, a deadline.
 
@@ -211,6 +223,7 @@ wait for an explicit "go". The flags:
 | port | `--port <n>` (without it: the first free one from 8000) |
 | state dir | `--state-dir <dir>` |
 | no image now | `--no-image` |
+| no system Python, or no system upgrade to get one | `--private-python` (32 MB, from the builds `uv` uses too, checksum checked, in `.private/`; needs no root. Remembered by later runs) |
 | no Docker at all | `--no-docker` (without KVM, agents then have nowhere to run) |
 | Gitea too | `--gitea` |
 | no questions (you are an agent: always) | `--yes` |
@@ -233,7 +246,7 @@ bash ~/cntrl/scripts/install.sh --check --json <flags>
 
   | In it | Why it needs root |
   |---|---|
-  | `missing_packages` | the package manager |
+  | `missing_packages` | the package manager. Only what is missing, one set at a time: one that fails does not stop the others |
   | linger | so the server survives their logout and starts at boot |
   | `kvm` and `vhost_vsock` modules, the `kvm` group (KVM only) | QEMU runs without root and must open `/dev/kvm` |
   | `--docker-group` | the user may use Docker. **Whoever is in that group can become root on this machine without a password.** Say this before they run it |
@@ -243,9 +256,14 @@ bash ~/cntrl/scripts/install.sh --check --json <flags>
   does every step even if one before it fails, ends with what it changed and how
   to revert each, and prints itself again if something is still owed. Wait for
   them to say it's done, then re-run `--check --json`.
-- On Arch, if the root phase stops with "run pacman -Syu yourself", that's the
-  person's call. Stop until they have done it (ground rule 3). The groups and
-  linger are done by then; the same command finishes the packages.
+- A package can fail with a 404 on an Arch machine that was not upgraded in the
+  last few days: its mirrors keep only the newest versions. The root phase then
+  names the file, does everything else, and says the ways out:
+  - **Python**: `--private-python`, as the user, without root and without an
+    upgrade. Ask the person, then add the flag to your install command.
+  - **anything else**, or if they prefer it: a full system upgrade, which is the
+    person's call and theirs to run (ground rule 3). The same root command
+    finishes the packages afterwards.
 - New groups normally reach only new logins, and not a user's systemd manager
   that is already running. The root phase gets around that for Docker: the user
   may use the running Docker right away (an access rule on its socket, gone at
@@ -263,7 +281,8 @@ bash ~/cntrl/scripts/install.sh --check --json <flags>
 bash ~/cntrl/scripts/install.sh --yes <flags>
 ```
 
-This builds the venv and the web UI, builds what agents run in (the Docker box
+This builds the venv (the library versions the tests ran with, ready-made, nothing
+is compiled) and the web UI, builds what agents run in (the Docker box
 image, or the VM image unless `--no-image`), installs, enables and starts
 `cntrl.service` and the published-pages server (`cntrl-pages.service`, port 8090
 or the next free one), and sets up Gitea if chosen. A port it had to pick is
@@ -395,8 +414,11 @@ End with a short report the person can keep:
   built (yes/no), the default profile
 - **On the server itself:** `cntrl` opens the client, `cntrl server doctor`
   checks the install, `cntrl server logs`, `cntrl server upgrade`
-- **Skipped, and how to add it later:** the image, Gitea (`--gitea`), backups,
-  the provider
+- **Private copies**, if the installer's "good to know" lines name any: Node or
+  Python in `<dir>/.private`. Deleting that directory undoes them (Python: delete
+  `.venv` too, then run the installer again)
+- **Skipped, and how to add it later:** the image, Gitea (`--gitea`), backups
+  (Settings > Backup; they need rclone, and it says how to get it), the provider
 - **Still owed by the person:** root steps, BIOS, the Gitea password change,
   rotating a secret that passed through chat, and anything from `doctor` with
   `who: human`
@@ -420,13 +442,16 @@ End with a short report the person can keep:
 |---|---|
 | `conflict: ["port"]` | Something else has a port somebody chose, or that an existing install uses. Pick another: `--port 8780`. |
 | `conflict: ["config-dir"]` or `["unit"]` | Another install owns it. Use `--name <n>` for a separate instance. |
-| npm missing, web UI 404 | It's in the root phase's package list. Once npm exists, re-run the installer. |
+| web UI 404 | It was not built. Run the installer again (without `--no-build`): it needs no npm on the system. |
+| "wrong checksum" | What was downloaded is not the pinned file, usually a proxy or a captive portal in between. It was deleted. Run the installer again on a clean connection; never work around it. |
+| "NOT backed up" in the backup log, or `doctor` says rclone is not installed | Backups have a remote but no rclone. The fix is in the doctor's line and in Settings > Backup; `~/.local/bin/rclone` works too. |
 | `/dev/kvm` exists but isn't openable | The `kvm` group. The root phase adds it; it takes effect at the next login or service start. |
 | no `/dev/kvm` on x86 | Virtualization is off in the BIOS. With Docker, agents run in containers and nothing is owed. Turning it on takes a person at the machine; run the installer again afterwards. |
 | "agents cannot run yet" at the end | The same line says why, usually the root step or a Docker image that was not built. Fix it, run the installer again. |
 | not enough disk | The preflight names the disk and both numbers. Free some, or put the state elsewhere with `--state-dir`. |
 | `cntrl: command not found` | `~/.local/bin` is not on the PATH. The installer's last lines have the one command for this shell. |
-| pacman says it would upgrade installed packages | The person runs `pacman -Syu` themselves, then the root phase again. |
+| pacman gives a 404, or would upgrade installed packages | See Phase 3: `--private-python` when it is Python, else the person runs `pacman -Syu` themselves, then the root phase again. |
+| a library "has no matching distribution" | The venv's Python is not one of 3.11 to 3.14, or the C library is older than glibc 2.28. For the first, run the installer again: it takes a private Python by itself. |
 | exit code 1, service won't start / no health | `journalctl --user -u <unit> -n 50`, then fix what it says and re-run the installer. |
 | `/setup` says it needs the one-time link | `setup --status` prints the link with the token. |
 | Docker "permission denied" | The user isn't in the `docker` group, or is but the session is older than that. Run the installer again: its root command handles both. Joining is the person's call (the docker group amounts to root). |
@@ -454,8 +479,9 @@ and says which; with none it clones to `~/cntrl` (`CNTRL_DIR=...` to choose,
 machine and
 
 1. explains the root step and offers to run it (sudo asks for your password; it
-   installs packages, keeps your services running after logout and, where agents
-   run in Docker, puts you in the `docker` group, which amounts to root here);
+   installs the few packages that are missing, keeps your services running after
+   logout and, where agents run in Docker, puts you in the `docker` group, which
+   amounts to root here). If Python cannot be installed, it offers a private copy;
 2. builds and installs, stepping around ports that are taken;
 3. asks for a user name, a password and a model provider with its key;
 4. ends with the web address, which signs your browser in once, and two commands:

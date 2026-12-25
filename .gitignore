@@ -4,6 +4,8 @@ __pycache__/
 data/
 node_modules/
 frontend/dist/
+# scripts/install.sh: this install's own Node and Python, where the system has none
+/.private/
 .pytest_cache/
 registry.json
 memory/*
