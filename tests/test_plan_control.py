@@ -99,7 +99,7 @@ def test_the_default_concurrency_follows_the_host(monkeypatch):
 
 
 async def test_fifty_items_finish_many_at_once(client, monkeypatch):
-    n, live, most = 50, 0, 0
+    n, live, most, together = 50, 0, 0, asyncio.Event()
     await _put(client, [{"title": f"t{i}", "brief": "b",
                          "depends_on": [f"i{i}"] if i % 5 == 4 else []} for i in range(n)],
                max_concurrent=20)
@@ -108,14 +108,16 @@ async def test_fifty_items_finish_many_at_once(client, monkeypatch):
         nonlocal live, most
         live += 1
         most = max(most, live)
-        await asyncio.sleep(0.05)
+        if live >= 12:                      # nobody leaves before twelve are in at once
+            together.set()
+        await asyncio.wait_for(together.wait(), 10)
         live -= 1
         await _report(cid, "done", "ok")
         return "ok"
 
     p = await _run(client, monkeypatch, {f"i{i + 1}": item for i in range(n)})
     assert p["status"] == "done" and all(it["status"] == "done" for it in p["items"])
-    assert 6 < most <= 20
+    assert 12 <= most <= 20
     text = await plan_mod.status(SLUG)
     assert "Done (50)" in text and len(text) < 6_000
 

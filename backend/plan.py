@@ -1332,6 +1332,8 @@ async def report(slug: str, *, cid: int | None, item_id: str | None,
             if why and not final:
                 return f"not accepted: {why}"
     claimed = (summary or "").strip()
+    if why and res:
+        why = plan_checks.failure(plan_checks.kept(res), plan_checks.KEPT_OUTPUT)
     if why:
         status, summary = "failed", f"reported done, which did not hold: {why}\n{claimed}"
     elif no_changes.strip() and status == "done":
@@ -2175,8 +2177,10 @@ async def _report_from_reply(slug: str, cid: int | None, res) -> None:
                if i.get("conversation_id") == cid), None)
     if it is None or it.get("report"):
         return
-    why, _, _ = await _stand_behind(it, cid, str(block.get("no_changes") or ""))
+    why, _, res = await _stand_behind(it, cid, str(block.get("no_changes") or ""))
     summary = str(block.get("summary") or "")
+    if why and res:
+        why = plan_checks.failure(plan_checks.kept(res), plan_checks.KEPT_OUTPUT)
     if why:
         summary = f"reported done, which did not hold: {why}\n{summary}"
     async with edit(slug) as plan:
@@ -2184,6 +2188,8 @@ async def _report_from_reply(slug: str, cid: int | None, res) -> None:
         if cur is not None and not cur.get("report"):
             cur["report"] = {"status": "failed" if why else "done",
                              "summary": summary.strip()[:SUMMARY_CHARS], "at": _now()}
+            if res:
+                cur["check_result"] = {**plan_checks.kept(res), "at": _now()}
 
 
 # the model provider turning a request away for load, in the words of its error
@@ -2945,7 +2951,8 @@ def _status_text(plan: dict, running: bool, rollup: str | None, why: str,
         lines.append(f"The model provider is not taking requests ({waiting['why']}). "
                      f"Nothing new starts for {_seconds(left)}; no attempt is spent, and there "
                      "is nothing for you to fix.")
-    late = [it["id"] for it in plan_branches.unfiled(plan)] if not running else []
+    late = ([it["id"] for it in plan_branches.unfiled(plan)]
+            if not running and plan["status"] != "paused" else [])
     if late:
         lines.append(f"Finished but in no pull request yet: {', '.join(late[:20])}. plan_fix "
                      "resume files it.")

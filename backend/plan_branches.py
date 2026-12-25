@@ -229,8 +229,9 @@ FILED = ("filed", "conflict")          # merge states with a request behind them
 def _mergeable(plan: dict) -> list[dict]:
     """The done items whose work goes into the plan's current request, in the order they
     finished. What an approved request took in is in the project already."""
+    # a reviewer changes nothing: what its copy gathered while it looked stays out
     return sorted((it for it in plan["items"] if it["status"] == "done"
-                   and (it.get("work") or {}).get("sha")
+                   and (it.get("work") or {}).get("sha") and not it.get("reviews")
                    and it["work"].get("state") not in ("approved", "rejected")),
                   key=lambda i: (i["work"].get("order", 0), i["id"]))
 
@@ -323,8 +324,13 @@ async def _test_merged(plan: dict, key: str, tip: str) -> dict | None:
         command = plan_checks.detect(w.dir)
     if not command:
         return None
-    async with orchestrator.job_workspace(key, top_level=True):
-        return await plan_checks.run(key, command)
+    res = None
+    try:
+        async with orchestrator.job_workspace(key, top_level=True):
+            res = await plan_checks.run(key, command)
+    except Exception as e:  # noqa: BLE001 — no box is no reason to keep the work from the operator
+        res = res or plan_checks.not_run(command, f"{type(e).__name__}: {e}")
+    return res
 
 
 def _pr_text(plan: dict, included: list, done: list, left_out: list, check: dict | None) -> str:

@@ -115,11 +115,15 @@ def _result(command: str, ok: bool | None, *, exit_=None, seconds=0.0, output=""
             "output": output, "why": why}
 
 
+def not_run(command: str, why: str) -> dict:
+    return _result(command, None, why=" ".join(why.split())[:300])
+
+
 def parse(command: str, text: str) -> dict:
     """run_code's own answer as a result. ok None = the command could not run at all."""
     m = _HEAD.match(text or "")
     if not m:
-        return _result(command, None, why=" ".join((text or "no answer").split())[:300])
+        return not_run(command, text or "no answer")
     body = text[text.index("\n") + 1:] if "\n" in text else ""
     secs = float(m[2])
     if m[3]:
@@ -140,7 +144,7 @@ async def run(key: str, command: str, *, timeout: int | None = None) -> dict:
     try:
         blocked = await permissions.gate("run_code", {"command": command})
         if blocked is not None:
-            return _result(command, None, why=blocked.removeprefix("error: ")[:300])
+            return not_run(command, blocked.removeprefix("error: "))
         box = await boxes.for_project(worktrees.project_of(key))
         if not box.is_shared:            # as guest_turn._pinned_rpc: up for the whole call
             c = boxes.controller(box)
@@ -150,17 +154,17 @@ async def run(key: str, command: str, *, timeout: int | None = None) -> dict:
             {"mode": "check", "active_slug": key, "command": command, "timeout": timeout}, box),
             timeout + 60)
     except asyncio.TimeoutError:
-        return _result(command, None, why="the box did not answer in time")
+        return not_run(command, "the box did not answer in time")
     except Exception as e:  # noqa: BLE001 — a box that is gone is not a failed check
-        return _result(command, None, why=f"{type(e).__name__}: {e}"[:300])
+        return not_run(command, f"{type(e).__name__}: {e}")
     finally:
         if ctl is not None:
             ctl.release()
     if not isinstance(ev, dict) or ev.get("type") != "check":
-        return _result(command, None, why="the box runs an older guest package that cannot "
-                                          "run checks; it can after the box restarts")
+        return not_run(command, "the box runs an older guest package that cannot run checks; "
+                                "it can after the box restarts")
     if not ev.get("ok"):
-        return _result(command, None, why=str(ev.get("error") or "the box refused it")[:300])
+        return not_run(command, str(ev.get("error") or "the box refused it"))
     # it goes to a model, the plan file and a pull request: never a secret's value
     return parse(command, secrets.scrub(str(ev.get("output") or "")))
 
@@ -178,8 +182,19 @@ def line(res: dict | None) -> str:
 
 
 def kept(res: dict) -> dict:
-    """What an item or a merge record keeps of a result: the end of the output only."""
-    return {**res, "output": (res.get("output") or "")[-KEPT_OUTPUT:]}
+    """What an item or a merge record keeps of a result: the end of the output only, and
+    none of it when the command read a file made from untrusted content. The agent whose
+    check it is sees that output and is tainted for it (_mark_taint); the plan is read by
+    others, who are not."""
+    out = ("(not shown: the command read files made from untrusted content)"
+           if res.get("tainted") else (res.get("output") or "")[-KEPT_OUTPUT:])
+    return {**res, "output": out}
+
+
+def failure(res: dict, cap: int) -> str:
+    """A failed check in words: what ran, how it ended, what it printed."""
+    return (f"the item's check failed.\n$ {res['command']}\n"
+            f"{res['why'] or 'exit ' + str(res['exit'])}\n{_clip_out(res['output'].strip(), cap)}")
 
 
 # --- the question ----------------------------------------------------------------
@@ -219,8 +234,10 @@ async def question(key: str, it: dict, m: dict, *, cid: int | None = None,
     command = (it.get("check") or "").strip()
     if not command:
         return None, False, None
-    await _mark_taint(key, command)
+    hit = await _mark_taint(key, command)
     res = await run(key, command)
+    if hit:
+        res["tainted"] = True
     if res["ok"]:
         return None, False, res
     if res["ok"] is None:
@@ -230,14 +247,11 @@ async def question(key: str, it: dict, m: dict, *, cid: int | None = None,
         return None, False, {**res, "ok": None,
                              "why": f"the command is not available here (exit {res['exit']})"}
     m["check_exit"] = res["exit"]
-    return (f"the item's check failed.\n$ {command}\n"
-            f"{res['why'] or 'exit ' + str(res['exit'])}\n"
-            f"{_clip_out(res['output'].strip(), AGENT_OUTPUT)}\n"
-            "Fix what it shows and report again. The check runs again by itself then.",
-            False, res)
+    return (f"{failure(res, AGENT_OUTPUT)}\nFix what it shows and report again. The check runs "
+            "again by itself then.", False, res)
 
 
-async def _mark_taint(key: str, command: str) -> None:
+async def _mark_taint(key: str, command: str) -> str | None:
     """The check's output is read by the agent like its own run_code's: a command that
     names a file a tainted turn wrote taints this turn too (the guest says so itself for
     run_code; this run has no turn in the guest)."""
@@ -250,3 +264,4 @@ async def _mark_taint(key: str, command: str) -> None:
     op = budget.active_op_id.get()
     if hit and op:
         broker.mark_tainted(op)
+    return hit

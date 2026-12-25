@@ -15,6 +15,7 @@ import pytest
 from backend import runtime
 from backend import plan as plan_mod
 from backend.auth import hash_password
+from backend.config import settings
 from backend.db import get_db, init_db, open_conversation
 from backend.main import app
 from backend.memory import ensure_memory_seeds
@@ -179,7 +180,7 @@ async def test_a_list_needs_text_and_stays_within_the_plan_size(client):
     await _plan(client, {"i1": "running"})
     orch = await _chat()
     assert "needs the message text" in await _send(orch, ["item:i1", "builder"], "  ")
-    many = [str(900 + n) for n in range(40)]
+    many = [str(900 + n) for n in range(settings.plan_max_items + 1)]
     assert "over the limit" in await _send(orch, many)
     assert await _rows() == []
     # a list the model sent as JSON text, and comma-separated ids, are read as lists
