@@ -96,6 +96,7 @@ class Ticket:
     created: float               # time.monotonic()
     expires: float               # time.monotonic()
     kind: str = KIND
+    scope: str = "cli"           # "agent": the token it buys is an agent's, nothing more
 
     def expired(self, now: float) -> bool:
         return now >= self.expires
@@ -120,7 +121,8 @@ def _sweep(now: float) -> None:
         del _tickets[d]
 
 
-def mint(name: str = "", by: str = "", now: float | None = None) -> tuple[str, Ticket]:
+def mint(name: str = "", by: str = "", now: float | None = None, *,
+         scope: str = "cli") -> tuple[str, Ticket]:
     """A fresh pre-approved ticket. Returns (raw_code, ticket); the raw code is
     returned once, to the authenticated session that asked, and not stored."""
     now = _now(now)
@@ -136,7 +138,7 @@ def mint(name: str = "", by: str = "", now: float | None = None) -> tuple[str, T
         del _tickets[oldest.digest]
     code = _secrets.token_urlsafe(CODE_BYTES)
     t = Ticket(digest=_digest(code), name=(name or "").strip()[:64],
-               by=by, created=now, expires=now + TTL_SECONDS)
+               by=by, created=now, expires=now + TTL_SECONDS, scope=scope)
     _tickets[t.digest] = t
     return code, t
 

@@ -334,18 +334,78 @@ async def require_any_actor(request: Request) -> dict:
 
 
 async def require_actor(request: Request) -> dict:
-    """Operator cookie session OR a `cli`-scoped device token.
+    """Operator cookie session OR a `cli`- or `agent`-scoped device token.
 
-    For the routers a CLI is allowed to reach (chat). A `desk` token — the
+    For the routers a CLI is allowed to reach (chat). An `agent` token is a
+    program's, not a person's: the routes that would answer for a person or touch
+    somebody else's run ask `is_agent_token` / `require_own_run`. A `desk` token — the
     computer-use client — is refused here: its only door is /api/desk/ws, so a
     desk that is compromised or stolen cannot start turns. The sensitive
     control-plane routers keep `require_user` (cookie only) and never see a
     device token of either scope."""
     actor = await require_any_actor(request)
-    if actor.get("is_device") and actor.get("scope") != "cli":
+    if actor.get("is_device") and actor.get("scope") not in CHAT_SCOPES:
         raise HTTPException(status_code=403,
                             detail=f"this token is scoped to {actor.get('scope')}, not chat")
     return actor
+
+
+# --- what an `agent` token may touch ----------------------------------------------
+# Whose run it is stands on the run's own row: POST /api/chat records the token
+# that opened a conversation (conversations.device_id), and everything a run starts
+# names its parent. So "the runs it started and their descendants" needs no table of
+# its own, holds after a restart and for finished runs, and goes with the row when
+# a chat is deleted (conversation ids are reused, a stale list would not notice).
+CHAT_SCOPES = ("cli", "agent")
+
+_OWN_RUN_SQL = """
+WITH RECURSIVE up(id, parent, device, d) AS (
+    SELECT id, parent_conversation_id, device_id, 0 FROM conversations WHERE id = ?
+    UNION ALL
+    SELECT c.id, c.parent_conversation_id, c.device_id, up.d + 1 FROM conversations c
+    JOIN up ON c.id = up.parent WHERE up.d < 32
+)
+SELECT MAX(device IS ?) AS own FROM up
+"""
+
+_OWN_RUNS_SQL = """
+WITH RECURSIVE mine(id) AS (
+    SELECT id FROM conversations WHERE device_id = ?
+    UNION
+    SELECT c.id FROM conversations c JOIN mine m ON c.parent_conversation_id = m.id
+)
+SELECT id FROM mine
+"""
+
+
+def is_agent_token(actor: dict | None) -> bool:
+    return bool(actor) and bool(actor.get("is_device")) and actor.get("scope") == "agent"
+
+
+async def require_own_run(actor: dict, conversation_id: int) -> None:
+    """Refuse an `agent` token a run it did not start. Anybody else passes."""
+    if not is_agent_token(actor):
+        return
+    db = await get_db()
+    try:
+        async with db.execute(_OWN_RUN_SQL, (conversation_id, actor["device_id"])) as cur:
+            own = (await cur.fetchone())["own"]
+    finally:
+        await db.close()
+    if own is None:
+        raise HTTPException(status_code=404, detail="no such conversation")
+    if not own:
+        raise HTTPException(
+            status_code=403,
+            detail=(f"an agent token changes only the runs it started, and {conversation_id} is "
+                    "not one of them: start your own with POST /api/chat, or ask a person to do "
+                    "this (the web chat, or cntrl with their own login)"))
+
+
+async def own_runs(db, device_id: int) -> set[int]:
+    """Every run a token started, and everything beneath them."""
+    async with db.execute(_OWN_RUNS_SQL, (device_id,)) as cur:
+        return {r["id"] for r in await cur.fetchall()}
 
 
 async def _alert(key: str, count: int, peer: str, via: str = "login") -> None:
