@@ -53,6 +53,9 @@ _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 _BAD_CODE = ("invalid or expired login code — generate a new one in "
              "Settings → Add computer")
 
+_AGENT_CODE = ("this code is for a program or an agent: in Settings → Devices use "
+               "Add computer instead, and log in with that code")
+
 # A Host header is a bracketed IPv6 literal or a DNS name / IPv4, plus an
 # optional port. Anything else (spaces, '=', quotes, shell metacharacters) is
 # refused rather than echoed into the login string or a shell script.
@@ -150,6 +153,9 @@ def _alt_addresses(address: str) -> list[str]:
 
 class CodeBody(BaseModel):
     name: str = Field("", max_length=64)
+    # "agent": whatever logs in with this code gets an agent token. "cli" leaves
+    # the scope to the client that logs in (RedeemBody.scope).
+    scope: str = Field("cli", pattern="^(cli|agent)$")
 
 
 @router.post("/login-code")
@@ -157,7 +163,7 @@ async def mint_login_code(body: CodeBody, request: Request, response: Response,
                           user: dict = Depends(require_user)):
     """A pre-approved, single-use login code for `cntrl login`. The raw code is
     in this response and nowhere else on the server."""
-    code, t = pastelogin.mint(body.name, by=user["username"])
+    code, t = pastelogin.mint(body.name, by=user["username"], scope=body.scope)
     address = _address(request)
     response.headers.update(_NO_STORE)
     # the ticket's clock is monotonic; expires_at is wall time for display
@@ -173,7 +179,7 @@ async def mint_login_code(body: CodeBody, request: Request, response: Response,
     line = f"address={address} code={code}" + (f" alt={','.join(alt)}" if alt else "")
     return {"login": line, "address": address,
             "install": f"curl -fsSL {base}/cli/install.sh | sh",
-            "code": code, "name": t.name,
+            "code": code, "name": t.name, "scope": t.scope,
             "expires_at": time.time() + pastelogin.TTL_SECONDS,
             "ttl_seconds": pastelogin.TTL_SECONDS,
             "plain_http": not address.startswith("https://")}
@@ -198,8 +204,11 @@ async def list_devices():
 
 @router.delete("/{token_id:int}")
 async def revoke_device(token_id: int):
+    # the token first: a program that keeps asking must not start one more run
+    # between the stop and the revoke
+    revoked = await devicetokens.revoke(token_id)
     stopped = await _stop_device_turns(token_id)
-    if not await devicetokens.revoke(token_id):
+    if not revoked:
         raise HTTPException(status_code=404, detail="no such device token")
     return {"ok": True, "stopped_turns": stopped}
 
@@ -207,12 +216,16 @@ async def revoke_device(token_id: int):
 async def _stop_device_turns(token_id: int) -> int:
     """require_actor runs once, at request start, and the turn it admitted is
     a detached task — so revoking the credential has to end what it started
-    as well, or a revoked computer's turn keeps calling tools. Cancelling
-    first is harmless if the id turns out not to exist (it started nothing).
-    A desk token started no turns but may hold a live socket: that is dropped
-    too, and the turns driving it are stopped (desk.disconnect)."""
+    as well, or a revoked computer's turn keeps calling tools. Harmless when
+    the id does not exist (it started nothing).
+    An agent token ends with everything it started, the plans that go on by
+    themselves included. A desk token started no turns but may hold a live socket:
+    that is dropped too, and the turns driving it are stopped (desk.disconnect)."""
     from . import chat, desk
-    n = chat.stop_actor_turns(chat.device_actor(token_id))
+    if await devicetokens.scope_of(token_id) == "agent":
+        n = (await chat.stop_token_runs(token_id))["count"]
+    else:
+        n = chat.stop_actor_turns(chat.device_actor(token_id))
     return n + await desk.disconnect(token_id, reason="token revoked")
 
 
@@ -226,8 +239,9 @@ class RedeemBody(BaseModel):
     # what the token will be for: `cntrl` asks for cli (the default), `cntrl-desk`
     # for desk, the browser extension for browser. Letting the client choose is safe because neither widens the
     # other: a desk/browser token reaches nothing but its own socket, and
-    # does nothing until the operator grants it in Settings.
-    scope: str = Field("cli", pattern="^(cli|desk|browser)$")
+    # does nothing until the operator grants it in Settings. `agent` is less than
+    # cli, so a client may ask for it; a code minted for an agent gives nothing else.
+    scope: str = Field("cli", pattern="^(cli|agent|desk|browser)$")
 
 
 MAX_LOGIN_BODY = 4096
@@ -275,10 +289,13 @@ async def redeem_login_code(request: Request, response: Response,
     if t is None:
         _charge_miss(peer)
         raise HTTPException(status_code=401, detail=_BAD_CODE)
+    if t.scope == "agent" and body.scope not in ("cli", "agent"):
+        raise HTTPException(status_code=403, detail=_AGENT_CODE)
+    scope = "agent" if t.scope == "agent" else body.scope
     name = t.name or body.name.strip()[:64] or body.hostname.strip()[:64] or "cli"
     raw, tid = await devicetokens.mint(name, hostname=body.hostname,
                                        platform=body.platform, by=t.by,
-                                       scope=body.scope)
+                                       scope=scope)
     db = None
     try:
         # opening the DB is inside the try too: SQLITE_BUSY here, after the
@@ -290,7 +307,7 @@ async def redeem_login_code(request: Request, response: Response,
                     f"{t.by or '?'} (from {peer})",
             detail={"device_id": tid, "name": name,
                     "hostname": body.hostname[:128], "platform": body.platform[:32],
-                    "scope": body.scope,
+                    "scope": scope,
                     "peer": peer, "minted_by": t.by,
                     # the ticket clock is monotonic; report wall time
                     "minted_at": time.time() - (time.monotonic() - t.created),
@@ -302,7 +319,7 @@ async def redeem_login_code(request: Request, response: Response,
             await db.close()
     response.headers.update(_NO_STORE)
     return {"ok": True, "token": raw, "device_id": tid, "name": name,
-            "scope": body.scope}
+            "scope": scope}
 
 
 @pair_router.get("/whoami")

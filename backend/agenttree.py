@@ -60,6 +60,13 @@ NAMING = True
 _naming_tasks: set[asyncio.Task] = set()
 
 INTERRUPTED_PREFIX = "[Request interrupted"
+# the rollup a node is given when it was cut off (orchestrator.run_node on a
+# cancel, orchestrator.settle_lost_heads at boot): it ended, it did not answer
+CUT_OFF_ROLLUPS = ("stopped", "interrupted by a restart before it finished")
+# the error of a run that left no reason: an agent run that dies tells only the
+# stream it ran on
+NO_ANSWER = "it ended without an answer (it crashed, or the server restarted under it)"
+ERROR_CHARS = 600
 
 
 # --- titles ---------------------------------------------------------------------
@@ -145,19 +152,24 @@ _ITEM = re.compile(r"^\[item (i\d+)\]")
 
 class Plans:
     """Every project's current .plan.json, indexed by the conversations it
-    names: item.conversation_id -> the item, plan.root_id -> the plan."""
+    names: item.conversation_id -> the item, plan.root_id -> the plan, and the
+    conversation of an attempt that did not work -> its history entry."""
 
     def __init__(self) -> None:
         self.all: list[dict] = []
         self.items: dict[int, dict] = {}
         self.heads: dict[int, dict] = {}
+        self.attempts: dict[int, dict] = {}
 
     @classmethod
-    async def load(cls, db) -> "Plans":
+    async def load(cls, db, project: str | None = None) -> "Plans":
+        """`project`: only that project's plan (reading one run needs no more)."""
         from . import plan as plan_mod
         out = cls()
-        async with db.execute("SELECT slug FROM projects") as cur:
-            slugs = [r["slug"] for r in await cur.fetchall()]
+        slugs = [project]
+        if project is None:
+            async with db.execute("SELECT slug FROM projects") as cur:
+                slugs = [r["slug"] for r in await cur.fetchall()]
         for slug in slugs:
             try:
                 p = plan_mod.load(slug)
@@ -171,6 +183,9 @@ class Plans:
             for it in p["items"]:
                 if it.get("conversation_id"):
                     out.items[int(it["conversation_id"])] = it
+                for h in it.get("history") or ():
+                    if h.get("conversation_id") and h.get("outcome") != "accepted":
+                        out.attempts[int(h["conversation_id"])] = h
         return out
 
 
@@ -191,6 +206,35 @@ def _plan_needs(plans: Plans, add) -> None:
 
 # --- needs ----------------------------------------------------------------------
 
+def ask_line(a: dict, cid: int) -> str:
+    """What a parked ask waits for, as run `cid` tells it: its own, or that of an
+    agent beneath it (operator_ask.open_asks's shape)."""
+    what = "permission" if a["kind"] == "permission" else "answer"
+    who = "" if a["conversation_id"] == cid else f" (run {a['conversation_id']} asks)"
+    return _cut(f"waiting on your {what}{who}: {a['questions'][0]['question']}", 140)
+
+
+def _local_line(p) -> str | None:
+    """The same for a /local call the client is asking the operator about."""
+    from . import localexec
+    if p.fut.done() or p.event.get("name") not in localexec.ASKING_TOOLS:
+        return None
+    args = p.event.get("args") or {}
+    what = args.get("command") or args.get("path") or ""
+    return _cut(f"waiting on your answer: {p.event['name']}"
+                + (f" {' '.join(str(what).split())}" if what else ""), 140)
+
+
+def parked_on(cid: int) -> str | None:
+    """What a running run is stuck on until somebody answers: an ask of its own
+    or of an agent beneath it. An approval it only filed does not hold it up."""
+    from . import localexec, operator_ask
+    for ev in operator_ask.pending_events(cid):
+        return ask_line({"kind": "question", **ev}, cid)
+    return next((line for (c, _), p in list(localexec._pending.items())
+                 if c == cid and (line := _local_line(p))), None)
+
+
 async def collect_needs(db, plans: Plans) -> dict[int, str]:
     """conversation id -> the one line saying why the operator is needed.
     Several reasons on one node read as the most pressing plus "(+N more)"."""
@@ -205,18 +249,13 @@ async def collect_needs(db, plans: Plans) -> dict[int, str]:
     # turn is parked on it)
     from . import localexec
     for (cid, _), p in list(localexec._pending.items()):
-        if p.fut.done() or p.event.get("name") not in localexec.ASKING_TOOLS:
-            continue
-        args = p.event.get("args") or {}
-        what = args.get("command") or args.get("path") or ""
-        add(cid, 0, f"waiting on your answer: {p.event['name']}"
-                    + (f" {' '.join(str(what).split())}" if what else ""))
+        if line := _local_line(p):
+            add(cid, 0, line)
 
     # ask_user / a permission ask (operator_ask.py): parked on the operator
     from . import operator_ask
-    for a in operator_ask.pending_list():
-        add(a["conversation_id"], 0, ("waiting on your answer: " if a["kind"] != "permission"
-                                      else "waiting on your permission: ") + a["question"])
+    for a in operator_ask.open_asks():
+        add(a["conversation_id"], 0, ask_line(a, a["conversation_id"]))
 
     _plan_needs(plans, add)
 
@@ -259,6 +298,10 @@ async def collect_needs(db, plans: Plans) -> dict[int, str]:
 
 
 # --- per-node reading -----------------------------------------------------------
+
+def node_kind(r: dict) -> str:
+    return "orchestrator" if r.get("mode") == "orchestrate" else r["kind"]
+
 
 def role_of(r: dict, plans: Plans) -> str:
     summary = r.get("summary") or ""
@@ -307,7 +350,12 @@ def title_of(r: dict, plans: Plans) -> str:
     return _fallback(r.get("summary"))
 
 
-def _ended_status(r: dict, plans: Plans) -> str:
+def was_interrupted(r: dict) -> bool:
+    return r.get("last_role") == "assistant" and \
+        (r.get("last_head") or "").startswith(INTERRUPTED_PREFIX)
+
+
+def ended_status(r: dict, plans: Plans) -> str:
     """How a node that is not running ended. A chat turn that died leaves an
     assistant row saying so (chat._persist_failure); an agent run leaves nothing,
     so a transcript that ends on the task's message is a run that died too."""
@@ -317,17 +365,59 @@ def _ended_status(r: dict, plans: Plans) -> str:
     it = plans.items.get(r["id"])
     if it is not None and it["status"] in ("done", "skipped"):
         return "done"
+    if was_interrupted(r):
+        return "stopped"
+    if it is not None and it["status"] in ("failed", "blocked"):
+        return "failed" if it["status"] == "failed" else "needs_you"
+    if r["id"] in plans.attempts:
+        return "failed"          # an attempt the plan retried, or will
+    if it is not None and it["status"] == "todo" and r.get("last_role") != "assistant":
+        return "stopped"         # no outcome recorded: it stopped with its plan
     rollup = r.get("rollup")
     if rollup is not None:
+        if rollup in CUT_OFF_ROLLUPS:
+            return "stopped"
         return "failed" if rollup.startswith("error:") else "done"
     if r["kind"] == "head":
         return "stopped"         # no rollup and no budget: the job was lost
     if r.get("last_role") == "assistant":
-        head = r.get("last_head") or ""
-        if compaction.is_failed_turn(head):
-            return "failed"
-        return "stopped" if head.startswith(INTERRUPTED_PREFIX) else "done"
+        return "failed" if compaction.is_failed_turn(r.get("last_head")) else "done"
+    if r["kind"] == "chat" and not r.get("last_role"):
+        return "stopped"         # opened and left (a voice room nobody spoke in)
     return "failed"
+
+
+def error_of(r: dict, plans: Plans) -> str:
+    """Why a failed node failed, on one line."""
+    head = (r.get("last_head") or "").strip()
+    text = ""
+    if r.get("last_role") == "assistant" and compaction.is_failed_turn(head):
+        for prefix in compaction.FAILED_TURN_PREFIXES:
+            head = head.removeprefix(prefix)
+        text = head.strip().removesuffix(")")
+    else:
+        text = ((plans.items.get(r["id"]) or {}).get("last_error")
+                or (plans.attempts.get(r["id"]) or {}).get("error")
+                or (r.get("rollup") or "").removeprefix("error:"))
+    return _cut(" ".join(text.split()), ERROR_CHARS) or NO_ANSWER
+
+
+# --- the run object ---------------------------------------------------------------
+
+def run_object(r: dict, plans: Plans, *, status: str, needs: str | None,
+               answer: str | None, cost_usd: float) -> dict:
+    """One run as the headless CLI reads it (docs/simple-contract.md). Every key
+    is always there; `final` is set only on a done run and `error` only on a
+    failed one."""
+    return {"id": r["id"], "parent_id": r["parent_id"], "kind": node_kind(r),
+            "status": status, "title": title_of(r, plans), "agent": r["agent_slug"],
+            "project": r["project"], "model": r["model"] or r["ran_on"],
+            "started_at": r["started_at"],
+            "ended_at": r["last_at"] or r["started_at"]
+            if status in ("done", "failed", "stopped") else None,
+            "final": answer if status == "done" else None,
+            "error": error_of(r, plans) if status == "failed" else None,
+            "needs": needs, "cost_usd": cost_usd}
 
 
 def _branch_fields(r: dict, plans: Plans) -> None:
@@ -366,7 +456,7 @@ def decorate(rows: list[dict], live: set[int], needs: dict[int, str],
         running = r["id"] in live
         r["needs"] = needs.get(r["id"])
         r["status"] = ("needs_you" if r["needs"] else "running" if running
-                       else _ended_status(r, plans))
+                       else ended_status(r, plans))
         r["ended_at"] = None if running else max(
             [e for e in (r.get("last_at"), r.get("started_at")) if e] + ends, default=None)
         return r["ended_at"]
