@@ -1675,8 +1675,10 @@ async def test_tui_finished_by_time_is_newest_first_and_footer_without_model(cfg
             {"id": 2, "project": "b", "started_at": ago(1)},
             {"id": 3, "project": "a", "started_at": ago(2)}])
         scr.mode, scr.group_by = "finished", "time"
-        [(bucket, roots)] = scr._sections()
-        assert bucket == "Today" and [r["id"] for r in roots] == [2, 3, 1]
+        # just after midnight the older ones are yesterday's
+        days = scr._sections()
+        assert days[0][0] in ("Today", "Yesterday")
+        assert [r["id"] for _, roots in days for r in roots] == [2, 3, 1]
 
 
 async def test_tui_local_chat_shows_local_during_its_first_turn(cfg, tmp_path, monkeypatch):

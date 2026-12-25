@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from backend import agentmsg, agents_run, agentslots, autonomy, bus, subagents
+from backend import agentmsg, agentresults, agents_run, agentslots, autonomy, bus, subagents
 from backend.agent import budget as budget_mod
 from backend.config import settings
 from backend.db import get_db, init_db, open_conversation
@@ -621,6 +621,17 @@ async def test_an_incognito_chat_waits(tmp_env, chat, monkeypatch):
 async def test_after_a_restart_lost_runs_are_failed_and_the_chat_is_told(chat, monkeypatch):
     from backend import orchestrator
     guest, ids = await _tree(chat, monkeypatch)
+
+    async def said() -> bool:       # the leads speak once their children are started
+        db = await get_db()
+        try:
+            return all(await agentresults.last_words(db, i) for i in ids)
+        finally:
+            await db.close()
+    for _ in range(250):
+        if await said():
+            break
+        await asyncio.sleep(0.02)
     chat.end()
     # what the new process finds: the rows as they are, and nothing running
     await orchestrator.settle_lost_heads()
