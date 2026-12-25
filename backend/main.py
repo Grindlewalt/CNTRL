@@ -19,6 +19,7 @@ from . import procview_api   # WP4
 from . import pages_api
 from . import orchestrator   # settle_lost_heads at boot
 from . import subagents      # settle_lost at boot
+from . import plan   # mark_interrupted at boot
 from . import storage_watch   # captured-context storage check
 from .agent.tools.registry import compile_registry
 from .auth import require_user
@@ -100,6 +101,7 @@ async def lifespan(app: FastAPI):
     await schedules.ensure_default_schedules()
     await orchestrator.settle_lost_heads()      # heads a restart cut off
     await subagents.settle_lost()               # ...and agents, with why; before the reap
+    await plan.mark_interrupted()               # plans it cut off: they wait for the operator
     try:
         from . import worktrees
         await worktrees.reap()                  # nov2: copies of jobs that are over

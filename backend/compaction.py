@@ -19,7 +19,7 @@ import aiosqlite
 
 from . import providers, turnrecord
 from .agent.adapters import DEFAULT_MAX_OUTPUT
-from .agent.model import model
+from .agent.model import model, replays_reasoning
 from .config import settings
 from .memory import estimate_tokens
 
@@ -118,8 +118,9 @@ def eviction_chars(model_name: str | None, base_url: str | None = None) -> int:
 
 
 def _tokens(m: dict) -> int:
-    """A row's size in the history, with the record that rides ahead of it."""
-    return estimate_tokens(m.get("content") or "") + sum(
+    """A row's size in the history, with the record that rides ahead of it and the
+    reasoning that goes back with it."""
+    return estimate_tokens(m.get("content") or "") + estimate_tokens(m.get("reasoning") or "") + sum(
         estimate_tokens(t.get("content") or "") + sum(
             estimate_tokens(c["function"]["arguments"]) for c in t.get("tool_calls") or ())
         for t in m.get("record") or ())
@@ -231,10 +232,11 @@ async def compact(db: aiosqlite.Connection, conversation_id: int,
     return summary
 
 
-async def load_history(db: aiosqlite.Connection,
-                       conversation_id: int) -> tuple[str | None, list[dict]]:
+async def load_history(db: aiosqlite.Connection, conversation_id: int,
+                       reasoning: bool = False) -> tuple[str | None, list[dict]]:
     """(summary, rows-after-checkpoint) for a conversation. Rows are oldest
-    first, each {id, role, content}. The 500-row DESC window is a sanity
+    first, each {id, role, content}, + `reasoning` where there is some and the
+    turn's provider wants it (model.replays_reasoning). The 500-row DESC window is a sanity
     backstop, not the compaction mechanism."""
     async with db.execute(
         "SELECT compact_summary, compact_upto FROM conversations WHERE id = ?",
@@ -243,10 +245,12 @@ async def load_history(db: aiosqlite.Connection,
     summary = conv["compact_summary"] if conv else None
     upto = (conv["compact_upto"] if conv else None) or 0
     async with db.execute(
-        "SELECT id, role, content FROM messages WHERE conversation_id = ? "
+        "SELECT id, role, content, deepseek_reasoning FROM messages WHERE conversation_id = ? "
         "AND id > ? ORDER BY id DESC LIMIT 500", (conversation_id, upto)) as cur:
         rows = await cur.fetchall()
-    return summary, [{"id": r["id"], "role": r["role"], "content": r["content"]}
+    return summary, [{"id": r["id"], "role": r["role"], "content": r["content"],
+                      **({"reasoning": r["deepseek_reasoning"]}
+                         if reasoning and r["deepseek_reasoning"] is not None else {})}
                      for r in reversed(rows)]
 
 
@@ -273,9 +277,10 @@ async def assemble(db: aiosqlite.Connection, conversation_id: int,
     """
     window = effective_window(window, model_name, base_url)
     room = _history_room(system_prompt, window)
+    reasoning = replays_reasoning(model_name, base_url)
 
     async def load() -> tuple[str | None, list[dict]]:
-        summary, rows = await load_history(db, conversation_id)
+        summary, rows = await load_history(db, conversation_id, reasoning)
         if turn_trace and not tool_trace:
             await _add_records(db, conversation_id, rows, turn_trace)
         return summary, rows
@@ -307,6 +312,16 @@ def _fit(history: list[dict], room: int) -> list[dict]:
     The newest message may take half; the longest of the others give way."""
     sizes = [len(m.get("content") or "") for m in history]
     room = room * 4 - 2 * len(history)          # chars, less estimate_tokens' rounding
+    # what was thought goes before what was said, the oldest first and never a part of it:
+    # DeepSeek wants it whole
+    thoughts = [len((m.get("provider_blocks") or {}).get("reasoning_content") or "")
+                for m in history]
+    for i, m in enumerate(history):
+        if sum(sizes) + sum(thoughts) <= room:
+            break
+        if thoughts[i]:
+            history[i] = {k: v for k, v in m.items() if k != "provider_blocks"}
+            thoughts[i] = 0
     if not history or sum(sizes) <= room:
         return history
     rest = turnrecord.level(sizes[:-1], room - min(sizes[-1], room // 2))
@@ -316,6 +331,13 @@ def _fit(history: list[dict], room: int) -> list[dict]:
             if n > cap else m for m, n, cap in zip(history, sizes, caps)]
 
 
+def _message(r: dict) -> dict:
+    """A row as the message it was, with its reasoning in the form the loop keeps it."""
+    return {"role": r["role"], "content": r["content"],
+            **({"provider_blocks": {"kind": "deepseek", "reasoning_content": r["reasoning"]}}
+               if r.get("reasoning") is not None else {})}
+
+
 def _plain(rows: list[dict]) -> list[dict]:
     """The rows as messages, each turn's record ahead of its answer."""
     out: list[dict] = []
@@ -323,7 +345,7 @@ def _plain(rows: list[dict]) -> list[dict]:
         out += r.get("record") or ()
         # a stopped turn's marker is not something it said: the record has it
         if not (r.get("record") and _is_empty_interrupt(r["role"], r["content"])):
-            out.append({"role": r["role"], "content": r["content"]})
+            out.append(_message(r))
     return out
 
 

@@ -288,6 +288,31 @@ async def test_a_wrong_result_gets_one_repair_in_the_same_child(chat, monkeypatc
     assert len(guest.turns) == 4 and {t.cid for t in guest.turns} == {good, bad}
 
 
+async def test_reasoning_is_kept_with_the_answer_and_shown_to_nobody(chat, monkeypatch):
+    """A provider that wants it back (DeepSeek) gets it: with the message in the
+    transcript, and in the repair turn, which is the same conversation."""
+    async def count(g):
+        if len(g.history) == 1:
+            told.append(bus.subscribe(vm_turn.node_chan(g.cid)))
+            return "no block", "thinking once"
+        assert g.history[1]["provider_blocks"] == {"kind": "deepseek",
+                                                   "reasoning_content": "thinking once"}
+        return '```json\n{"summary": "s", "result": {"n": 3}}\n```', "thinking twice"
+    told = []
+    Guest(monkeypatch, lambda g: count)
+    out = await chat.agents("batch", tasks=[{"task": "a", "result": {"n": "integer"}}], wait=True)
+    (r,) = results(out).values()
+    assert r["status"] == "done" and "thinking" not in out
+    rows = await _rows("SELECT deepseek_reasoning AS r FROM messages WHERE conversation_id = ? "
+                       "ORDER BY id", r["id"])
+    assert [m["r"] for m in rows] == [None, "thinking once", None, "thinking twice"]
+    assert "thinking" not in await chat.agents("read", id=r["id"])
+    seen = []
+    while not told[0].empty():
+        seen.append(told[0].get_nowait())
+    assert seen and not any("thinking" in json.dumps(e) for e in seen)
+
+
 async def test_read_gives_the_whole_report_in_slices(chat, monkeypatch):
     report = "".join(f"line {i:05d}\n" for i in range(2000))
 

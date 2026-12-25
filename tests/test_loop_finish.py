@@ -449,46 +449,13 @@ async def test_waiting_does_not_count_as_generation_time(monkeypatch):
     assert next(e for e in events if e["type"] == "usage")["ms"] <= 3_000
 
 
-# --- DeepSeek's reasoning goes back within the turn ---------------------------------
+# --- the note under a delegated result ----------------------------------------------------------
 
-def _reply(reasoning, content="", call=None):
-    delta = {"reasoning_content": reasoning, "content": content}
-    if call:
-        delta["tool_calls"] = [{"index": 0, "id": "c1", "function": {
-            "name": call, "arguments": "{}"}}]
-    return ("data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": "stop"}]})
-            + "\n\ndata: [DONE]\n\n").encode()
-
-
-@pytest.mark.parametrize("model_name,back", [("deepseek/deepseek-flash", True),
-                                             ("groq/llama-x", False)])
-async def test_reasoning_is_sent_back_to_deepseek_only_and_never_across_turns(
-        tmp_env, monkeypatch, model_name, back):
-    import httpx
-
-    from backend import providers
-    from backend.agent import adapters
-    from backend.agent.model import ModelGateway
-    from backend.db import init_db
-    await init_db()
-    providers.set_key("groq", "gsk-test-0123456789")
-    sent = []
-    bodies = [_reply("I need the file", call="probe"), _reply("still thinking", " "),
-              _reply("now I know", "answer"), _reply("", "next answer")]
-
-    def handler(request):
-        sent.append(json.loads(request.content)["messages"])
-        return httpx.Response(200, content=bodies[len(sent) - 1])
-    monkeypatch.setattr(adapters, "HTTP_TRANSPORT", httpx.MockTransport(handler))
-    gw = ModelGateway(api_key="k")
-    events = await run(monkeypatch, gw, answers("the file"), [tool("probe")],
-                       model_name=model_name)
-    assert events[-1]["content"] == "answer"
-    call = next(m for m in sent[1] if m.get("tool_calls"))
-    assert call.get("reasoning_content") == ("I need the file" if back else None)
-    assert not any("provider_blocks" in m for ms in sent for m in ms)
-    history = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "answer"},
-               {"role": "user", "content": "and now?"}]
-    await run(monkeypatch, gw, answers("ok"), [tool("probe")], history=history,
-              model_name=model_name)
-    assert not any("reasoning_content" in m for m in sent[-1])
+async def test_a_delegated_result_is_built_on_and_spot_checked(monkeypatch):
+    m = Model([("research", {"q": "x"})], "done")
+    await run(monkeypatch, m, answers("X is 42."), [tool("research", "q")])
+    assert m.last(1, "tool") == (
+        "X is 42.\n\n[system note: this is a delegated result. Build on it rather than redoing "
+        "it: don't re-fetch its sources one by one. Before you rely on it, check the one or two "
+        "claims that matter most (run the test, open the changed file, follow a cited source). If "
+        "it is partial or leaves a gap, name the gap and delegate that, or say what is missing.]")

@@ -35,6 +35,14 @@ message for `plan_stall_seconds`) is nudged by message, then re-spawned once;
 an item whose dependency failed is blocked, not attempted. One Budget covers
 the whole run, and the run is a detached task: it survives the client that
 started it going away, and `stop_run` cancels it.
+
+"Done" is a claim until something stands behind it (plan_checks.py): an item may
+carry a check command that runs in its copy, an attempt that changed and ran
+nothing is asked, and a reviewer item can send others back. What is wrong goes
+back to the same agent as plan_report's answer. A refusal for load by the model
+provider (429) costs an item nothing: the run waits and goes on, narrower. A
+restart of the server ends a run without anyone deciding so: the plan is then failed,
+says why (`interrupted`), and waits for one step from the operator (mark_interrupted).
 """
 import asyncio
 import contextlib
@@ -45,7 +53,8 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from . import bus, capabilities, orchestrator, plan_branches, runtime, worktrees, writes
+from . import (bus, capabilities, orchestrator, plan_branches, plan_checks, runtime, worktrees,
+               writes)
 from .agent import budget as budget_mod
 from .agent.budget import BudgetExceeded
 from .agent.model import complete_text
@@ -69,12 +78,8 @@ MAX_WARNINGS = 8          # plan warnings shown in one result
 DEP_BLOCK = "dependency "                # last_error prefix of a runner-made block
 REPORT_STATUSES = ("done", "failed", "blocked")
 
-# the funnel's caps are the plan's caps: no more items than nodes, no more
-# concurrent items than fan-out, no more spawns per run than nodes
-MAX_ITEMS = orchestrator.MAX_NODES
-MAX_CONCURRENT_CAP = orchestrator.MAX_FANOUT
-MAX_SPAWNS = orchestrator.MAX_NODES
-MAX_ATTEMPTS_CAP = 5
+PLAN_STATUSES = ("draft", "running", "done", "failed", "stopped", "paused")
+MAX_ATTEMPTS_CAP = 5      # how many items, agents at once and agents per run: settings.plan_*
 PLANNER_DUMP_CHARS = 40_000
 PLANNER_FILE_CHARS = 12_000
 SUMMARY_CHARS = 2_000
@@ -86,6 +91,7 @@ RETRY_BRIEF_CHARS = 3_000   # most a retry's "where the last attempt stopped" se
 HANDOFF_NOTE_CHARS = 1_200  # of that, the previous attempt's own handoff note
 TRAIL_CALLS = 20          # last tool calls kept per attempt for the next one
 TRAIL_PATHS = 30          # files read / written kept per attempt (paths only)
+REVIEW_CHUNK = 8          # items one added reviewer looks at (orchestrate review=true)
 FREE_NOTE = " (the first time, so no attempt is spent: it continues from there)"
 HANDOFF_FILE = "reports/notes/{id}.md"   # what an item writes when its rounds run low
 # what a "blocked" report was blocked on: the operator (a credential, a decision)
@@ -101,7 +107,10 @@ _starting: set[str] = set()                  # slugs inside start_run, before _r
 # down (2026-09-27: a relaunch mid-teardown ran zero items)
 _driving: set[str] = set()
 _drive_began: set[str] = set()
-_live_items: dict[int, dict] = {}            # conversation id -> {project, item_id, title}
+# conversation id -> {project, item_id, title, and for the runner's own items: m (the
+# attempt's live record, see _run_item) and key (the copy it works in)}
+_live_items: dict[int, dict] = {}
+_waits: dict[str, dict] = {}                 # slug -> {until, why}: nothing new starts till then
 # (project, item id) -> its port block number. Handed out round-robin and kept for
 # the process's life, so a retry reuses its block and a server an item left
 # running is not handed to the next item (PLANS-09)
@@ -113,6 +122,14 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def default_concurrency() -> int:
+    """How many items a new plan runs at once when nothing says otherwise: as many as
+    this server lets agents work at once (agentslots.limit, sized from the host)."""
+    from . import agentslots
+    return min(settings.plan_max_concurrent if settings.plan_max_concurrent > 0
+               else agentslots.limit(), settings.plan_concurrent_cap)
+
+
 # --- the file ----------------------------------------------------------------
 
 def empty_plan(*, title: str = "", dump: str = "") -> dict:
@@ -120,14 +137,20 @@ def empty_plan(*, title: str = "", dump: str = "") -> dict:
             "created_at": _now(), "updated_at": _now(), "status": "draft",
             "job_id": None, "root_id": None, "next_id": 1,
             "attempts_max": settings.plan_attempts_max,
-            "max_concurrent": settings.plan_max_concurrent,
+            "max_concurrent": default_concurrency(),
             "max_iterations": 0, "items": [], "isolation": "shared",
+            # what tests the merged branch before the pull request: None = the
+            # project's own test command (plan_checks.detect), "" = nothing
+            "check": None,
+            # why, when a restart of the server cut the last run off (mark_interrupted)
+            "interrupted": None,
             "tokens_used": 0, "pause_at": settings.plan_pause_tokens, "paused_reason": None}
 
 
 def new_item(plan: dict, *, title: str, brief: str = "", depends_on=(),
              assignee: str | None = None, id_: str | None = None,
-             model: str | None = None, soft_deps=()) -> dict:
+             model: str | None = None, soft_deps=(), check: str | None = None,
+             files=(), reviews=()) -> dict:
     """A fresh item. Without `id_` it takes the plan's next counter; with one
     (a file being re-read, a PUT naming its items) the counter is untouched —
     normalise() keeps the counter above every explicit numeric id.
@@ -137,7 +160,11 @@ def new_item(plan: dict, *, title: str, brief: str = "", depends_on=(),
     assignee's own model or the default.
 
     `soft_deps` is the part of `depends_on` the item only FOLLOWS: it runs once
-    those items have settled however they ended (see ready())."""
+    those items have settled however they ended (see ready()).
+
+    `check` is a shell command that must exit 0 in the item's copy before its "done"
+    counts; `files` what it is expected to change (only a warning is made of it, see
+    lint); `reviews` makes it a reviewer of those items: it may send them back."""
     if id_ is None:
         n = int(plan.get("next_id") or 1)
         plan["next_id"] = n + 1
@@ -150,7 +177,10 @@ def new_item(plan: dict, *, title: str, brief: str = "", depends_on=(),
             "attempts": 0, "stalls": 0, "last_error": None, "result_summary": None,
             "conversation_id": None, "notes": [], "report": None,
             "history": [], "guidance": [], "fixes": 0,
-            "continues": 0, "blocked_on": None, "trail": None}
+            "continues": 0, "blocked_on": None, "trail": None,
+            "check": (check or "").strip() or None, "check_result": None,
+            "files": [str(f).strip() for f in files or () if str(f).strip()],
+            "reviews": [str(r) for r in reviews or ()], "reworks": 0}
 
 
 def normalise(plan: dict) -> dict:
@@ -161,13 +191,15 @@ def normalise(plan: dict) -> dict:
         plan.setdefault(k, v)
     plan["attempts_max"] = max(1, min(int(plan.get("attempts_max") or 1), MAX_ATTEMPTS_CAP))
     plan["max_concurrent"] = max(1, min(int(plan.get("max_concurrent") or 1),
-                                        MAX_CONCURRENT_CAP))
+                                        settings.plan_concurrent_cap))
     plan["max_iterations"] = max(0, int(plan.get("max_iterations") or 0))
     plan["tokens_used"] = max(0, int(plan.get("tokens_used") or 0))
     plan["pause_at"] = max(1, int(plan.get("pause_at") or settings.plan_pause_tokens))
-    if plan.get("status") not in ("draft", "running", "done", "failed", "stopped", "paused"):
+    plan["check"] = str(plan["check"]).strip() if plan.get("check") is not None else None
+    if plan.get("status") not in PLAN_STATUSES:
         plan["status"] = "draft"
-    raws = [r for r in list(plan.get("items") or [])[:MAX_ITEMS] if isinstance(r, dict)]
+    # never cut to a maximum here: what is in the file has been accepted (check_size)
+    raws = [r for r in list(plan.get("items") or []) if isinstance(r, dict)]
     # ids like i7 must never be reissued: the counter sits above every explicit one
     explicit = [str(r.get("id") or "").strip() for r in raws]
     nums = [int(i[1:]) for i in explicit if re.fullmatch(r"i\d+", i)]
@@ -180,7 +212,8 @@ def normalise(plan: dict) -> dict:
                       soft_deps=[str(d) for d in (raw.get("soft_deps") or [])],
                       assignee=raw.get("assignee"),
                       id_=rid if rid and rid not in seen else None,
-                      model=raw.get("model"))
+                      model=raw.get("model"), check=raw.get("check"),
+                      files=_strings(raw.get("files")), reviews=_strings(raw.get("reviews")))
         seen.add(it["id"])
         it["status"] = raw.get("status") if raw.get("status") in STATUSES else "todo"
         it["attempts"] = max(0, int(raw.get("attempts") or 0))
@@ -198,6 +231,9 @@ def normalise(plan: dict) -> dict:
         it["continues"] = max(0, int(raw.get("continues") or 0))
         it["blocked_on"] = raw.get("blocked_on") if raw.get("blocked_on") in BLOCKED_ON else None
         it["trail"] = raw.get("trail") if isinstance(raw.get("trail"), dict) else None
+        it["reworks"] = max(0, int(raw.get("reworks") or 0))
+        if isinstance(raw.get("check_result"), dict):
+            it["check_result"] = raw["check_result"]
         items.append(it)
     ids = {i["id"] for i in items}
     for it in items:
@@ -206,9 +242,24 @@ def normalise(plan: dict) -> dict:
     _break_cycles(items)
     for it in items:                  # a soft mark only means something on a live edge
         it["soft_deps"] = [d for d in dict.fromkeys(it["soft_deps"]) if d in it["depends_on"]]
+        it["reviews"] = [r for r in dict.fromkeys(it["reviews"]) if r in ids and r != it["id"]]
     plan["items"] = items
     release_blocked(plan)
     return plan
+
+
+def _strings(v) -> list[str]:
+    """A list of strings out of what a model or a request sent (a lone string counts)."""
+    if isinstance(v, str):
+        v = [v]
+    return [str(x) for x in v if x not in (None, "")] if isinstance(v, (list, tuple)) else []
+
+
+def check_size(n: int) -> None:
+    """Refuse a plan that is too big out loud; items are never dropped quietly."""
+    if n > settings.plan_max_items:
+        raise ValueError(f"a plan holds at most {settings.plan_max_items} items, this one "
+                         f"has {n}: make them larger, or run it in parts")
 
 
 def _break_cycles(items: list[dict]) -> None:
@@ -283,7 +334,9 @@ def public(plan: dict | None, slug: str | None = None) -> dict | None:
     # next attempt, not something every poll of the plan should carry
     items = [{k: v for k, v in it.items() if k != "trail"} for it in plan.get("items") or []]
     return {**plan, "items": items, "running": is_running(slug) if slug else False,
-            "warnings": lint(plan, open_only=True)}
+            "warnings": lint(plan, open_only=True),
+            # done items no pull request holds yet: a run files them (start_run)
+            "unfiled": [it["id"] for it in plan_branches.unfiled(plan)]}
 
 
 # --- dependency resolution (pure) --------------------------------------------
@@ -388,15 +441,17 @@ def lint(plan: dict, *, open_only: bool = False, only=None) -> list[str]:
     integrates other items' work, blocks as soon as ONE of them fails or never
     runs, and everything behind it with it: 8 of a 22-item plan never ran that
     way (one verify item, 18 hard dependencies). Soft dependencies let it run with
-    whatever settled. `open_only` keeps to items that have not run yet (todo, or
-    blocked only by a dependency), the ones a fix can still help; `only` keeps
+    whatever settled. The other warning is two items that can run at the same time
+    and change the same file. `open_only` keeps to items that have not run yet (todo,
+    or blocked only by a dependency), the ones a fix can still help; `only` keeps
     to those item ids."""
     out = []
+    waiting = {it["id"] for it in plan["items"] if it["status"] == "todo" or (
+        it["status"] == "blocked" and (it.get("last_error") or "").startswith(DEP_BLOCK))}
     for it in plan["items"]:
         if only is not None and it["id"] not in only:
             continue
-        if open_only and not (it["status"] == "todo" or (
-                it["status"] == "blocked" and (it.get("last_error") or "").startswith(DEP_BLOCK))):
+        if open_only and it["id"] not in waiting:
             continue
         hard = hard_deps(it)
         joins = bool(_JOIN_TITLE.search(it["title"]))
@@ -409,6 +464,59 @@ def lint(plan: dict, *, open_only: bool = False, only=None) -> list[str]:
                        "fails or never runs, it and everything behind it is blocked. Make the "
                        "ones it can work without soft (after_soft in the plan, soft_deps in "
                        "plan_fix): it then runs with what finished and reports the gaps.")
+    for path, ids in _shared_files(plan):
+        if (only is not None and not set(ids) & set(only)) or (
+                open_only and not set(ids) & waiting):
+            continue
+        out.append(f"{', '.join(ids[:6])}{', ...' if len(ids) > 6 else ''} can run at the same "
+                   f"time and all change {path}: " + (
+                       "their branches will conflict there at the merge"
+                       if plan.get("isolation") == "branches" else
+                       "the one that writes last wins")
+                   + ". Make one depend on the other, or give the file to one of them.")
+    return out
+
+
+_PATH = re.compile(r"(?<![\w/.-])((?:[\w.@-]+/)*[\w.@-]*\w\.[A-Za-z][A-Za-z0-9]{0,5})(?![\w/])")
+_SENTENCE = re.compile(r"(?<=[.;!?])\s+|\n")
+
+
+def _changes(it: dict) -> set[str]:
+    """The files an item will change, as far as the plan says: its own `files`, else the
+    paths its brief names in a sentence about changing something."""
+    if it.get("files"):
+        return {f.removeprefix("./").rstrip("/") for f in it["files"]}
+    out: set[str] = set()
+    for part in _SENTENCE.split(it.get("brief") or ""):
+        if plan_checks.asks_for_changes({"brief": part}):
+            out |= {p.removeprefix("./") for p in _PATH.findall(part)}
+    return out
+
+
+def _shared_files(plan: dict) -> list[tuple[str, list[str]]]:
+    """(path, item ids) for every file that items with no order between them change."""
+    idx = index(plan)
+    before: dict[str, set[str]] = {}
+
+    def ancestors(iid: str) -> set[str]:
+        if iid not in before:
+            before[iid] = set()                   # a hand-made cycle ends here
+            for d in idx[iid]["depends_on"]:
+                if d in idx:
+                    before[iid] |= {d} | ancestors(d)
+        return before[iid]
+
+    by_path: dict[str, list[str]] = {}
+    for it in plan["items"]:
+        if it["status"] != "skipped" and not it.get("reviews"):
+            for p in _changes(it):
+                by_path.setdefault(p, []).append(it["id"])
+    out = []
+    for path, ids in sorted(by_path.items()):
+        free = [a for a in ids if any(b != a and b not in ancestors(a) and a not in ancestors(b)
+                                      for b in ids)]
+        if free:
+            out.append((path, free))
     return out
 
 
@@ -421,12 +529,23 @@ self-contained enough that an agent who has NOT read the dump can do it from
 the brief alone.
 
 Reply with ONLY a JSON array, no prose, no markdown fence:
-[{"title": "<= 80 chars", "brief": "concrete, self-contained instructions: what to do, where (paths), what done looks like", "depends_on": [<0-based indices of EARLIER items this one cannot start without>], "after_soft": [<0-based indices of EARLIER items this one only follows>], "assignee": "<agent slug from the roster, or null>"}]
+[{"title": "<= 80 chars", "brief": "concrete, self-contained instructions: what to do, where (paths), what done looks like", "depends_on": [<0-based indices of EARLIER items this one cannot start without>], "after_soft": [<0-based indices of EARLIER items this one only follows>], "assignee": "<agent slug from the roster, or null>", "files": ["<path this item creates or changes>"], "check": "<shell command that proves the item, or null>"}]
 
-Rules: 3 to 12 items. Items with no dependency run in PARALLEL, so keep
-independent work independent and put shared groundwork first. Prefer fewer,
-larger items over many tiny ones. Never invent an assignee that is not in the
-roster; null means a general worker.
+Rules: as many items as the work has independent parts, which is 3 to 12 for
+most asks and more only for a really big one. Items with no dependency run in
+PARALLEL, so keep independent work independent and put shared groundwork first.
+Prefer fewer, larger items over many tiny ones. Never invent an assignee that is
+not in the roster; null means a general worker.
+
+Two items that can run at the same time must not change the same file: give the
+file to one of them, or make one depend on the other. "files" lists what an item
+creates or changes, not what it reads.
+
+"check" runs in the item's own copy, from the project's root, when its agent says
+it is done; only exit code 0 counts, and a failure goes back to that agent. Use a
+command that is quick, needs no network and covers THIS item: the project's test
+command, or the part of it for these files. An item cannot be checked by what a
+later item writes. null for work that no command can prove (a text, a decision).
 
 Two kinds of dependency. depends_on is HARD: the item cannot do its work without
 that item's output, and if that item fails or never runs, this one is blocked
@@ -559,23 +678,18 @@ def _assigned_model(raw: dict, allowed: set[str]) -> str | None:
 
 async def plan_from_dump(slug: str, dump: str, files=(), *, title: str = "",
                          models=(), operator: bool = False,
-                         isolation: str = "shared") -> dict:
+                         isolation: str = "shared", check: str | None = None,
+                         concurrency: int = 0, review: bool = False) -> dict:
     """One model call turns the dump into the checklist and persists it as the
     project's plan. Refuses to replace a plan that is running.
 
     `models` is the operator's explicit model assignments (checked_models'
     shape, already validated); without it every item runs on its assignee's
-    model or the default."""
+    model or the default. `check`, `concurrency` and `review`: see _store."""
     dump = (dump or "").strip()
     if not dump:
         raise ValueError("the dump is empty — give the planner something to plan")
-    if is_running(slug):
-        raise RuntimeError("a plan run is in progress — stop it before re-planning")
-    old = load(slug)
-    if old is not None and old.get("status") == "paused" and not operator:
-        raise RuntimeError(f"the plan is paused for the operator's review at "
-                           f"{old['tokens_used']:,} tokens — only the operator can "
-                           "resume or replace it; tell them")
+    _may_replace(slug, operator)
     roster = agents_index() or "(no named agents — leave assignee null)"
     user = (f"Project: {slug}\n\n# Dump\n{dump[:PLANNER_DUMP_CHARS]}\n\n"
             f"{_read_refs(slug, files)}\n\n# Roster\n{roster}")
@@ -588,21 +702,29 @@ async def plan_from_dump(slug: str, dump: str, files=(), *, title: str = "",
         system += PLANNER_MODELS
         user += "\n\n# Model assignments\n" + "\n".join(
             f"- {m['task']}: {m['model']}" for m in models)
+    tests = plan_checks.detect(settings.projects_dir / slug) if check is None else check
+    if tests:
+        user += ("\n\n# The project's test command\n" + tests + "\nUse it, or the part of it "
+                 "for the files an item touches, as the check of every item that changes code.")
     allowed = {m["model"] for m in models or ()}
     text = await complete_text(system, user)
     raws = _parse_items(text)
     if not raws:
         raise ValueError("the planner returned no checklist items")
+    check_size(len(raws))
     known = _known_agents()
     plan = empty_plan(title=title or _title_from(dump), dump=dump)
     plan["isolation"] = "branches" if isolation == "branches" else "shared"
+    plan["check"] = check
     items = []
-    for raw in raws[:MAX_ITEMS]:
+    for raw in raws:
         assignee = str(raw.get("assignee") or "").strip() or None
         items.append(new_item(plan, title=str(raw.get("title") or raw.get("brief"))[:120],
                               brief=str(raw.get("brief") or raw.get("title")),
                               assignee=assignee if assignee in known else None,
-                              model=_assigned_model(raw, allowed)))
+                              model=_assigned_model(raw, allowed),
+                              check=raw.get("check") if isinstance(raw.get("check"), str) else None,
+                              files=_strings(raw.get("files"))))
     # depends_on / after_soft arrive as indices, ids or titles — resolve all three
     by_title = {it["title"].lower(): it["id"] for it in items}
     ids = {i["id"] for i in items}
@@ -629,10 +751,134 @@ async def plan_from_dump(slug: str, dump: str, files=(), *, title: str = "",
         it["depends_on"] = list(dict.fromkeys([*hard, *soft]))
         it["soft_deps"] = list(dict.fromkeys(soft))
     plan["items"] = items
+    return await _store(slug, plan, concurrency=concurrency, review=review)
+
+
+def _may_replace(slug: str, operator: bool) -> None:
+    """Raise when the project's plan must not be replaced by a new one now."""
+    if is_running(slug):
+        raise RuntimeError("a plan run is in progress — stop it before re-planning")
+    old = load(slug)
+    if old is not None and old.get("status") == "paused" and not operator:
+        raise RuntimeError(f"the plan is paused for the operator's review at "
+                           f"{old['tokens_used']:,} tokens — only the operator can "
+                           "resume or replace it; tell them")
+
+
+async def _store(slug: str, plan: dict, *, concurrency: int = 0, review: bool = False) -> dict:
+    """Save a freshly made plan. `concurrency` is how many items may run at once (0 = the
+    host decides); `review` adds a reviewer behind every REVIEW_CHUNK items."""
+    if concurrency:
+        plan["max_concurrent"] = int(concurrency)
+    if review:
+        _add_reviewers(plan)
+    check_size(len(plan["items"]))
     plan = normalise(plan)
     async with _lock(slug):
+        old = load(slug)
+        plan["replaced"] = [f"{it['id']} {it['title']} (branch {it['work'].get('branch')})"
+                            for it in plan_branches.unfiled(old)] if old else []
         await save(slug, plan)
     return plan
+
+
+REVIEW_BRIEF = """Review what the items before you built. For each one: read the files it changed,
+compare them with its brief, and run what proves it. Judge only what is there; do not fix
+anything yourself. An item whose work is wrong, incomplete or untested goes back to its agent:
+report done and name it in plan_report's `rework` with exactly what to change. If all of it
+holds, report done without rework and say what you checked."""
+
+
+def _add_reviewers(plan: dict) -> None:
+    made = [it for it in plan["items"] if not it.get("reviews")]
+    for i in range(0, len(made), REVIEW_CHUNK):
+        ids = [it["id"] for it in made[i:i + REVIEW_CHUNK]]
+        span = ids[0] if len(ids) == 1 else f"{ids[0]} to {ids[-1]}"
+        plan["items"].append(new_item(plan, title=f"Review {span}", brief=REVIEW_BRIEF,
+                                      depends_on=ids, soft_deps=ids, reviews=ids))
+
+
+ITEM_KEYS = {"id", "title", "brief", "depends_on", "soft_deps", "assignee", "model", "check",
+             "files", "reviews"}
+
+
+async def plan_from_items(slug: str, raws, *, title: str = "", dump: str = "",
+                          isolation: str = "shared", check: str | None = None,
+                          concurrency: int = 0, review: bool = False,
+                          operator: bool = False) -> dict:
+    """A plan from an orchestrator's own list: no planner call. The planner's slips are
+    smoothed over because nobody is there to ask; a caller's are refused by name, so
+    nothing it wrote is lost without a word. An item may carry an `id` of the caller's for
+    the others to refer to; the plan gives every item its own (i1, i2, ...)."""
+    if not isinstance(raws, (list, tuple)) or not raws:
+        raise ValueError("items must be a list of {title, brief, ...}")
+    _may_replace(slug, operator)
+    check_size(len(raws))
+    known = _known_agents()
+    plan = empty_plan(title=title or _title_from(dump), dump=dump)
+    plan["isolation"] = "branches" if isolation == "branches" else "shared"
+    plan["check"] = check
+    items, refs, own = [], {}, {}
+    for n, raw in enumerate(raws, 1):
+        if not isinstance(raw, dict) or not (raw.get("title") or raw.get("brief")):
+            raise ValueError(f"item {n} needs a title and a brief")
+        extra = sorted(set(raw) - ITEM_KEYS)
+        if extra:
+            raise ValueError(f"item {n} has unknown keys: {', '.join(map(str, extra))} "
+                             f"(known: {', '.join(sorted(ITEM_KEYS))})")
+        who = str(raw.get("assignee") or "").strip() or None
+        if who and who not in known:
+            raise ValueError(f"item {n}: no agent named {who!r} "
+                             f"(agents: {', '.join(sorted(known)) or 'none'})")
+        it = new_item(plan, title=str(raw.get("title") or raw.get("brief"))[:120],
+                      brief=str(raw.get("brief") or raw.get("title")), assignee=who,
+                      model=_checked_model(raw.get("model")), check=raw.get("check"),
+                      files=_strings(raw.get("files")))
+        items.append(it)
+        alias = str(raw.get("id") or "").strip()
+        if alias:
+            if alias in own:
+                raise ValueError(f"two items have the id {alias!r}")
+            own[alias] = it["id"]
+        refs.setdefault(it["title"].lower(), it["id"])
+    ids = {it["id"] for it in items}
+
+    def resolve(raw: dict, key: str, n: int) -> list[str]:
+        out = []
+        for d in _strings(raw.get(key)):
+            hit = own.get(d) or (d if d in ids and not own else None) or refs.get(d.lower())
+            if hit is None:
+                raise ValueError(f"item {n}: {key} names {d!r}, which is no item of this list")
+            out.append(hit)
+        return out
+
+    for n, (it, raw) in enumerate(zip(items, raws), 1):
+        soft = resolve(raw, "soft_deps", n)
+        it["reviews"] = resolve(raw, "reviews", n)
+        soft += [r for r in it["reviews"] if r not in soft]      # it looks at what they made
+        it["depends_on"] = list(dict.fromkeys([*resolve(raw, "depends_on", n), *soft]))
+        it["soft_deps"] = list(dict.fromkeys(soft))
+        if it["id"] in it["depends_on"]:
+            raise ValueError(f"item {n} depends on itself")
+    before = {it["id"]: list(it["depends_on"]) for it in items}
+    _break_cycles(items)
+    loop = next((it for it in items if it["depends_on"] != before[it["id"]]), None)
+    if loop is not None:
+        raise ValueError(f"the dependencies go round in a circle at \"{loop['title']}\"")
+    plan["items"] = items
+    return await _store(slug, plan, concurrency=concurrency, review=review)
+
+
+def _checked_model(name) -> str | None:
+    """A model id that can run, or None for none. ValueError says why it cannot."""
+    from . import providers
+    name = str(name or "").strip()
+    if not name:
+        return None
+    try:
+        return providers.checked(name)
+    except providers.ProviderError as e:
+        raise ValueError(str(e)) from None
 
 
 async def creation_notes(slug: str, plan: dict) -> str:
@@ -641,7 +887,12 @@ async def creation_notes(slug: str, plan: dict) -> str:
     The plan is saved either way; these are for the orchestrator to act on with
     plan_fix (edit, skip, add), not reasons to refuse. "" when there is nothing."""
     caps = await capabilities.for_project(slug)
-    return "\n\n".join(x for x in (capabilities.block(caps), _warning_text(
+    lost = plan.get("replaced") or []
+    old = ("The plan this one replaced had finished work that no pull request holds, so it is "
+           "in neither the project nor this plan: " + "; ".join(lost[:8])
+           + (f"; and {len(lost) - 8} more" if len(lost) > 8 else "")
+           + ". Tell the operator before the next restart clears those branches." if lost else "")
+    return "\n\n".join(x for x in (old, capabilities.block(caps), _warning_text(
         lint(plan) + capabilities.item_warnings(plan["items"], caps))) if x)
 
 
@@ -679,14 +930,17 @@ def apply_item_edit(plan: dict, it: dict, patch: dict) -> None:
     if "model" in patch:
         # the operator's own edit is an explicit choice by definition; it still
         # has to be a model that can run
-        m = (patch["model"] or "").strip() or None
-        if m:
-            from . import providers
-            try:
-                m = providers.checked(m)
-            except providers.ProviderError as e:
-                raise ValueError(str(e)) from None
-        it["model"] = m
+        it["model"] = _checked_model(patch["model"])
+    if "check" in patch:
+        new = (patch["check"] or "").strip() or None
+        if new != it.get("check"):
+            it["check"], it["check_result"] = new, None
+    if patch.get("files") is not None:
+        it["files"] = _strings(patch["files"])
+    if patch.get("reviews") is not None:
+        it["reviews"] = _strings(patch["reviews"])
+        it["depends_on"] = list(dict.fromkeys([*it["depends_on"], *it["reviews"]]))
+        it["soft_deps"] = list(dict.fromkeys([*it.get("soft_deps", []), *it["reviews"]]))
     if "status" in patch and patch["status"] is not None:
         st = patch["status"]
         if st not in OPERATOR_STATUSES:
@@ -709,8 +963,9 @@ def replace_items(plan: dict, incoming: list[dict]) -> None:
     whose id already exists keeps its runner-owned fields; a running item
     keeps running unless the request says otherwise."""
     old = index(plan)
+    check_size(len(incoming))
     items = []
-    for raw in incoming[:MAX_ITEMS]:
+    for raw in incoming:
         if not isinstance(raw, dict):
             continue
         rid = str(raw.get("id") or "").strip()
@@ -719,7 +974,7 @@ def replace_items(plan: dict, incoming: list[dict]) -> None:
             fresh = bool(rid) and rid not in {i["id"] for i in items}
             it = new_item(plan, title=str(raw.get("title") or ""), id_=rid if fresh else None)
         patch = {k: raw[k] for k in ("title", "brief", "depends_on", "soft_deps", "assignee",
-                                     "model") if k in raw}
+                                     "model", "check", "files", "reviews") if k in raw}
         if raw.get("status") in OPERATOR_STATUSES and raw.get("status") != it["status"]:
             patch["status"] = raw["status"]
         apply_item_edit(plan, it, patch)
@@ -771,6 +1026,8 @@ output, what the items after you need to know).
 Running out of room before you finish: plan_report with status "failed" and
 say exactly what works, what is left and the next step, so the retry picks up
 there instead of starting over. "blocked" is for operator-only needs (say what).
+plan_report can answer "not accepted: ..." to a done: nothing was recorded then. Do
+what it says and report again.
 Report as soon as the proof passes; a final reply without a plan_report call
 counts as a failed attempt and throws your work's summary away.
 
@@ -800,8 +1057,9 @@ def item_ports(slug: str, item_id: str) -> tuple[int, int]:
     return first, first + settings.plan_port_block - 1
 
 
-def _gap_line(d: dict) -> str:
-    """How one soft dependency that did not finish ended, for the item that ran anyway."""
+def _gap_line(d: dict, branches: bool = False) -> str:
+    """How one soft dependency that did not finish ended, for the item that ran anyway,
+    and where its files are: only finished work is merged into a copy."""
     err = _clip(d.get("last_error") or "", 160)
     if not d.get("attempts"):
         why = f"never ran ({err})" if err else "never ran"
@@ -812,22 +1070,61 @@ def _gap_line(d: dict) -> str:
     else:
         how = f"failed after {d['attempts']} attempt(s)"
     got = _clip(d.get("result_summary") or "", 300)
-    return (f"- {d['id']} {d['title']}: {how}" + (f" ({err})" if err else "")
-            + ". Its part is missing or partial; check the files it wrote."
+    work = d.get("work") or {}
+    if not branches:
+        where = "Its part is missing or partial; check the files it wrote."
+    elif work.get("sha") and work.get("files"):
+        where = (f"Its files are not in your copy: they are half done and stay on its branch "
+                 f"{work.get('branch')} (to look at them: ../{work.get('key')}/, if that folder "
+                 "is there). Treat its part as missing.")
+    else:
+        where = "It left no files, so nothing of it is in your copy: its part is missing."
+    return (f"- {d['id']} {d['title']}: {how}" + (f" ({err})" if err else "") + f". {where}"
             + (f" What it reported: {got}" if got else ""))
 
 
-def _gaps_brief(gaps: list[dict]) -> str:
+def _gaps_brief(gaps: list[dict], branches: bool = False) -> str:
     return ("\n# Dependencies that did not finish\n"
             "You were set to run after these items WHATEVER happened to them (soft "
             "dependencies), so you run with what exists. Integrate what exists, work "
             "around each gap (a stub, or leave that part out and say so), and list the "
             "gaps in your plan_report summary. Do not stop because a part is missing.\n"
-            + "\n".join(_gap_line(d) for d in gaps))
+            + "\n".join(_gap_line(d, branches) for d in gaps))
+
+
+def _check_brief(command: str) -> str:
+    return ("\n# Check\nWhen you report done, this command runs by itself in your copy, and "
+            f"only exit code 0 counts:\n{command}\nRun it yourself first. If it fails after "
+            "you reported, plan_report answers with the output: fix that and report again. "
+            "Do not weaken the check or the tests it runs to make it pass.")
+
+
+def _review_brief(it: dict, idx: dict[str, dict], branches: bool) -> str:
+    """What a reviewer needs to know about the items it reviews. File names only, no
+    diffs: what a file holds is read with the file tools, which know if it is tainted."""
+    lines = ["\n# What you review"]
+    for rid in it["reviews"]:
+        d = idx.get(rid)
+        if d is None:
+            continue
+        work = d.get("work") or {}
+        lines.append(f"## {d['id']} {d['title']} ({d['status']})\nIts brief: "
+                     f"{_clip(d.get('brief') or d['title'], 1_200)}")
+        res = d.get("check_result")
+        if res:
+            lines.append(f"Its check: {plan_checks.line(res)}")
+        if branches and work.get("branch"):
+            lines.append(f"Its branch: {work['branch']}, {work.get('files', 0)} file(s) changed"
+                         + ("" if d["status"] == "done" else "; not in your copy"))
+    lines.append("What each one reported is under the results above. To send one back, name it in "
+                 "plan_report's `rework` ([{item, what}], with status done); it is fixed by its "
+                 "own agent and you are asked again.")
+    return "\n".join(lines)
 
 
 def _item_task(plan: dict, it: dict, deps: list[dict],
                ports: tuple[int, int] | None = None, handoff: str = "") -> str:
+    branches = plan_branches.on(plan)
     parts = [f"[item {it['id']}] {it['title']}",
              f"\nYou are working item {it['id']} of the plan \"{plan['title']}\". "
              "Do exactly this item, nothing more.",
@@ -841,7 +1138,9 @@ def _item_task(plan: dict, it: dict, deps: list[dict],
             parts.append(f"## {d['id']} — {d['title']} ({d['status']})\n"
                          f"{d.get('result_summary') or '(no summary was reported)'}")
     if gaps:
-        parts.append(_gaps_brief(gaps))
+        parts.append(_gaps_brief(gaps, branches))
+    if it.get("reviews"):
+        parts.append(_review_brief(it, {d["id"]: d for d in deps}, branches))
     if it.get("notes"):
         parts.append("\n# Notes teammates left for you")
         parts += [f"- from {n.get('from', 'a teammate')}: {n.get('body', '')}"
@@ -850,8 +1149,9 @@ def _item_task(plan: dict, it: dict, deps: list[dict],
         parts.append("\n# Orchestrator guidance (follow this)")
         parts += [f"- {g}" for g in it["guidance"]]
     if it.get("history"):
-        parts.append("\n# Earlier attempts at this item\nThe files they wrote are still in the "
-                     "project: check what exists, CONTINUE from there, and fix what stopped "
+        parts.append("\n# Earlier attempts at this item\nThe files they wrote are still in "
+                     f"{'your copy' if branches else 'the project'}: check what exists, "
+                     "CONTINUE from there, and fix what stopped "
                      "them. Do not start over, and do not repeat what failed.")
         for h in it["history"]:
             line = f"- attempt {h.get('attempt')}: {h.get('outcome')} — {h.get('error') or ''}"
@@ -859,6 +1159,8 @@ def _item_task(plan: dict, it: dict, deps: list[dict],
                 line += f"\n  got to: {h['progress']}"
             parts.append(line)
         parts.append(_handoff_brief(it, handoff))
+    if it.get("check"):
+        parts.append(_check_brief(it["check"]))
     if ports:
         parts.append(
             f"\n# Ports\nThis item owns ports {ports[0]}\u2013{ports[1]} on the shared box; "
@@ -915,13 +1217,11 @@ def live_item(cid: int | None) -> dict | None:
 
 
 def resolve_item(project: str | None, item_id: str) -> int | None:
-    """The running conversation for `item:<id>`, preferring the sender's
-    project when two plans happen to share an id."""
-    hits = [(cid, v) for cid, v in _live_items.items() if v["item_id"] == item_id]
-    for cid, v in hits:
-        if v["project"] == project:
-            return cid
-    return hits[0][0] if hits else None
+    """The running conversation for `item:<id>` in the sender's own project. Every plan
+    counts its items from i1, so an id says nothing without the project: another
+    project's i2 is a stranger, and gets nothing."""
+    return next((cid for cid, v in _live_items.items()
+                 if project and v["item_id"] == item_id and v["project"] == project), None)
 
 
 NOTE_STATUSES = ("todo", "blocked", "failed")   # items that will read a note on their next run
@@ -955,14 +1255,50 @@ async def leave_note(project: str | None, item_id: str, *, sender: str,
         return f"project {project} has no plan", None
 
 
+def _rework(it: dict, raw) -> tuple[list[dict], str | None]:
+    """A reviewer's `rework` list, checked: ([{item, what}], why not)."""
+    out = []
+    for r in raw if isinstance(raw, (list, tuple)) else []:
+        iid = str((r or {}).get("item") or "").strip() if isinstance(r, dict) else ""
+        what = str(r.get("what") or "").strip() if iid else ""
+        if not iid or not what:
+            return [], "each rework entry is {item, what}: which item, and exactly what to change"
+        if iid not in it["reviews"]:
+            return [], f"you review {', '.join(it['reviews'])}, not {iid}"
+        out.append({"item": iid, "what": what[:SUMMARY_CHARS]})
+    return out, None
+
+
+async def _stand_behind(it: dict, cid: int | None, no_changes: str) -> tuple[
+        str | None, bool, dict | None]:
+    """Before a "done" is taken: (why it is not, is this the last word, the check's
+    result). See plan_checks.question. Only an attempt this runner started has a live
+    record to ask; anything else is taken as before."""
+    live = _live_items.get(cid) or {}
+    m, key = live.get("m"), live.get("key")
+    if m is None or not key:
+        return None, False, None
+    why, final, res = await plan_checks.question(key, it, m, cid=cid, no_changes=no_changes)
+    if why:
+        m["refused"] = m.get("refused", 0) + 1
+        final = final or m["refused"] >= settings.plan_check_tries
+    return why, final, res
+
+
 async def report(slug: str, *, cid: int | None, item_id: str | None,
-                 status: str, summary: str, blocked_on: str | None = None) -> str:
+                 status: str, summary: str, blocked_on: str | None = None,
+                 rework=None, no_changes: str = "") -> str:
     """The plan_report tool. The item is the one whose running conversation is
     the caller's — an item can only ever report itself. `item_id`, if given,
     must agree. `blocked_on` goes with status "blocked" only: "capability" says
     the host cannot do something the item needs (a service, a desktop, a browser,
     a package), which no retry fixes; "operator" (the default meaning) is a
-    credential or a decision."""
+    credential or a decision.
+
+    A "done" is checked before it is taken (plan_checks.question): what does not hold
+    goes back to the caller as the answer, and after settings.plan_check_tries of those
+    the attempt counts as failed. `no_changes` is the reason nothing had to change;
+    `rework` ([{item, what}]) is a reviewer sending items back."""
     if status not in REPORT_STATUSES:
         return f"error: status must be one of {', '.join(REPORT_STATUSES)}"
     blocked_on = (blocked_on or "").strip().lower() or None
@@ -972,6 +1308,28 @@ async def report(slug: str, *, cid: int | None, item_id: str | None,
         return 'error: blocked_on only goes with status "blocked"'
     if not cid:
         return "error: plan_report only works inside a running plan item"
+    why, final, res, sent_back = None, False, None, []
+    seen = next((i for i in (load(slug) or {}).get("items") or []
+                 if i.get("conversation_id") == cid), None)
+    if seen is not None and item_id in (None, seen["id"]):
+        if rework:
+            if status != "done" or not seen.get("reviews"):
+                return 'error: rework only goes with status "done", from an item that reviews others'
+            sent_back, bad = _rework(seen, rework)
+            if bad:
+                return f"error: {bad}"
+        elif status == "done":
+            # not under the plan's lock: a check may run for minutes
+            why, final, res = await _stand_behind(seen, cid, no_changes)
+            if why and not final:
+                return f"not accepted: {why}"
+    claimed = (summary or "").strip()
+    if why and res:
+        why = plan_checks.failure(plan_checks.kept(res), plan_checks.KEPT_OUTPUT)
+    if why:
+        status, summary = "failed", f"reported done, which did not hold: {why}\n{claimed}"
+    elif no_changes.strip() and status == "done":
+        summary = f"{claimed}\nNo change was needed: {no_changes.strip()}".strip()
     try:
         async with edit(slug) as plan:
             it = next((i for i in plan["items"] if i.get("conversation_id") == cid), None)
@@ -984,13 +1342,24 @@ async def report(slug: str, *, cid: int | None, item_id: str | None,
                             "at": _now()}
             if blocked_on:
                 it["report"]["blocked_on"] = blocked_on
+            if sent_back:
+                it["report"]["rework"] = sent_back
+            if res:
+                it["check_result"] = {**plan_checks.kept(res), "at": _now()}
             it["result_summary"] = it["report"]["summary"] or None
             job_id = plan.get("job_id")
     except LookupError:
         return "error: this project has no plan"
     if job_id:
         _emit_item(job_id, it)
-    return (f"recorded: item {it['id']} -> {status}. Finish your reply now; no further "
+    ran = ""
+    if why:
+        ran = f" ({why.splitlines()[0]})"
+    elif res:
+        ran = f" ({plan_checks.line(res)})"
+    elif sent_back:
+        ran = f" ({', '.join(r['item'] for r in sent_back)} sent back)"
+    return (f"recorded: item {it['id']} -> {status}{ran}. Finish your reply now; no further "
             "tool calls are needed.")
 
 
@@ -1048,8 +1417,10 @@ async def _start_run(slug: str, *, resume: bool) -> dict:
             p["paused_reason"] = None
             p["status"] = "stopped"
     # "running" with no live task is a run the process lost (a restart): _drive
-    # puts those back to todo, so they count as work here
-    if not any(it["status"] in ("todo", "running") for it in plan["items"]):
+    # puts those back to todo, so they count as work here. So does finished work that
+    # is in no pull request yet: the run has nothing to start and files it
+    if not any(it["status"] in ("todo", "running") for it in plan["items"]) \
+            and not plan_branches.unfiled(plan):
         raise RuntimeError("nothing to run — every item is done, skipped, failed or blocked")
     job_id = uuid.uuid4().hex
     root_id, owner = await _open_head(slug, plan, job_id)
@@ -1064,6 +1435,89 @@ async def _start_run(slug: str, *, resume: bool) -> dict:
             t.exception()                    # retrieved: never an "unretrieved" warning
     task.add_done_callback(_done)
     return {"job_id": job_id, "root_id": root_id}
+
+
+INTERRUPTED = orchestrator.LOST          # one wording for every run a restart cut off
+
+
+def waits(plan: dict) -> str | None:
+    """What the plan as a whole waits for the operator's Resume for, else None."""
+    if plan.get("status") == "paused":
+        return f"paused: {plan.get('paused_reason') or 'token checkpoint'}"
+    return plan.get("interrupted") if plan.get("status") == "failed" else None
+
+
+async def mark_interrupted() -> list[str]:
+    """At startup, before anything runs: a plan the last process left "running" has no
+    runner any more. It is NOT started again here, because that spends the operator's
+    money with nobody watching; it is failed with the reason, its cut-off items go back
+    to todo with their attempt handed back, and the operator is told. One step resumes
+    it: Resume on the Plan panel, or plan_fix resume. Returns the projects it marked."""
+    out = []
+    root = settings.projects_dir
+    for d in sorted(root.iterdir()) if root.is_dir() else []:
+        try:
+            plan = load(d.name) if (d / PLAN_FILE).is_file() else None
+            if plan is None or plan["status"] != "running" or is_running(d.name):
+                continue
+            async with edit(d.name) as plan:
+                for it in plan["items"]:
+                    if it["status"] == "running":
+                        # a "done" that was not settled yet is not believed either: the
+                        # last writes may never have left the box
+                        _cut_off(it, "interrupted", INTERRUPTED)
+                plan["status"], plan["interrupted"] = "failed", INTERRUPTED
+            how = (f"{_progress(plan)}. It can be resumed: press Resume on the Plan panel of "
+                   f"project {d.name}")
+            await _end_head(plan.get("root_id"), f"error: {INTERRUPTED}. {how}.")
+            await _notify(d.name, plan, "plan_interrupted",
+                          f"Plan '{plan['title'][:60]}' was {INTERRUPTED}. {how}")
+            out.append(d.name)
+        except Exception as e:  # noqa: BLE001 — one broken plan must not stop the server
+            print(f"[plan] could not mark {d.name} as interrupted: {e}")
+    return out
+
+
+async def _end_head(root_id, rollup: str) -> None:
+    """The lost run's head says how it ended; one that has a result of its own keeps it
+    (settle_lost_heads, which runs before, writes the bare reason)."""
+    if not root_id:
+        return
+    db = await get_db()
+    try:
+        await db.execute("UPDATE conversations SET rollup = ? WHERE id = ? AND "
+                         "(rollup IS NULL OR rollup = ?)", (rollup, root_id, INTERRUPTED))
+        await db.commit()
+    finally:
+        await db.close()
+
+
+def _progress(plan: dict) -> str:
+    done = sum(1 for it in plan["items"] if it["status"] in SETTLED)
+    return f"{done} of {len(plan['items'])} items are done"
+
+
+async def still_running_note(cid: int) -> str | None:
+    """For an operator who just stopped the chat `cid`: a plan it launched runs on, being
+    a job of its own. What it is, and how to stop it too. None when there is none."""
+    live = [(s, p) for s, t in list(_runs.items())
+            # one that is being stopped along with the chat needs no word
+            if is_running(s) and not t.cancelling() and (p := load(s)) and p.get("root_id")]
+    if not live:
+        return None
+    db = await get_db()
+    try:
+        for slug, plan in live:
+            async with db.execute("SELECT parent_conversation_id AS up FROM conversations "
+                                  "WHERE id = ?", (plan["root_id"],)) as cur:
+                row = await cur.fetchone()
+            if row and row["up"] == cid:
+                return (f"The plan it started, \"{plan['title']}\", is still running "
+                        f"({_progress(plan)}). To stop that too, press Stop on the Plan panel of "
+                        f"project {slug}.")
+    finally:
+        await db.close()
+    return None
 
 
 def stop_run(slug: str) -> bool:
@@ -1114,9 +1568,12 @@ async def run_plan(slug: str, *, job_id: str, root_id: int,
         if status == "paused":
             # no model call: the operator looks first
             p = load(slug) or {}
-            rollup = (f"Paused at {p.get('tokens_used', 0):,} tokens, the review checkpoint "
-                      f"(every {settings.plan_pause_tokens:,}). Every running turn finished; "
-                      "no new item was started. Resume from the plan panel.")
+            why = p.get("paused_reason") or ""
+            rollup = ((f"Paused at {p.get('tokens_used', 0):,} tokens, the review checkpoint "
+                       f"(every {settings.plan_pause_tokens:,})." if not why
+                       or why.startswith("token checkpoint") else f"Paused: {why}.")
+                      + " Every running turn finished; no new item was started. Resume from "
+                      "the plan panel.")
         else:
             rollup = await _synthesize(slug, status)
     except asyncio.CancelledError:
@@ -1134,7 +1591,7 @@ async def run_plan(slug: str, *, job_id: str, root_id: int,
                     p["status"] = status     # "paused" included: resume needs the operator
                     for it in p["items"]:
                         if it["status"] == "running":     # stopped mid-flight
-                            it["status"] = "todo"
+                            _cut_off(it, "stopped", STOPPED)
                             _live_items.pop(it.get("conversation_id"), None)
                     await save(slug, p)
             db = await get_db()
@@ -1163,40 +1620,134 @@ async def run_plan(slug: str, *, job_id: str, root_id: int,
             "usage": budget.summary()}
 
 
+STOPPED = "the run was stopped before it finished"
+
+
+def _cut_off(it: dict, outcome: str, why: str, m: dict | None = None) -> None:
+    """An attempt that ended because the RUN did (stopped, or the server went away): the
+    item goes back to todo with the attempt handed back, and the next one is told how far
+    this one got."""
+    if m is not None:
+        it["trail"] = _trail_of(m, it["attempts"], outcome)
+    got = (it.get("report") or {}).get("summary") or ""
+    it.setdefault("history", []).append(
+        {"attempt": it["attempts"], "outcome": outcome, "error": why,
+         "progress": got[:SUMMARY_CHARS // 2], "conversation_id": it.get("conversation_id"),
+         "at": _now()})
+    it["history"] = it["history"][-HISTORY_KEEP:]
+    it["attempts"] = max(0, it["attempts"] - 1)
+    it["status"], it["report"] = "todo", None
+
+
+class _Pace:
+    """How many items run at once while the model provider turns requests away for load
+    (429, 529). Each wave of refusals doubles the wait and halves the number that go on
+    after it; every attempt that gets through lets one more in."""
+
+    def __init__(self) -> None:
+        self.tries, self.until, self._width = 0, 0.0, None
+
+    def refused(self, running: int, load: bool = True) -> float | None:
+        """One attempt was turned away. The new wait in seconds, or None when it belongs
+        to a wave that is already being waited out. Fewer at once help against `load`,
+        not against a provider that is failing."""
+        now = time.monotonic()
+        if now < self.until:
+            return None
+        self.tries += 1
+        wait = min(settings.plan_rate_limit_wait_seconds * 2 ** (self.tries - 1),
+                   settings.plan_rate_limit_wait_max)
+        self.until = now + wait
+        if load:
+            self._width = max(1, (running + 1) // 2)
+        return wait
+
+    def answered(self) -> None:
+        self.tries = 0
+        if self._width is not None:
+            self._width += 1
+
+    def width(self, most: int) -> int:
+        return most if self._width is None else min(most, self._width)
+
+    def left(self) -> float:
+        return max(0.0, self.until - time.monotonic())
+
+
 async def _drive(slug: str, job_id: str, root_id: int, budget=None) -> str:
     """The monitoring loop: spawn what is ready, settle what finished, block
     what cannot run, nudge and re-drive what stalled, honour operator edits.
     Returns the run's final status."""
     tasks: dict[str, asyncio.Task] = {}
     meta: dict[str, dict] = {}
+    # attempts that were cancelled and have not ended yet: (task, meta, since). They
+    # still hand their files home, so the item must not start again on the same copy,
+    # and the run must not end, before they are through
+    closing: dict[str, tuple[asyncio.Task, dict, float]] = {}
+    pace = _Pace()
     spawned = 0
     pausing = False
     # PLANS-02: the guest's shared write buffer comes home after every settle
     # and every plan_flush_seconds (orchestrator.flush_workspace), and once more
     # on the way out; `flush_cid` is the item whose flags the pull should name
     need_flush, flush_cid, last_flush = False, None, time.monotonic()
-    keys: set[str] = set()          # nov2: the work keys whose guest copies to pull
     async with edit(slug) as plan:
         base_tokens = plan.get("tokens_used", 0)     # earlier runs of this plan
         _driving.add(slug)
         _drive_began.add(slug)
         plan["status"], plan["job_id"], plan["root_id"] = "running", job_id, root_id
+        plan["interrupted"] = None
         await plan_branches.ensure_base(slug, plan, job_id)
+        branches = plan_branches.on(plan)
         for it in plan["items"]:
             if it["status"] == "running":          # a previous run's leftovers
-                it["status"] = "todo"
+                _cut_off(it, "interrupted", INTERRUPTED)
+            past = it.get("history") or [{}]
+            past[-1].pop("times", None)            # a new run counts refusals anew
+
+    def let_go(iid: str) -> dict:
+        t, m = tasks.pop(iid), meta.pop(iid)
+        t.cancel()
+        _live_items.pop(m.get("cid"), None)
+        closing[iid] = (t, m, time.monotonic())
+        return m
+
+    def pause(reason: str) -> None:
+        nonlocal pausing
+        pausing = True
+        plan["paused_reason"] = reason
+        bus.publish(job_id, {"type": "node_status", "node_id": root_id, "status": "pausing"})
+
+    async def bring_home(cid) -> None:
+        if not branches:
+            await orchestrator.flush_workspace(slug, cid)
+            return
+        # each copy comes home when its item ends; this is for those still at work
+        await asyncio.gather(*(orchestrator.flush_workspace(m["key"], m.get("cid"))
+                               for m in list(meta.values()) if m.get("key")))
+
     try:
         while True:
             async with edit(slug) as plan:
                 idx = index(plan)
+                now = time.monotonic()
+                for iid, (t, m, since) in list(closing.items()):
+                    if t.done():
+                        del closing[iid]
+                        if not t.cancelled():
+                            t.exception()                 # retrieved; nobody waits for it
+                        need_flush, flush_cid = True, m.get("cid")
+                        if iid in idx:
+                            await plan_branches.secure(slug, plan, idx[iid], m)
+                    elif now - since > settings.plan_close_seconds:
+                        t.cancel()                        # it swallowed the first one
+                        closing[iid] = (t, m, now)
                 # operator edits: an item that is no longer running in the file
                 # (marked done, reset, skipped, deleted) loses its task
-                for iid, t in list(tasks.items()):
+                for iid in list(tasks):
                     it = idx.get(iid)
                     if it is None or it["status"] != "running":
-                        t.cancel()
-                        tasks.pop(iid)
-                        _live_items.pop(meta.pop(iid, {}).get("cid"), None)
+                        let_go(iid)
                 # completions
                 for iid, t in list(tasks.items()):
                     if t.done():
@@ -1204,17 +1755,29 @@ async def _drive(slug: str, job_id: str, root_id: int, budget=None) -> str:
                         m_done = meta.pop(iid)
                         need_flush, flush_cid = True, m_done.get("cid")
                         _paused = await _settle(plan, idx[iid], t, m_done, job_id)
-                        await plan_branches.mark(plan, idx[iid])
+                        was = idx[iid]["status"]
+                        await plan_branches.secure(slug, plan, idx[iid], m_done)
+                        if idx[iid]["status"] != was:
+                            _emit_item(job_id, idx[iid])
+                        if m_done.get("limited"):
+                            spawned -= 1                  # it did not get to work
+                            wait = pace.refused(len(tasks) + 1,
+                                                bool(_LOAD.search(m_done["limited"])))
+                            if wait is not None:
+                                _waits[slug] = {"until": pace.until, "why": m_done["limited"]}
+                        elif not t.cancelled() and t.exception() is None:
+                            pace.answered()
                         if _paused and not pausing:
-                            pausing = True
                             from . import provider_balance
-                            plan["paused_reason"] = (
-                                f"{provider_balance.reason()} ({iid} is back to todo, no attempt spent)"
-                                if provider_balance.is_empty() else
-                                "the token budget ran out mid-item "
-                                f"({iid} is back to todo, no attempt spent)")
-                            bus.publish(job_id, {"type": "node_status", "node_id": root_id,
-                                                 "status": "pausing"})
+                            no_credit = provider_balance.reason() or m_done.get("no_credit")
+                            pause(f"{no_credit} ({iid} is back to todo, no attempt spent)"
+                                  if no_credit else
+                                  "the token budget ran out mid-item "
+                                  f"({iid} is back to todo, no attempt spent)")
+                if not pausing and pace.tries >= settings.plan_rate_limit_tries:
+                    pause(f"the model provider did not answer {pace.tries} times in a row "
+                          f"({_waits.get(slug, {}).get('why') or 'too many requests'}); no "
+                          "attempt was spent")
                 # after settling, so a dependency that just failed for the last
                 # time blocks its dependants in the same tick the run may end on
                 for it in propagate_blocked(plan):
@@ -1222,13 +1785,15 @@ async def _drive(slug: str, job_id: str, root_id: int, budget=None) -> str:
                 # stalls: quiet past the window -> one nudge; still quiet -> cancel
                 # and re-spawn once, then it is a failure
                 now = time.monotonic()
-                for iid, t in list(tasks.items()):
+                for iid in list(tasks):
                     m, it = meta[iid], idx[iid]
                     # an outstanding tool call is work, not silence (ROBUST-17):
                     # a brokered call emits nothing until it returns, and a
                     # nudge cannot reach an item blocked inside one. The long
-                    # window only catches a call that is really hung.
-                    window = (settings.plan_stall_call_seconds if m.get("calls")
+                    # window only catches a call that is really hung. An item with
+                    # no conversation yet is still getting its copy and its box.
+                    window = (settings.plan_stall_call_seconds
+                              if m.get("calls") or m.get("cid") is None
                               else settings.plan_stall_seconds)
                     if now - m["last_activity"] < max(window, settings.plan_stall_seconds):
                         continue
@@ -1237,11 +1802,7 @@ async def _drive(slug: str, job_id: str, root_id: int, budget=None) -> str:
                         m["last_activity"] = now
                         await _nudge(root_id, it, m)
                         continue
-                    t.cancel()
-                    tasks.pop(iid)
-                    meta.pop(iid)
-                    _live_items.pop(m.get("cid"), None)
-                    need_flush, flush_cid = True, m.get("cid")
+                    let_go(iid)
                     it["stalls"] += 1
                     it["last_error"] = "stalled: no tool call or message for too long"
                     progress = ""
@@ -1266,20 +1827,21 @@ async def _drive(slug: str, job_id: str, root_id: int, budget=None) -> str:
                 if budget is not None:
                     plan["tokens_used"] = base_tokens + budget.input_tokens + budget.output_tokens
                 if not pausing and plan["tokens_used"] >= plan.get("pause_at", settings.plan_pause_tokens):
-                    pausing = True
-                    plan["paused_reason"] = (f"token checkpoint: {plan['tokens_used']:,} ≥ "
-                                             f"{plan['pause_at']:,}")
-                    bus.publish(job_id, {"type": "node_status", "node_id": root_id,
-                                         "status": "pausing"})
+                    pause(f"token checkpoint: {plan['tokens_used']:,} ≥ {plan['pause_at']:,}")
+                if not pausing and spawned >= settings.plan_max_spawns and ready(plan):
+                    pause(f"this run has started {spawned} agents, the most one run may; the "
+                          "items left are still to do")
                 if pausing:
-                    if not tasks:
+                    if not tasks and not closing:
                         _driving.discard(slug)
                         plan["status"] = "paused"
                         await _notify_paused(slug, plan)
                         return "paused"
                 # spawn what is ready, within the concurrency and spawn caps
-                while not pausing and len(tasks) < plan["max_concurrent"] and spawned < MAX_SPAWNS:
-                    nxt = next((it for it in ready(plan) if it["id"] not in tasks), None)
+                while (not pausing and not pace.left() and spawned < settings.plan_max_spawns
+                       and len(tasks) + len(closing) < pace.width(plan["max_concurrent"])):
+                    nxt = next((it for it in ready(plan)
+                                if it["id"] not in tasks and it["id"] not in closing), None)
                     if nxt is None:
                         break
                     nxt["status"] = "running"
@@ -1287,64 +1849,79 @@ async def _drive(slug: str, job_id: str, root_id: int, budget=None) -> str:
                     nxt["report"] = None
                     deps = [idx[d] for d in nxt["depends_on"] if d in idx]
                     m = {"cid": None, "last_activity": time.monotonic(),
-                         "nudged": False}
+                         "started": time.monotonic(), "nudged": False}
                     meta[nxt["id"]] = m
-                    if plan_branches.on(plan):
-                        keys.add(plan_branches.key_for(slug, plan, nxt["id"]))
                     tasks[nxt["id"]] = asyncio.create_task(
                         _run_item(slug, job_id, root_id, plan, nxt, deps, m))
                     spawned += 1
                     _emit_item(job_id, nxt)
-                if not pausing and not tasks and (finished(plan) or spawned >= MAX_SPAWNS):
+                if not pausing and not tasks and not closing and finished(plan):
                     _driving.discard(slug)          # decided under the lock
-                    if spawned >= MAX_SPAWNS and ready(plan):
-                        for it in ready(plan):
-                            it["status"] = "failed"
-                            it["last_error"] = f"run hit the spawn cap ({MAX_SPAWNS})"
-                            _emit_item(job_id, it)
                     return ("done" if all(it["status"] in SETTLED for it in plan["items"])
                             else "failed")
+            if not pace.left():
+                _waits.pop(slug, None)
             if tasks and time.monotonic() - last_flush >= settings.plan_flush_seconds:
                 need_flush = True
             if need_flush:
                 need_flush, last_flush = False, time.monotonic()
-                for _k in (keys or {slug}):
-                    await orchestrator.flush_workspace(_k, flush_cid)
+                await bring_home(flush_cid)
                 flush_cid = None
-            if tasks:
-                await asyncio.wait(list(tasks.values()), timeout=settings.plan_tick_seconds,
-                                   return_when=asyncio.FIRST_COMPLETED)
+            tick = settings.plan_tick_seconds
+            if pace.left():
+                tick = min(tick, pace.left())
+            waiting = [*tasks.values(), *(c[0] for c in closing.values())]
+            if waiting:
+                await asyncio.wait(waiting, timeout=tick, return_when=asyncio.FIRST_COMPLETED)
             else:
-                await asyncio.sleep(settings.plan_tick_seconds)
+                await asyncio.sleep(tick)
     finally:
         _driving.discard(slug)
-        for t in tasks.values():
+        _waits.pop(slug, None)
+        ending = [*tasks.values(), *(c[0] for c in closing.values())]
+        for t in ending:
             t.cancel()
         for m in meta.values():
             _live_items.pop(m.get("cid"), None)
-        if tasks:
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
+        if ending:
+            await asyncio.gather(*ending, return_exceptions=True)
         if need_flush:              # the last settle before a return / a stop
-            for _k in (keys or {slug}):
-                await orchestrator.flush_workspace(_k, flush_cid)
+            await bring_home(flush_cid)
+        if tasks:
+            with contextlib.suppress(LookupError):
+                async with edit(slug) as plan:
+                    for iid, m in meta.items():
+                        it = index(plan).get(iid)
+                        if it is None or it["status"] != "running":
+                            continue
+                        if (it.get("report") or {}).get("status") == "done" \
+                                and not it["report"].get("rework"):
+                            it["status"], it["last_error"] = "done", None  # it only lacked the goodbye
+                        else:
+                            _cut_off(it, "stopped", STOPPED, m)
+                        await plan_branches.secure(slug, plan, it, m)
 
 
 async def _notify_paused(slug: str, plan: dict) -> None:
     """The operator's bell: the plan stopped at its checkpoint and waits."""
+    await _notify(slug, plan, "plan_paused",
+                  f"Plan '{plan['title'][:60]}' paused at "
+                  f"{plan['tokens_used']:,} tokens for your review "
+                  f"({plan.get('paused_reason') or 'token checkpoint'})")
+
+
+async def _notify(slug: str, plan: dict, kind: str, summary: str) -> None:
     from . import security
     try:
         db = await get_db()
         try:
             await security.raise_event(
-                db, kind="plan_paused", severity="warn", project=slug,
-                summary=(f"Plan '{plan['title'][:60]}' paused at "
-                         f"{plan['tokens_used']:,} tokens for your review "
-                         f"({plan.get('paused_reason') or 'token checkpoint'})"),
+                db, kind=kind, severity="warn", project=slug, summary=summary,
                 detail={"tokens_used": plan["tokens_used"], "pause_at": plan["pause_at"],
                         "root_id": plan.get("root_id")})
         finally:
             await db.close()
-    except Exception:  # noqa: BLE001 — a failed bell must not wedge the pause
+    except Exception:  # noqa: BLE001 — a failed bell must not wedge the plan
         pass
 
 
@@ -1374,8 +1951,14 @@ def _note_call(m: dict, ev: dict) -> None:
     trail = m.setdefault("trail", [])
     if ev.get("type") == "tool":
         name, args = str(ev.get("name") or ""), ev.get("args")
-        trail.append({"id": ev.get("id"), "line": f"{name} {_arg_line(args)}".strip()})
+        trail.append({"id": ev.get("id"), "name": name,
+                      "line": f"{name} {_arg_line(args)}".strip()})
         del trail[:-TRAIL_CALLS]
+        # what stands behind a "done" (plan_checks.did_nothing): every call counts, and
+        # the ones that change or run something count as acts
+        m["n_calls"] = m.get("n_calls", 0) + 1
+        if name not in plan_checks.IDLE_TOOLS:
+            m["acts"] = m.get("acts", 0) + 1
         path = (args or {}).get("path") if isinstance(args, dict) else None
         bucket = ("read" if name in _READ_TOOLS else "wrote" if name in _WRITE_TOOLS else None)
         if bucket and isinstance(path, str) and path:
@@ -1388,6 +1971,8 @@ def _note_call(m: dict, ev: dict) -> None:
         for c in reversed(trail):
             if c["id"] == ev["id"]:
                 c["err"] = str(ev.get("result") or "").lstrip().lower().startswith("error")
+                if c["err"] and c["name"] in _WRITE_TOOLS:
+                    m["acts"] = m.get("acts", 0) - 1       # refused: nothing was written
                 break
 
 
@@ -1491,9 +2076,12 @@ async def _run_item(slug: str, job_id: str, root_id: int, plan: dict, it: dict,
     handoff = ""
     wk, wnote, wdir = None, "", None
     if plan_branches.on(plan) and plan.get("base"):
-        start, wnote = await plan_branches.start_commit(slug, plan, deps)
-        wdir = await worktrees.create(slug, plan["work_job"], it["id"], start)
-        wk = wdir.key
+        wdir, work, wnote = await plan_branches.prepare(slug, plan, it, deps)
+        wk = m["key"] = wdir.key
+        async with edit(slug) as p:
+            cur = index(p).get(it["id"])
+            if cur is not None:
+                cur["work"] = work
     if it.get("history"):
         # a retry: the last attempt's writes (and its handoff note) are still in
         # the guest's buffer until the settle's pull has run; pull now, so the
@@ -1510,7 +2098,8 @@ async def _run_item(slug: str, job_id: str, root_id: int, plan: dict, it: dict,
 
     async def on_open(cid: int) -> None:
         m["cid"] = cid
-        _live_items[cid] = {"project": slug, "item_id": item_id, "title": title}
+        _live_items[cid] = {"project": slug, "item_id": item_id, "title": title,
+                            "m": m, "key": wk or slug}
         async with edit(slug) as p:
             cur = index(p).get(item_id)
             if cur is not None:
@@ -1523,6 +2112,12 @@ async def _run_item(slug: str, job_id: str, root_id: int, plan: dict, it: dict,
 
     def on_event(ev: dict) -> None:
         m["last_activity"] = time.monotonic()
+        # the server's limit on working agents: it has not started yet, and says so
+        # every few seconds, so its wait is not silence
+        m["queued"] = ev.get("reason") if ev.get("type") == "queued" else None
+        # the same for a model that is busy: the host waits and says so (adapters.py)
+        m["busy"] = ((ev.get("reason") or "the model is busy")
+                     if ev.get("type") == "retry" and ev.get("kind") == "busy" else None)
         # the calls still outstanding, by id: a model may issue several at once,
         # and one result must not clear the others (ROBUST-17)
         calls = m.setdefault("calls", {})
@@ -1544,6 +2139,9 @@ async def _run_item(slug: str, job_id: str, root_id: int, plan: dict, it: dict,
                 agent, task, active=slug, job_id=job_id,
                 title=f"[item {item_id}] {title[:50]}", on_open=on_open, on_event=on_event,
                 extra_tools=("plan_report",), work_key=wk)
+            if isinstance(res, dict) and res.get("ended") == "stopped":
+                raise asyncio.CancelledError      # just this agent was: _settle reads it so
+            await _report_from_reply(slug, m.get("cid"), res)
         if isinstance(res, dict) and res.get("stop") not in ("budget", "cap", "dead_end"):
             # how the loop ended, for _settle (the final event names only a budget stop)
             res = {**res, **dict(zip(("stop", "rounds"), await _turn_stop(
@@ -1554,12 +2152,122 @@ async def _run_item(slug: str, job_id: str, root_id: int, plan: dict, it: dict,
         if wk:
             try:
                 rec = await plan_branches.finish_item(slug, plan["work_job"], wk)
+                rec["merging"] = plan_checks.unresolved(wk, work.get("merging"))
                 async with edit(slug) as p:
                     cur = index(p).get(item_id)
                     if cur is not None:
                         cur["work"] = {**(cur.get("work") or {}), **rec}
-            except Exception:  # noqa: BLE001 — the branch still has what the edit history saved
-                pass
+            except Exception as e:  # noqa: BLE001 — plan_branches.secure does it again
+                print(f"[plan] {slug} {item_id}: could not record its work: {e}")
+                m["unrecorded"] = True
+
+
+async def _report_from_reply(slug: str, cid: int | None, res) -> None:
+    """An item that said it is done in a ```json block and never called plan_report: the
+    same questions as for the tool, asked while its copy is still in the box. There is
+    no agent left to answer them, so what does not hold is a failed attempt."""
+    block = _fenced_json((res or {}).get("final") or "") if isinstance(res, dict) else None
+    if not block or block["status"] != "done" or cid is None:
+        return
+    it = next((i for i in (load(slug) or {}).get("items") or []
+               if i.get("conversation_id") == cid), None)
+    if it is None or it.get("report"):
+        return
+    why, _, res = await _stand_behind(it, cid, str(block.get("no_changes") or ""))
+    summary = str(block.get("summary") or "")
+    if why and res:
+        why = plan_checks.failure(plan_checks.kept(res), plan_checks.KEPT_OUTPUT)
+    if why:
+        summary = f"reported done, which did not hold: {why}\n{summary}"
+    async with edit(slug) as plan:
+        cur = index(plan).get(it["id"])
+        if cur is not None and not cur.get("report"):
+            cur["report"] = {"status": "failed" if why else "done",
+                             "summary": summary.strip()[:SUMMARY_CHARS], "at": _now()}
+            if res:
+                cur["check_result"] = {**plan_checks.kept(res), "at": _now()}
+
+
+# the model provider turning a request away for load, in the words of its error
+_LOAD = re.compile(r"\b(?:429|529)\b|rate.?limit|too many requests|overloaded", re.I)
+# exact names: a workspace that could not come home is a kind of loop error too, and
+# not the provider's doing
+_MODEL_ERRORS = ("GuestLoopError", "ModelError")
+FLAKY_TRIES = 3           # free retries of an item in a row for any other provider failure
+
+
+def _not_its_fault(it: dict, exc, final: str) -> str | None:
+    """The provider's words when an attempt ended because the model could not be asked (a
+    rate limit, an overloaded or failing provider, a dropped stream), else None. An item
+    that alone runs into it time after time is not left to do so for ever: past the limit
+    it is an ordinary failed attempt."""
+    if exc is None and (final or "").startswith("(guest loop error:"):
+        exc = orchestrator.GuestLoopError(final)
+    if type(exc).__name__ not in _MODEL_ERRORS or not orchestrator.transient(exc):
+        return None
+    load_ = getattr(exc, "status", None) in (429, 529) or bool(_LOAD.search(str(exc)))
+    past = (it.get("history") or [{}])[-1]
+    if past.get("times", 0) >= (settings.plan_rate_limit_tries if load_ else FLAKY_TRIES):
+        return None
+    return _clip(str(exc), 200)
+
+
+def _rate_limited(it: dict, m: dict, why: str, job_id: str) -> None:
+    """The provider had no room or no answer: nothing was wrong with the item, so it goes
+    back to todo with its attempt handed back, and _drive waits before it starts anything
+    (_Pace). `limited` is how _drive knows."""
+    m["limited"] = why
+    if m.get("n_calls"):
+        it["trail"] = _trail_of(m, it["attempts"], "rate_limited")
+    entry = {"attempt": it["attempts"], "outcome": "rate_limited",
+             "error": f"the model provider did not answer: {why}", "progress": "",
+             "conversation_id": m.get("cid"), "at": _now(), "times": 1}
+    past = it.setdefault("history", [])
+    if past and past[-1].get("outcome") == "rate_limited":
+        # ten refusals in a row are one line, not the whole history
+        entry["times"] = past.pop().get("times", 0) + 1
+    past.append(entry)
+    it["history"] = past[-HISTORY_KEEP:]
+    it["attempts"] = max(0, it["attempts"] - 1)
+    it["status"], it["report"], it["last_error"] = "todo", None, entry["error"]
+    _emit_item(job_id, it)
+
+
+def _send_back(plan: dict, it: dict, rework: list[dict], cid, job_id: str) -> str | None:
+    """A reviewer's verdict: the items it names go back to todo with what to change, and
+    the reviewer itself waits for them and looks again. Returns why not, when an item has
+    been round often enough: then nothing moves and the reviewer's complaint stands."""
+    idx = index(plan)
+    named = [(idx[r["item"]], r["what"]) for r in rework if r["item"] in idx]
+    stuck = [d["id"] for d, _ in named if d.get("reworks", 0) >= settings.plan_review_rounds]
+    if stuck:
+        return (f"{', '.join(stuck)} still not right after {settings.plan_review_rounds} "
+                "review(s): " + "; ".join(f"{d['id']}: {what}" for d, what in named))
+    for d, what in named:
+        if d["status"] == "running":
+            continue                           # already at it again
+        d.setdefault("history", []).append(
+            {"attempt": d["attempts"], "outcome": "sent back",
+             "error": f"sent back by the review {it['id']}: {what}"[:500], "progress": "",
+             "conversation_id": d.get("conversation_id"), "at": _now()})
+        d["history"] = d["history"][-HISTORY_KEEP:]
+        d["guidance"] = (d.get("guidance", []) + [f"From the review ({it['id']}): {what}"]
+                         )[-GUIDANCE_KEEP:]
+        d["status"], d["report"], d["last_error"] = "todo", None, None
+        d["attempts"] = d["stalls"] = d["continues"] = 0
+        d["reworks"] = d.get("reworks", 0) + 1
+        _emit_item(job_id, d)
+    it.setdefault("history", []).append(
+        {"attempt": it["attempts"], "outcome": "sent back",
+         "error": "sent " + ", ".join(d["id"] for d, _ in named) + " back: look at what they "
+                  "changed since, and at the rest only if it could be affected",
+         "progress": "; ".join(f"{d['id']}: {what}" for d, what in named)[:SUMMARY_CHARS // 2],
+         "conversation_id": cid, "at": _now()})
+    it["history"] = it["history"][-HISTORY_KEEP:]
+    it["attempts"] = max(0, it["attempts"] - 1)
+    it["status"], it["report"], it["last_error"] = "todo", None, None
+    _emit_item(job_id, it)
+    return None
 
 
 def _budget_stop(it: dict, plan: dict, final: str, cid, job_id: str) -> None:
@@ -1594,8 +2302,8 @@ def _no_report_cause(stop: str | None, rounds, m: dict) -> tuple[str | None, str
     if stop == "dead_end":
         last = ((m.get("trail") or [{}])[-1] or {}).get("line")
         return "dead_end", (
-            f"its tools were withdrawn after {settings.dead_end_force_answer} failed or empty "
-            "tool calls in a row" + (f" (last call: {last})" if last else "")
+            f"its tools were withdrawn after {settings.dead_end_force_answer} rounds in a row "
+            "in which every tool call failed or found nothing" + (f" (last call: {last})" if last else "")
             + ", so it could not call plan_report")
     return None, NO_REPORT
 
@@ -1605,10 +2313,19 @@ async def _settle(plan: dict, it: dict, t: asyncio.Task, m: dict, job_id: str) -
     the attempt was stopped by the token budget: the caller pauses the run."""
     cid = m.get("cid")
     if t.cancelled():
-        return False                        # whoever cancelled it already set the status
+        # not by this runner (its own go through `closing`): the operator stopped the
+        # agent, so it is not started again behind their back
+        it["status"], it["last_error"] = "failed", "its agent was stopped"
+        _emit_item(job_id, it)
+        return False
     exc = t.exception()
     result = (t.result() or {}) if exc is None else {}
-    if isinstance(exc, BudgetExceeded) or result.get("stop") == "budget":
+    spent = isinstance(exc, BudgetExceeded) or result.get("stop") == "budget"
+    if (it.get("report") or {}).get("status") == "done" and (
+            spent or type(exc).__name__ in _MODEL_ERRORS):
+        # it had reported, and only its goodbye did not get through
+        exc = None
+    elif spent:
         _budget_stop(it, plan, result.get("final") or "", cid, job_id)
         return True
     from . import provider_balance
@@ -1618,6 +2335,15 @@ async def _settle(plan: dict, it: dict, t: asyncio.Task, m: dict, job_id: str) -
         _budget_stop(it, plan, result.get("final") or "", cid, job_id)
         it["last_error"] = provider_balance.reason() or "the model provider's balance is empty"
         return True
+    if "insufficient_quota" in str(exc) and (it.get("report") or {}).get("status") != "done":
+        # a 429 that says the account has no credit: the same as a 402
+        _budget_stop(it, plan, "", cid, job_id)
+        it["last_error"] = m["no_credit"] = "the model provider's account is out of credit"
+        return True
+    refused = _not_its_fault(it, exc, result.get("final") or "")
+    if refused and (it.get("report") or {}).get("status") != "done":
+        _rate_limited(it, m, refused, job_id)
+        return False
     rep = it.get("report") or {}
     final = ""
     if exc is None:
@@ -1643,6 +2369,12 @@ async def _settle(plan: dict, it: dict, t: asyncio.Task, m: dict, job_id: str) -
             free = outcome == "cap" and it.get("continues", 0) < CAP_CONTINUES
     if status != "blocked" or blocked_on not in BLOCKED_ON:
         blocked_on = None
+    last = False                             # True: another attempt would change nothing
+    if status == "done" and rep.get("rework"):
+        err = _send_back(plan, it, rep["rework"], cid, job_id)
+        if err is None:
+            return spent
+        status, last = "failed", True
     if status in ("failed", "blocked"):
         err = err or summary or "the agent reported no reason"
         if blocked_on == "capability":
@@ -1664,7 +2396,7 @@ async def _settle(plan: dict, it: dict, t: asyncio.Task, m: dict, job_id: str) -
     if free:
         it["continues"] = it.get("continues", 0) + 1
         it["attempts"] = max(0, it["attempts"] - 1)
-    if status == "failed" and (free or it["attempts"] < plan["attempts_max"]):
+    if status == "failed" and not last and (free or it["attempts"] < plan["attempts_max"]):
         it["status"] = "todo"               # retried on the next tick
     else:
         it["status"] = status
@@ -1679,7 +2411,7 @@ async def _settle(plan: dict, it: dict, t: asyncio.Task, m: dict, job_id: str) -
                                  "rollup": it["result_summary"] or ""})
         else:
             bus.publish(job_id, {"type": "error", "node_id": cid, "message": err or status})
-    return False
+    return spent
 
 
 async def _nudge(root_id: int, it: dict, m: dict) -> None:
@@ -1778,16 +2510,26 @@ a small unblocking fix directly (a missing stub, a name clash, a wrong path).
    saves an explicit checklist and runs one agent per item in this project, on
    this host, under this project's egress policy, dependencies respected. The
    result says what this host can and cannot do (services, desktop, browser,
-   packages, internet) and warns about items that need what it lacks or hang on
-   too many hard dependencies: fix those with plan_fix before they run.
-2. Monitor: call plan_status with wait_seconds (e.g. 300). It returns when an
-   item changes state, a message arrives for you, or the wait runs out, and
-   shows every item's status, its agent's conversation id, and its result or
-   error. Keep calling it until the run is finished. This is the only way to
+   packages, internet) and warns about items that need what it lacks, hang on
+   too many hard dependencies, or change the same file at the same time: fix
+   those with plan_fix before they run.
+   When you already know the split (the operator listed the parts, or you worked
+   them out), pass your own `items` instead: no planner is called. Give an item a
+   `check` (a command that proves it) wherever one exists. Its agent cannot
+   finish before that passes. For work where a mistake is expensive pass
+   review=true: reviewers read the items' work and send back what is wrong.
+2. Monitor: call plan_status with wait_seconds (e.g. 300). until="change"
+   returns at any change, "problem" when an item fails or blocks, "settled" when
+   the run is over; a message for you ends any wait. With more than about ten
+   items wait for "problem". It shows every item's status, what the running ones
+   are doing now, and each result or error. Keep calling it until the run is
+   finished. This is the only way to
    wait: run_code with a sleep is refused (it blocks, dies at 300 s and cannot
    see the plan).
 3. Steer running items: send_message to item:<id> (or its conversation id) to
-   correct, unblock or inform it the moment you see it drift.
+   correct, unblock or inform it the moment you see it drift. plan_status
+   item=<id> shows its calls so far. If it is beyond steering, plan_fix retry
+   stops it and starts it again with your guidance; cancel stops it for good.
 4. Fix every failed or blocked item, right away, with plan_fix:
    - Read why it stopped (plan_status shows the error and how far it got;
      read the files it wrote if that helps). Work out the actual cause.
@@ -1812,11 +2554,16 @@ a small unblocking fix directly (a missing stub, a name clash, a wrong path).
      other items' work must not wait for every one of them: plan_fix edit with
      soft_deps (the items it only follows) lets it run with what finished and
      report the gaps.
-   plan_fix restarts the run if it had stopped. Keep going until every item is
-   done or skipped. Exception: every {pause_tokens} tokens the run PAUSES for the
-   operator's review (running turns finish, nothing new starts). Then report
-   where it stands and stop; only the operator resumes it. Go to the operator ONLY for what agents cannot do at all:
-   a credential or account, money, a decision that is genuinely theirs. While
+   plan_fix restarts the run if it had stopped, also when the plan's pull request
+   was filed already: work you accept, retry or add then goes into a new request
+   that replaces it. The request carries the result of the project's tests on the
+   merged branch. If they failed, add an item that fixes them (it starts from the
+   merged work). A run a server restart interrupted goes on with plan_fix resume.
+   Keep going until every item is done or skipped. Exception: every {pause_tokens}
+   tokens the run PAUSES for the operator's review (running turns finish, nothing
+   new starts). Then report where it stands and stop; only the operator resumes
+   it. Go to the operator ONLY for what agents cannot do at all: a credential or
+   account, money, a decision that is genuinely theirs. While
    a run is live never park on that question: nobody watches the plan while you
    wait. Put open questions in your final report; if one truly cannot wait,
    ask_user hands control back after about two minutes with the question left
@@ -1844,7 +2591,7 @@ def orchestrator_prompt(project: str | None) -> str:
 
 
 
-FIX_ACTIONS = ("retry", "edit", "add", "skip", "accept")
+FIX_ACTIONS = ("retry", "edit", "add", "skip", "cancel", "accept", "resume")
 FIX_TEARDOWN_WAIT = 300.0     # seconds a plan_fix waits for a closing run to end
 
 
@@ -1868,7 +2615,9 @@ async def fix(slug: str, *, action: str, item: str | None = None, **kw) -> str:
 async def _fix(slug: str, *, action: str, item: str | None = None,
                guidance: str = "", title: str = "", brief: str = "",
                depends_on=None, run: bool = True, summary: str = "",
-               soft_deps=None) -> str:
+               soft_deps=None, model: str | None = None, assignee: str | None = None,
+               check: str | None = None, files=None, reviews=None,
+               concurrency: int = 0) -> str:
     """The plan_fix tool: an orchestrator repairs its own plan instead of
     handing failures to the operator. retry = back to todo with guidance the
     next attempt reads (and its earlier attempts' history); edit = new
@@ -1877,7 +2626,12 @@ async def _fix(slug: str, *, action: str, item: str | None = None,
     no agent run (RUNS-07: two 'your work is done, just report it' retries
     cost 130-240k input tokens each). Items the runner blocked behind a fixed
     dependency are released, and a stopped run is relaunched when there is
-    work to do.
+    work to do. cancel = stop a running item for good (skip does the same to one that
+    has not started); a retry of a running item stops it and starts it again with the
+    guidance. resume = go on with a run that was stopped or cut off by a restart.
+
+    `model`, `assignee`, `check`, `files` and `reviews` go with add, edit and retry; an
+    empty string takes one away. `concurrency` changes how many items run at once.
 
     `soft_deps` (add / edit) names the dependencies the item only follows: it
     runs once they settle however they ended, with a brief that lists the ones
@@ -1888,10 +2642,22 @@ async def _fix(slug: str, *, action: str, item: str | None = None,
     if action not in FIX_ACTIONS:
         return f"error: action must be one of {', '.join(FIX_ACTIONS)}"
     guidance = " ".join((guidance or "").split())[:SUMMARY_CHARS]
+    extra = {k: v for k, v in (("model", model), ("assignee", assignee), ("check", check),
+                               ("files", files), ("reviews", reviews)) if v is not None}
     try:
         async with edit(slug) as plan:
             idx = index(plan)
-            if action == "add":
+            missing = [str(r) for r in reviews or () if str(r) not in idx]
+            if missing:
+                return f"error: no item {', '.join(missing)} to review"
+            if concurrency:
+                plan["max_concurrent"] = max(1, min(int(concurrency),
+                                                    settings.plan_concurrent_cap))
+            if action == "resume":
+                if slug in _driving:
+                    return "error: the plan is running already"
+                run, what = True, f"resuming: {_progress(plan)}"
+            elif action == "add":
                 if not (title or brief):
                     return "error: add needs a title and a brief"
                 soft = [str(d) for d in (soft_deps or [])]
@@ -1899,10 +2665,10 @@ async def _fix(slug: str, *, action: str, item: str | None = None,
                 bad = [d for d in deps if d not in idx]
                 if bad:
                     return f"error: no item {', '.join(bad)} to depend on"
-                if len(plan["items"]) >= MAX_ITEMS:
-                    return f"error: the plan already has {MAX_ITEMS} items"
+                check_size(len(plan["items"]) + 1)
                 it = new_item(plan, title=title or brief[:80], brief=brief, depends_on=deps,
                               soft_deps=soft)
+                apply_item_edit(plan, it, extra)
                 if guidance:
                     it["guidance"] = [guidance]
                 plan["items"].append(it)
@@ -1912,9 +2678,9 @@ async def _fix(slug: str, *, action: str, item: str | None = None,
                 if it is None:
                     known = ", ".join(idx) or "none"
                     return f"error: no item {item!r} (items: {known})"
-                if it["status"] == "running" and action != "edit":
+                if it["status"] == "running" and action in ("accept", "skip"):
                     return (f"error: {it['id']} is running — send_message to item:{it['id']} "
-                            "to steer it, or wait for it to finish")
+                            "to steer it, wait for it to finish, or stop it with cancel")
                 if action == "retry":
                     if it["status"] == "done":
                         return f"error: {it['id']} is done; add a follow-up item instead"
@@ -1925,11 +2691,13 @@ async def _fix(slug: str, *, action: str, item: str | None = None,
                     if not guidance:
                         return ("error: retry needs guidance — what the next attempt must "
                                 "do differently (a bare retry fails the same way)")
+                    apply_item_edit(plan, it, extra)
+                    was = " (its running agent is stopped first)" if it["status"] == "running" else ""
                     it["fixes"] = it.get("fixes", 0) + 1
                     it["guidance"] = (it.get("guidance", []) + [guidance])[-GUIDANCE_KEEP:]
                     it["status"], it["report"], it["attempts"], it["stalls"] = "todo", None, 0, 0
-                    it["continues"], it["blocked_on"] = 0, None
-                    what = f"{it['id']} back to todo (re-dispatch {it['fixes']}/{MAX_FIXES})"
+                    it["continues"], it["blocked_on"], it["reworks"] = 0, None, 0
+                    what = f"{it['id']} back to todo (re-dispatch {it['fixes']}/{MAX_FIXES}){was}"
                 elif action == "edit":
                     patch = {k: v for k, v in (("title", title), ("brief", brief)) if v}
                     if depends_on is not None or soft_deps is not None:
@@ -1941,13 +2709,16 @@ async def _fix(slug: str, *, action: str, item: str | None = None,
                         patch["depends_on"] = [str(d) for d in depends_on]
                     if soft_deps is not None:
                         patch["soft_deps"] = [str(d) for d in soft_deps]
-                    if not patch and not guidance:
-                        return ("error: edit needs a title, brief, depends_on, soft_deps or "
-                                "guidance")
+                    patch.update(extra)
+                    if not patch and not guidance and not concurrency:
+                        return ("error: edit needs something to change: title, brief, depends_on, "
+                                "soft_deps, model, assignee, check, files, reviews or guidance")
                     apply_item_edit(plan, it, patch)
                     if guidance:
                         it["guidance"] = (it.get("guidance", []) + [guidance])[-GUIDANCE_KEEP:]
-                    what = f"{it['id']} edited"
+                    what = f"{it['id']} edited" + (
+                        " (its running agent keeps the old task: send_message to steer it, or "
+                        "retry to start it again)" if it["status"] == "running" else "")
                 elif action == "accept":
                     if it["status"] == "done":
                         return f"error: {it['id']} is already done"
@@ -1956,6 +2727,13 @@ async def _fix(slug: str, *, action: str, item: str | None = None,
                         return ("error: accept needs a summary — what you verified "
                                 "(the command that passed, the files that exist). "
                                 "It becomes the item's result")
+                    await plan_branches.catch_up(slug, plan, it)
+                    work = it.get("work") or {}
+                    marked = (plan_checks.unresolved(work["key"], work.get("merging"))
+                              if work.get("key") else [])
+                    if marked:
+                        return (f"error: {it['id']} still has conflict markers in "
+                                f"{', '.join(marked[:8])}; retry it to settle them")
                     now = _now()
                     it["status"], it["last_error"] = "done", None
                     it["report"] = {"status": "done", "summary": proof, "at": now,
@@ -1967,21 +2745,37 @@ async def _fix(slug: str, *, action: str, item: str | None = None,
                          "progress": proof[:SUMMARY_CHARS // 2],
                          "conversation_id": it.get("conversation_id"), "at": now})
                     it["history"] = it["history"][-HISTORY_KEEP:]
+                    await plan_branches.mark(plan, it)
                     what = f"{it['id']} accepted as done"
-                else:                                   # skip
-                    it["status"], it["last_error"] = "skipped", guidance or "skipped by the orchestrator"
-                    what = f"{it['id']} skipped"
+                else:                                   # skip, cancel
+                    if it["status"] in SETTLED:
+                        return f"error: {it['id']} is {it['status']} already"
+                    ran = it["status"] == "running"
+                    word = "cancelled" if action == "cancel" else "skipped"
+                    it["status"], it["last_error"] = "skipped", guidance or f"{word} by the orchestrator"
+                    after = [x["id"] for x in plan["items"] if it["id"] in x["depends_on"]
+                             and x["status"] not in SETTLED]
+                    what = f"{it['id']} {word}" + (
+                        "; its agent is being stopped, and what it wrote so far "
+                        + ("stays on its branch, out of the pull request"
+                           if plan_branches.on(plan) else "stays in the project") if ran else "") + (
+                        f". {', '.join(after)} will run without its work" if after else "")
             _break_cycles(plan["items"])                # an edited depends_on may loop
             released = release_blocked(plan)
             live = slug in _driving                     # its next tick reads this edit
             job_id = plan.get("job_id") if live else None
-            has_work = any(i["status"] == "todo" for i in plan["items"])
+            # finished work that no pull request holds is work too: the run files it
+            has_work = (any(i["status"] == "todo" for i in plan["items"])
+                        or bool(plan_branches.unfiled(plan)))
             if (action == "accept" and not live and not has_work
                     and plan.get("status") == "failed"
                     and all(i["status"] in SETTLED for i in plan["items"])):
-                plan["status"] = "done"     # the last failure was accepted: nothing to run
+                # the last failure was accepted: nothing to run
+                plan["status"], plan["interrupted"] = "done", None
     except LookupError:
         return "error: this project has no plan — call orchestrate first"
+    except ValueError as e:                             # an agent, a model or a size refused
+        return f"error: {e}"
     if job_id:
         for r in released:
             _emit_item(job_id, r)
@@ -2059,6 +2853,37 @@ async def _head_rollup(root_id) -> str | None:
 
 
 STATUS_LINE_CHARS = 240     # per-item result/error in the overview; `item` shows it whole
+STATUS_FULL_ITEMS = 24      # past this many, the overview has one line per item that matters
+UNTIL = ("change", "problem", "settled")
+
+
+def _now_line(m: dict | None) -> str | None:
+    """What a running item is doing at this moment, from its live record."""
+    if not m:
+        return None
+    now = time.monotonic()
+    if m.get("queued"):
+        return f"waiting to start ({m['queued']})"
+    if m.get("busy"):
+        return f"waiting for the model provider ({m['busy']}); nothing for you to fix"
+    if m.get("cid") is None:
+        return "starting: getting its copy of the project and its box"
+    busy = [c for c in m.get("trail") or [] if c["id"] in (m.get("calls") or {})]
+    if busy:
+        doing = f"{busy[-1]['line']} (for {int(now - m.get('in_flight_at', now))} s)"
+    else:
+        last = (m.get("trail") or [{}])[-1].get("line")
+        doing = "thinking" + (f" (last did: {last})" if last else "")
+    return (f"{doing}; {m.get('n_calls', 0)} call(s) in {int(now - m.get('started', now)) // 60} "
+            f"min, last sign of life {int(now - m['last_activity'])} s ago")
+
+
+def _live_record(it: dict) -> dict | None:
+    return (_live_items.get(it.get("conversation_id")) or {}).get("m")
+
+
+def _seconds(n: float) -> str:
+    return f"{int(n)} s" if n < 120 else f"{int(n // 60)} min"
 
 
 def _clip(text: str, n: int = STATUS_LINE_CHARS) -> str:
@@ -2066,8 +2891,34 @@ def _clip(text: str, n: int = STATUS_LINE_CHARS) -> str:
     return t if len(t) <= n else t[:n - 1] + "…"
 
 
+def _brief_items(plan: dict) -> list[str]:
+    """The overview of a big plan: what runs and what needs somebody in full, the rest as
+    lists of ids. 200 items in full are far more than one result may hold."""
+    by: dict[str, list[dict]] = {}
+    for it in plan["items"]:
+        by.setdefault(it["status"], []).append(it)
+    lines = []
+    for st in ("failed", "blocked", "running"):
+        for it in by.get(st, []):
+            tries = f" attempts {it['attempts']}" if it.get("attempts") else ""
+            lines.append(f"- {it['id']} [{_state(it)}]{tries} {_clip(it['title'], 80)}")
+            say = (_now_line(_live_record(it)) if st == "running" else it.get("last_error"))
+            if say:
+                lines.append(f"    {'now' if st == 'running' else 'error'}: {_clip(say, 160)}")
+    recent = sorted((it for it in by.get("done", []) if it.get("result_summary")),
+                    key=lambda i: (i.get("report") or {}).get("at") or "")[-5:]
+    if recent:
+        lines.append("Last to finish:")
+        lines += [f"- {it['id']} {_clip(it['title'], 60)}: {_clip(it['result_summary'], 160)}"
+                  for it in reversed(recent)]
+    for st, word in (("done", "Done"), ("skipped", "Skipped"), ("todo", "Still to run")):
+        if by.get(st):
+            lines.append(f"{word} ({len(by[st])}): {', '.join(it['id'] for it in by[st])}")
+    return lines
+
+
 def _status_text(plan: dict, running: bool, rollup: str | None, why: str,
-                 notes=()) -> str:
+                 notes=(), waiting: dict | None = None) -> str:
     """One compact block per item, so a 20+ item plan fits in one result (a
     22-item run truncated at 26k and hid its own second half: harness fault
     #1). plan_status item=<id> gives an item's full detail."""
@@ -2088,7 +2939,23 @@ def _status_text(plan: dict, running: bool, rollup: str | None, why: str,
         lines.append("PAUSED for the operator's review (" + (plan.get("paused_reason") or
                      "token checkpoint") + "). Only the operator can resume it: tell them "
                      "what state the plan is in and stop; plan_fix cannot relaunch it.")
-    for it in plan["items"]:
+    if plan.get("interrupted") and not running:
+        lines.append(f"The run was {plan['interrupted']}. Nothing is lost and no attempt was "
+                     "spent: plan_fix resume (or Resume on the Plan panel) goes on with it.")
+    if waiting:
+        left = max(0.0, waiting["until"] - time.monotonic())
+        lines.append(f"The model provider is not taking requests ({waiting['why']}). "
+                     f"Nothing new starts for {_seconds(left)}; no attempt is spent, and there "
+                     "is nothing for you to fix.")
+    late = ([it["id"] for it in plan_branches.unfiled(plan)]
+            if not running and plan["status"] != "paused" else [])
+    if late:
+        lines.append(f"Finished but in no pull request yet: {', '.join(late[:20])}. plan_fix "
+                     "resume files it.")
+    big = len(plan["items"]) > STATUS_FULL_ITEMS
+    if big:
+        lines += _brief_items(plan)
+    for it in plan["items"] if not big else ():
         who = f" @{it['assignee']}" if it.get("assignee") else ""
         mdl = f" model {it['model']}" if it.get("model") else ""
         cid = f" conv {it['conversation_id']}" if it.get("conversation_id") else ""
@@ -2098,6 +2965,10 @@ def _status_text(plan: dict, running: bool, rollup: str | None, why: str,
             lines.append(f"    result: {_clip(it['result_summary'])}")
         if it.get("last_error") and it["status"] != "done":
             lines.append(f"    error: {_clip(it['last_error'])}")
+        if it["status"] == "running" and (now := _now_line(_live_record(it))):
+            lines.append(f"    now: {_clip(now)}")
+        if it.get("check_result"):
+            lines.append(f"    check: {_clip(plan_checks.line(it['check_result']), 160)}")
         work = it.get("work") or {}
         if work.get("key"):
             # a branches run: the item's files are in its copy, not in the project
@@ -2142,6 +3013,22 @@ def _item_text(it: dict) -> str:
                 if it.get("continues") else "")
              + (f" · conv {it['conversation_id']}" if it.get("conversation_id") else ""),
              f"\n# Brief\n{it.get('brief') or '(none)'}"]
+    m = _live_record(it) if it["status"] == "running" else None
+    if m:
+        lines.insert(2, f"now: {_now_line(m)}")
+        calls = [c["line"] + (" (error)" if c.get("err") else "") for c in m.get("trail") or []]
+        if calls:
+            lines.insert(3, "last calls: " + " | ".join(calls[-8:]))
+        if m.get("wrote"):
+            lines.insert(4, "wrote so far: " + _paths_line(list(m["wrote"])))
+    if it.get("check"):
+        lines.append(f"\n# Check\n{it['check']}")
+        res = it.get("check_result")
+        if res:
+            lines.append(plan_checks.line(res) + (
+                f"\n{res['output'].strip()}" if not res.get("ok") and res.get("output") else ""))
+    if it.get("reviews"):
+        lines.append(f"reviews: {', '.join(it['reviews'])}")
     if it.get("result_summary"):
         lines.append(f"\n# Result\n{it['result_summary']}")
     if it.get("last_error"):
@@ -2182,26 +3069,42 @@ async def _status_notes(slug: str, plan: dict) -> list[str]:
     return lint(plan, open_only=True) + capabilities.item_warnings(open_, caps)
 
 
+def _trouble(plan: dict) -> set[str]:
+    return {it["id"] for it in plan["items"] if it["status"] in ("failed", "blocked")}
+
+
 async def status(slug: str, *, wait_seconds: int = 0, cid: int | None = None,
-                 item: str | None = None) -> str:
+                 item: str | None = None, until: str = "change") -> str:
     """The plan_status tool: the checklist as it stands, after waiting (up to
     wait_seconds, capped) for it to change or for a message to arrive for the
     caller. Waiting on a running plan is how an orchestrator supervises one
-    without burning a model call every few seconds."""
+    without burning a model call every few seconds. `until` is what ends the wait:
+    any "change", a "problem" (an item failed or blocked that had not when the wait
+    began), or "settled" (the run is over). With `item`, that item's detail; a wait
+    then ends when it has settled."""
+    if until not in UNTIL:
+        return f"error: until must be one of {', '.join(UNTIL)}"
     wait = max(0, min(int(wait_seconds or 0), settings.plan_status_max_wait))
     plan, running = load(slug), is_running(slug)
     if plan is None:
         return "error: this project has no plan — call orchestrate first."
     if item:
-        it = index(plan).get(str(item).strip())
-        if it is None:
+        iid = str(item).strip()
+        if iid not in index(plan):
             return f"error: no item {item!r} (items: {', '.join(index(plan))})"
-        return _item_text(it)
+        deadline = time.monotonic() + wait
+        while (running and time.monotonic() < deadline and not await _pending_for(cid)
+               and index(plan).get(iid, {}).get("status") in ("todo", "running")):
+            await asyncio.sleep(min(STATUS_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+            plan, running = load(slug) or plan, is_running(slug)
+        it = index(plan).get(iid)
+        return _item_text(it) if it else f"error: item {iid} was deleted while you waited"
     why = "No wait requested."
     if wait and running:
-        start = _fingerprint(plan, running)
+        start, had = _fingerprint(plan, running), _trouble(plan)
         deadline = time.monotonic() + wait
-        why = f"Waited {wait}s; nothing changed."
+        why = f"Waited {wait}s; " + {"change": "nothing changed.", "problem": "no new problem.",
+                                     "settled": "the run is still going."}[until]
         while time.monotonic() < deadline:
             if await _pending_for(cid):
                 why = "A message arrived for you; you get it right after this result."
@@ -2209,8 +3112,16 @@ async def status(slug: str, *, wait_seconds: int = 0, cid: int | None = None,
             await asyncio.sleep(min(STATUS_POLL_SECONDS,
                                     max(0.0, deadline - time.monotonic())))
             plan, running = load(slug) or plan, is_running(slug)
-            if _fingerprint(plan, running) != start:
-                why = "The plan changed." if running else "The run finished."
+            if not running:
+                why = "The run finished."
+                break
+            new = _trouble(plan) - had
+            if until == "problem" and new:
+                why = f"New trouble: {', '.join(sorted(new))}."
+                break
+            if until == "change" and _fingerprint(plan, running) != start:
+                why = "The plan changed."
                 break
     rollup = None if running else await _head_rollup(plan.get("root_id"))
-    return _status_text(plan, running, rollup, why, await _status_notes(slug, plan))
+    return _status_text(plan, running, rollup, why, await _status_notes(slug, plan),
+                        _waits.get(slug))

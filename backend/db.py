@@ -699,6 +699,11 @@ async def init_db() -> None:
             mcols = [r["name"] for r in await cur.fetchall()]
         if mcols and "model" not in mcols:
             await db.execute("ALTER TABLE messages ADD COLUMN model TEXT")
+        # ...and `deepseek_reasoning`: the thinking behind a DeepSeek answer, which its
+        # API wants back on every later turn (agent/model._openai_messages). Goes to
+        # DeepSeek alone and is never shown. NULL: another provider's answer, or none kept.
+        if mcols and "deepseek_reasoning" not in mcols:
+            await db.execute("ALTER TABLE messages ADD COLUMN deepseek_reasoning TEXT")
         # tool_calls gained `message_id`: which assistant reply this call
         # belongs to. Without it a past turn's tool work cannot be replayed
         # into the model-facing history (timestamps are second-resolution and

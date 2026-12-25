@@ -1121,6 +1121,7 @@ async def _run_chat_turn(conversation_id: int, ephemeral: bool,
 
         sink = db_tool_sink(db, conversation_id)
         pending_tool: dict = {}
+        reasoning = None      # of the answer, kept with it (messages.deepseek_reasoning)
         # the text between the tool calls is kept after the turn (an incognito
         # turn keeps nothing: it is wiped, and these rows would outlive it)
         rec = narration.Recorder(db, conversation_id, enabled=not ephemeral)
@@ -1132,6 +1133,7 @@ async def _run_chat_turn(conversation_id: int, ephemeral: bool,
                     # a 402 reaches here as the guest loop's wrapped error text;
                     # the operator reads the plain "balance is empty" line
                     final_content = provider_balance.tidy(event["content"])
+                    reasoning = event.get("reasoning")
                     continue
                 # the guest loop runs with on_tool_call=None, so persist tool_calls
                 # here by pairing each tool (args) event with its tool_result.
@@ -1164,9 +1166,9 @@ async def _run_chat_turn(conversation_id: int, ephemeral: bool,
         # operator sent during the final answer goes back in `final`
         late = await agentmsg.close_operator_inbox(conversation_id)
         cur = await db.execute(
-            "INSERT INTO messages (conversation_id, role, content, model) "
-            "VALUES (?, 'assistant', ?, ?)",
-            (conversation_id, final_content, model_name),
+            "INSERT INTO messages (conversation_id, role, content, model, deepseek_reasoning) "
+            "VALUES (?, 'assistant', ?, ?, ?)",
+            (conversation_id, final_content, model_name, reasoning),
         )
         await _link_tool_calls(db, conversation_id, tools_before, cur.lastrowid)
         await db.commit()
@@ -1232,7 +1234,10 @@ async def _run_chat_turn(conversation_id: int, ephemeral: bool,
         # `late +`: the normal path may have closed already and then failed
         late = late + await agentmsg.close_operator_inbox(conversation_id)
         if not answer_published:
-            bus.publish(chan, _final_event(conversation_id, content, late))
+            # said to whoever watches, not kept: the transcript's row is the bare marker
+            note = await _plan_note(conversation_id)
+            bus.publish(chan, _final_event(
+                conversation_id, f"{content}\n{note}" if note else content, late))
         raise
     except Exception as exc:  # surfaced to any tail rather than lost
         msg = _error_text(exc)
@@ -2072,6 +2077,15 @@ async def answer_ask(conversation_id: int, body: AskAnswer,
     if got == "invalid":
         raise HTTPException(status_code=422, detail="answers do not match the questions")
     return {"ok": True}
+
+
+async def _plan_note(conversation_id: int) -> str | None:
+    """A plan this chat launched runs on after the chat is stopped: say so."""
+    from . import plan
+    try:
+        return await plan.still_running_note(conversation_id)
+    except Exception:  # noqa: BLE001 — a missing note must not break the stop
+        return None
 
 
 def _stop(conversation_id: int) -> bool:

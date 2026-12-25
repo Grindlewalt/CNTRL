@@ -103,9 +103,10 @@ class Guest:
         try:
             while (ev := await g.events.get()) is not None:
                 yield ev
-            out = run.result()
+            out = run.result()            # the answer, or (the answer, its reasoning)
+            out, *why = out if isinstance(out, tuple) else (out,)
             stop = {"stop": "budget"} if budget_mod.get(op_id).over() else {}
-            yield {"type": "final", "content": out, **stop}
+            yield {"type": "final", "content": out, **stop, **({"reasoning": why[0]} if why else {})}
         finally:
             self.now -= 1
             run.cancel()

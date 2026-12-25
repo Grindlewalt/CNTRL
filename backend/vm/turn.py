@@ -161,7 +161,9 @@ async def run_agent_turn(conversation_id, system_prompt, history, *, tools=None,
             late = await agentmsg.close_operator_inbox(conversation_id) if inbox else []
             if late:
                 final = {**final, "undelivered": late}
-            bus.publish(chan, {**final, "conversation_id": conversation_id})
+            # its reasoning is for whoever stores the answer, never for a watcher
+            shown = {k: v for k, v in final.items() if k != "reasoning"}
+            bus.publish(chan, {**shown, "conversation_id": conversation_id})
             yield final
     finally:
         agentslots.leave(op_id)

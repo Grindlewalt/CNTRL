@@ -140,8 +140,8 @@ async def test_a_dead_end_says_the_tools_were_withdrawn_and_spends_the_attempt(
     assert len(seen["i1"]) == 2 and i1["continues"] == 0 and i1["attempts"] == 2
     assert i1["status"] == "failed"
     assert i1["last_error"] == (
-        f"its tools were withdrawn after {settings.dead_end_force_answer} failed or empty "
-        "tool calls in a row (last call: run_code pytest -q tests/test_b.py), "
+        f"its tools were withdrawn after {settings.dead_end_force_answer} rounds in a row "
+        "in which every tool call failed or found nothing (last call: run_code pytest -q tests/test_b.py), "
         "so it could not call plan_report")
     assert [x["outcome"] for x in i1["history"]] == ["dead_end", "dead_end"]
     assert "its tools were withdrawn" in _section(seen["i1"][1])

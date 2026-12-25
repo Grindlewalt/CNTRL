@@ -29,6 +29,7 @@ from .auth import require_user
 # one marker for "the operator stopped this", shared with the chat path so a
 # stopped run and a stopped turn read identically in a transcript
 from .chat import INTERRUPTED_MARKER
+from .compaction import _message
 from .config import settings
 from .db import get_db, launcher, open_conversation
 from .memory import assemble_system_prompt, get_active_project
@@ -492,9 +493,11 @@ async def _headless(agent: dict, task: str, active, seen: dict, *,
             more["rewrite_rules"] = False
 
         async def turn(history: list[dict], rounds: int):
-            """One pass of the loop: (its answer, why it ended if not on that)."""
+            """One pass of the loop: (its answer, why it ended if not on that, the
+            reasoning to store with the answer)."""
             nonlocal rec
-            rec, final, stop = narration.Recorder(db, conversation_id), "", None
+            rec = narration.Recorder(db, conversation_id)
+            final, stop, reasoning = "", None, None
             async for event in run_agent_turn(conversation_id, system_prompt, history,
                                               tools=tools, model_name=mdl,
                                               base_url=burl, max_iterations=rounds,
@@ -507,19 +510,21 @@ async def _headless(agent: dict, task: str, active, seen: dict, *,
                     on_event(event)
                 if event["type"] == "final":
                     final, stop = event["content"], event.get("stop")
-            return final, stop
+                    reasoning = event.get("reasoning")
+            return final, stop, reasoning
 
         history = [{"role": "user", "content": task}]
         # `stop`: why the loop ended other than an answer (loop.py "stop")
-        final_content, stop = await turn(history, cap)
+        final_content, stop, reasoning = await turn(history, cap)
         rounds, ended = await turn_outcome(db, conversation_id, stop, final_content)
         fix = check(final_content) if check is not None and ended != "budget" else None
         if fix:
-            await rec.link(await _say(db, conversation_id, "assistant", final_content))
+            await rec.link(await _say(db, conversation_id, "assistant", final_content, reasoning))
             await _say(db, conversation_id, "user", fix)
-            history += [{"role": "assistant", "content": final_content},
+            history += [_message({"role": "assistant", "content": final_content,
+                                  "reasoning": reasoning}),
                         {"role": "user", "content": fix}]
-            again, _ = await turn(history, REPAIR_ROUNDS)
+            again, _, reasoning = await turn(history, REPAIR_ROUNDS)
             final_content = agentresults.with_block(final_content, again)
         # its own agents may still be at work: this run is not over before they
         # are, and what they found is part of what it hands back
@@ -530,7 +535,7 @@ async def _headless(agent: dict, task: str, active, seen: dict, *,
             detached.tainted, detached.nav = True, detached.nav or nav
         elif late_taint:
             broker.child_taint(budget_mod.active_op_id.get(), nav)
-        await rec.link(await _say(db, conversation_id, "assistant", final_content))
+        await rec.link(await _say(db, conversation_id, "assistant", final_content, reasoning))
         await subagents.run_ended(db, conversation_id, "done", tainted=tainted or late_taint)
         return {"conversation_id": conversation_id, "agent": agent["name"],
                 "final": final_content, "stop": stop,
@@ -552,10 +557,11 @@ async def _headless(agent: dict, task: str, active, seen: dict, *,
         await db.close()
 
 
-async def _say(db, conversation_id: int, role: str, content: str) -> int:
+async def _say(db, conversation_id: int, role: str, content: str,
+               reasoning: str | None = None) -> int:
     cur = await db.execute(
-        "INSERT INTO messages (conversation_id, role, content) VALUES (?, ?, ?)",
-        (conversation_id, role, content))
+        "INSERT INTO messages (conversation_id, role, content, deepseek_reasoning) "
+        "VALUES (?, ?, ?, ?)", (conversation_id, role, content, reasoning))
     await db.commit()
     return cur.lastrowid
 
@@ -744,7 +750,7 @@ async def _run_interactive(conversation_id: int, agent: dict, task: str,
     started = time.monotonic()
     db = None
     rec = None       # the run's narration recorder (narration.py)
-    final_content, error = "", None
+    final_content, reasoning, error = "", None, None
     try:
         db = await get_db()
         await subagents.run_started(db, conversation_id)
@@ -768,13 +774,13 @@ async def _run_interactive(conversation_id: int, agent: dict, task: str,
                                           on_tool_call=db_tool_sink(db, conversation_id)):
             await rec.feed(event)
             if event["type"] == "final":
-                final_content = event["content"]
+                final_content, reasoning = event["content"], event.get("reasoning")
             else:
                 bus.publish(chan, event)
         late, late_taint = await subagents.join(
             conversation_id, lambda ev: bus.publish(chan, ev))
         final_content += late
-        await rec.link(await _say(db, conversation_id, "assistant", final_content))
+        await rec.link(await _say(db, conversation_id, "assistant", final_content, reasoning))
         await subagents.run_ended(
             db, conversation_id, "done",
             tainted=broker.take_ended_taint(f"guest:{conversation_id}")[0] or late_taint)

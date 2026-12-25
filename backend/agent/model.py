@@ -172,22 +172,42 @@ async def record_model_call(conversation_id: int | None, model_name: str,
         await db.close()
 
 
-def _openai_messages(messages: list[dict], deepseek: bool = False) -> list[dict]:
+# What goes to DeepSeek as the reasoning of a reply that has none to send. Always the
+# same words, so the cached prefix holds.
+REASONING_NOTE = "[harness: no reasoning is available for this reply]"
+
+
+def replays_reasoning(model_name: str | None, base_url: str | None = None) -> bool:
+    """Whether a turn on this model sends stored reasoning back: only one that goes to
+    DeepSeek's own API does (compaction.assemble puts it into the history for it)."""
+    try:
+        route = providers.resolve(model_name, base_url)
+    except providers.ProviderError:
+        return False
+    return route.kind == "openai" and _is_deepseek_endpoint(route.base_url)
+
+
+def _openai_messages(messages: list[dict], reasoning: bool = False) -> list[dict]:
     """Drop the opaque per-provider replay state (adapters.py) — an
-    OpenAI-compatible endpoint may reject unknown message fields. DeepSeek's own is
-    its reasoning_content, which it wants back with every reply of a turn that uses
-    tools (api-docs.deepseek.com/guides/thinking_mode); without it the model starts
-    each round having forgotten why it made the last call. Only the loop's messages
-    of the running turn carry it: stored history has no replay state, so it never
-    crosses turns."""
-    if not any("provider_blocks" in m for m in messages):
+    OpenAI-compatible endpoint may reject unknown message fields.
+
+    `reasoning` is a DeepSeek request with tools and thinking on. That API wants the
+    reasoning_content of every earlier reply back, whole, this turn's and the turns'
+    before it, and answers 400 when it is missing
+    (api-docs.deepseek.com/guides/thinking_mode). Not every reply in a history has
+    one: the record of a past turn's tool work, a dead turn replayed, a summary's
+    acknowledgement, an answer from another provider or from before it was kept.
+    Those say so in its place (REASONING_NOTE), which leaves a replayed call the tool
+    call it is: its output is untrusted and belongs in a tool message."""
+    if not reasoning and not any("provider_blocks" in m for m in messages):
         return messages
     out = []
     for m in messages:
         blocks = m.get("provider_blocks") or {}
         m = {k: v for k, v in m.items() if k != "provider_blocks"}
-        if deepseek and blocks.get("kind") == "deepseek":
-            m["reasoning_content"] = blocks["reasoning_content"]
+        if reasoning and m.get("role") == "assistant":
+            own = blocks.get("reasoning_content") if blocks.get("kind") == "deepseek" else None
+            m["reasoning_content"] = own if isinstance(own, str) else REASONING_NOTE
         out.append(m)
     return out
 
@@ -228,7 +248,7 @@ class ModelClient:
 
         payload: dict = {
             "model": name,
-            "messages": _openai_messages(messages, _is_deepseek_endpoint(base)),
+            "messages": _openai_messages(messages),
             "max_tokens": settings.model_max_tokens,
             "temperature": settings.model_temperature if temperature is None else temperature,
             "stream": True,
@@ -254,35 +274,63 @@ class ModelClient:
                         else "max_tokens")
             payload[key_name] = max_tokens
         _merge_extra(payload, extra)
+        deepseek = _is_deepseek_endpoint(base)
+        # an earlier round of this turn was refused over its reasoning (below)
+        unthinking = deepseek and any(
+            (m.get("provider_blocks") or {}).get("thinking") == "disabled" for m in messages)
+        if unthinking:
+            _stop_thinking(payload)
+        reasoning = bool(deepseek and tools and not unthinking
+                         and (payload.get("thinking") or {}).get("type") != "disabled")
+        if reasoning:
+            payload["messages"] = _openai_messages(messages, reasoning=True)
 
         # a failed attempt is asked again, a provider that refuses calls for a while
         # is waited out (adapters.retrying)
         raw: dict | None = None
-        async for ev in retrying(lambda: self._stream_once(base, key, payload),
-                                 _who(base, name)):
-            if ev["type"] in ("token", "think", "retry"):
-                yield ev
-            else:
-                raw = ev
+        while True:
+            try:
+                async for ev in retrying(lambda: self._stream_once(base, key, payload),
+                                         _who(base, name)):
+                    if ev["type"] in ("token", "think", "retry"):
+                        yield ev
+                    else:
+                        raw = ev
+                break
+            except ModelError as e:
+                if not reasoning or e.status != 400 or "reasoning_content" not in str(e):
+                    raise
+                # it did not take the history's reasoning. Thinking is what needs it, and
+                # can be turned off: a plainer answer beats a chat that fails every turn
+                reasoning, unthinking = False, True
+                _stop_thinking(payload)
+                payload["messages"] = _openai_messages(messages)
+                yield {"type": "retry", "kind": "reasoning", "reason": (
+                    "DeepSeek did not accept the reasoning in this chat's history, asking "
+                    "again with thinking off for this turn")}
 
         assert raw is not None
         content = raw["content"]
         tcs = raw["tool_calls"]
         # recover native-markup tool calls the serving layer failed to parse —
         # DeepSeek's quirk only; another provider's text is left alone
-        if not tcs and _DSML_MARK in content and _is_deepseek_endpoint(base):
+        if not tcs and _DSML_MARK in content and deepseek:
             recovered = parse_dsml_tool_calls(content)
             if recovered:
                 tcs = recovered
                 content = dsml_prose(content)   # the markup was the tool call
+        # what the turn's next rounds need of this one (_openai_messages)
+        blocks = None
+        if unthinking:
+            blocks = {"kind": "deepseek", "thinking": "disabled"}
+        elif deepseek and raw.get("reasoning") is not None:
+            blocks = {"kind": "deepseek", "reasoning_content": raw["reasoning"]}
         yield {"type": "message", "content": content, "tool_calls": tcs,
                # present only on a reply the output cap cut off: the loop must
                # not take it for a finished answer (or run its last tool call)
                **({"finish_reason": "length"} if raw.get("finish_reason") == "length"
                   else {}),
-               **({"provider_blocks": {"kind": "deepseek",
-                                       "reasoning_content": raw["reasoning"]}}
-                  if raw.get("reasoning") and _is_deepseek_endpoint(base) else {}),
+               **({"provider_blocks": blocks} if blocks else {}),
                "usage": raw["usage"]}
 
     async def _stream_once(self, base: str, key: str, payload: dict) -> AsyncIterator[dict]:
@@ -339,10 +387,12 @@ class ModelClient:
                                              f"ended the reply with finish_reason {finish}",
                                              retryable=True)
                     delta = choices[0].get("delta") or {}
-                    rtxt = delta.get("reasoning_content") or delta.get("reasoning")
-                    if rtxt and isinstance(rtxt, str):
+                    own = delta.get("reasoning_content")
+                    rtxt = own or delta.get("reasoning") or own    # "" is an answer too
+                    if isinstance(rtxt, str):
                         reasoning.append(rtxt)
-                        yield {"type": "think", "text": rtxt}
+                        if rtxt:
+                            yield {"type": "think", "text": rtxt}
                     if delta.get("content"):
                         content_parts.append(delta["content"])
                         if not dsml and watch_dsml:
@@ -372,7 +422,7 @@ class ModelClient:
             raise ModelError("model stream ended before the reply was complete "
                              "(no [DONE] and no finish_reason)", retryable=True)
         yield {"type": "raw", "content": "".join(content_parts),
-               "reasoning": "".join(reasoning),
+               "reasoning": "".join(reasoning) if reasoning else None,
                "tool_calls": [tool_calls[i] for i in sorted(tool_calls)],
                "finish_reason": finish, "usage": usage}
 
@@ -429,6 +479,12 @@ def _merge_extra(payload: dict, extra: dict | None) -> None:
     for k, v in (extra or {}).items():
         if k not in _PROTECTED:
             payload[k] = v
+
+
+def _stop_thinking(payload: dict) -> None:
+    """DeepSeek's documented switch; the effort setting only means something with it on."""
+    payload["thinking"] = {"type": "disabled"}
+    payload.pop("reasoning_effort", None)
 
 
 # Back-compat alias: tests construct Model(api_key=...) and patch Model._stream_once.

@@ -1032,6 +1032,14 @@ def _cmd_line(cmd) -> str:
     return lines[0] if lines else ""
 
 
+def _edit_pairs(a: dict) -> list[tuple[list[str], list[str]]]:
+    """(old lines, new lines) of every edit in an edit_file call: its own, then the
+    ones in `more`. The arguments are the model's, so any of it may be odd."""
+    more = a.get("more")
+    return [(str(e.get("find", "")).splitlines(), str(e.get("replace", "")).splitlines())
+            for e in [a, *(more if isinstance(more, list) else [])] if isinstance(e, dict)]
+
+
 def result_hint(name: str, args, ok, result) -> str:
     """The few words after a finished call's title: what came back ("lines
     1-230 of 656", "20 matches in 3 files", "exit 0 · 40 lines", "+3 −1"),
@@ -1064,14 +1072,13 @@ def result_hint(name: str, args, ok, result) -> str:
         if n:
             return f"summary of {_plural(n, 'source')}"
     if name in ("edit_file", "local_edit_file") and ("find" in a or "replace" in a):
-        old = str(a.get("find", "")).splitlines()
-        new = str(a.get("replace", "")).splitlines()
         add = rem = 0
-        for ln in difflib.unified_diff(old, new, lineterm="", n=0):
-            if ln.startswith("+") and not ln.startswith("+++"):
-                add += 1
-            elif ln.startswith("-") and not ln.startswith("---"):
-                rem += 1
+        for old, new in _edit_pairs(a):
+            for ln in difflib.unified_diff(old, new, lineterm="", n=0):
+                if ln.startswith("+") and not ln.startswith("+++"):
+                    add += 1
+                elif ln.startswith("-") and not ln.startswith("---"):
+                    rem += 1
         return f"+{add} −{rem}"
     if name in ("write_file", "local_write_file"):
         return ""                      # the title already says how many lines
@@ -1788,9 +1795,8 @@ def tool_body(name: str, args, ok: bool | None, result: str | None,
         return "\n".join(f"[$error]{_esc(ln)}[/]" for ln in lines), more
     if name == "edit_file" and ("find" in a or "replace" in a):
         out = []
-        for ln in difflib.unified_diff(str(a.get("find", "")).splitlines(),
-                                       str(a.get("replace", "")).splitlines(),
-                                       lineterm="", n=2):
+        for ln in (ln for old, new in _edit_pairs(a)
+                   for ln in difflib.unified_diff(old, new, lineterm="", n=2)):
             if ln.startswith(("---", "+++")):
                 continue
             if ln.startswith("@@"):
