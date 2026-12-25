@@ -193,13 +193,26 @@ def describe(p: dict) -> str:
             f"{'yes' if c['packages'] else 'no'}")
 
 
+def default_choices() -> dict:
+    """The one set of default answers. Setup (the terminal, the web page,
+    --yes) and the profile the first use creates all take these: ask about new
+    sites; services and packages may be requested (each one still waits for the
+    operator); the shared box, or a container per project on a host that has
+    Docker boxes and no KVM, where the shared box cannot run."""
+    from .vm.lifecycle import docker_only_host
+    return {"network": "ask", "placement": "container" if docker_only_host() else "shared",
+            "services": True, "packages": True}
+
+
 def default_body(name: str = DEFAULT, **choices) -> dict:
     """A full profile body for the default setup creates (and the one the
-    first use creates when setup was skipped: every choice at its safe
-    value). The seed hosts are its allow list, the old shared baseline."""
+    first use creates when setup was skipped: every choice at its default,
+    default_choices). The seed hosts are its allow list, the old shared
+    baseline."""
     return {"name": name, "allow_hosts": sorted(set(settings.egress_seed_hosts)),
             "deny_hosts": [], "secrets": [], "auto_handle": True,
-            "box_image": "main", "box_mem_mb": None, **setup_fields(**choices)}
+            "box_image": "main", "box_mem_mb": None,
+            **setup_fields(**{**default_choices(), **choices})}
 
 
 def _legacy_rows(general_hosts: list[str]) -> dict[str, dict]:

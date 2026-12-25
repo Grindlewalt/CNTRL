@@ -22,7 +22,7 @@ from . import plan   # mark_interrupted at boot
 from . import storage_watch   # captured-context storage check
 from .agent.tools.registry import compile_registry
 from .auth import require_user
-from .config import settings, ensure_dirs
+from .config import settings, ensure_dirs, get_jwt_secret
 from .db import init_db
 from .version import __version__
 from .memory import ensure_memory_seeds
@@ -91,6 +91,7 @@ async def _announce_setup_link() -> None:
 async def lifespan(app: FastAPI):
     require_single_process()
     ensure_dirs()
+    get_jwt_secret()     # there from the first start: `cli link` and the doctor sign with it
     await init_db()
     await chat.sweep_ephemeral()     # incognito rows a crash left behind (ROBUST-19)
     await profiles_api.profiles.migrate_at_startup()  # WP2: one-time profiles migration
@@ -173,6 +174,8 @@ app.include_router(setup_api.router)
 app.include_router(devices_api.router)
 app.include_router(devices_api.pair_router)
 app.include_router(devices_api.cli_router)
+from . import locallink as _locallink   # one-time sign-in from this machine; the doctor's look inside
+app.include_router(_locallink.router)
 app.include_router(desk_api.ws_router)
 app.include_router(desk_api.router)
 app.include_router(browser_api.ws_router)

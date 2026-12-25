@@ -39,6 +39,7 @@ import asyncio
 import json
 import re
 
+from . import compaction
 from .db import get_db
 
 TITLE_CHARS = 60
@@ -59,6 +60,12 @@ NAMING = True
 _naming_tasks: set[asyncio.Task] = set()
 
 INTERRUPTED_PREFIX = "[Request interrupted"
+# the rollup a node is given when it was cut off (orchestrator.run_node on a
+# cancel, orchestrator.settle_lost_heads at boot): it ended, it did not answer
+CUT_OFF_ROLLUPS = ("stopped", "interrupted by a restart before it finished")
+# the error of a run that left no reason
+NO_ANSWER = "it ended without an answer (it crashed, or the server restarted under it)"
+ERROR_CHARS = 600
 
 
 # --- titles ---------------------------------------------------------------------
@@ -310,10 +317,15 @@ def title_of(r: dict, plans: Plans) -> str:
     return _fallback(r.get("summary"))
 
 
+def was_interrupted(r: dict) -> bool:
+    return r.get("last_role") == "assistant" and \
+        (r.get("last_head") or "").startswith(INTERRUPTED_PREFIX)
+
+
 def _ended_status(r: dict, plans: Plans) -> str:
-    """How a node that is not running ended. Errors are not persisted by the
-    turn paths (they go to the stream), so a transcript that ends on the
-    operator's/task's message is a turn that died."""
+    """How a node that is not running ended. A turn that died leaves an assistant
+    row saying so (chat._persist_failure, agents_run.record_failure); a
+    transcript that ends on the operator's/task's message died without a word."""
     p = plans.heads.get(r["id"])
     if p is not None:
         return p["status"] if p["status"] in ("done", "failed", "stopped") else "stopped"
@@ -322,13 +334,29 @@ def _ended_status(r: dict, plans: Plans) -> str:
         return "done"
     rollup = r.get("rollup")
     if rollup is not None:
+        if rollup in CUT_OFF_ROLLUPS:
+            return "stopped"
         return "failed" if rollup.startswith("error:") else "done"
     if r["kind"] == "head":
         return "stopped"         # no rollup and no budget: the job was lost
+    if was_interrupted(r):
+        return "stopped"
     if r.get("last_role") == "assistant":
-        return "stopped" if (r.get("last_head") or "").startswith(INTERRUPTED_PREFIX) \
-            else "done"
+        return "failed" if compaction.is_failed_turn(r.get("last_head")) else "done"
     return "failed"
+
+
+def error_of(r: dict, plans: Plans) -> str:
+    """Why a failed node failed, on one line."""
+    head = (r.get("last_head") or "").strip()
+    if r.get("last_role") == "assistant" and compaction.is_failed_turn(head):
+        for prefix in compaction.FAILED_TURN_PREFIXES:
+            head = head.removeprefix(prefix)
+        text = head.strip().removesuffix(")")
+    else:
+        text = ((plans.items.get(r["id"]) or {}).get("last_error")
+                or (r.get("rollup") or "").removeprefix("error:"))
+    return _cut(" ".join(text.split()), ERROR_CHARS) or NO_ANSWER
 
 
 def _branch_fields(r: dict, plans: Plans) -> None:
