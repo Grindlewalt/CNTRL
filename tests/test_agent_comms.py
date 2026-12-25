@@ -901,7 +901,7 @@ async def test_deleting_a_chat_that_spawned_an_agent_still_works(tmp_env):
     finally:
         await db.close()
 
-    assert (await delete_conversation(chat)) == {"ok": True}
+    assert (await delete_conversation(chat, {"username": "op"})) == {"ok": True}
 
     db = await get_db()
     try:
@@ -1177,7 +1177,7 @@ async def test_deleting_a_chat_keeps_the_messages_it_sent(tmp_env):
     finally:
         await db.close()
 
-    await delete_conversation(sender)
+    await delete_conversation(sender, {"username": "op"})
 
     db = await get_db()
     try:

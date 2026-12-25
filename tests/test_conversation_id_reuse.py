@@ -33,7 +33,7 @@ async def test_deleting_a_chat_detaches_its_usage(tmp_env):
     await init_db()
     cid = await _new_chat()
     ctxstore._heads[ctxstore._hkey(cid)] = ["a head"]
-    await chat.delete_conversation(cid)
+    await chat.delete_conversation(cid, {"username": "op"})
     assert await _q("SELECT conversation_id FROM model_calls") == [(None,)]
     assert await _q("SELECT conversation_id FROM turn_stats") == [(None,)]
     assert ctxstore._hkey(cid) not in ctxstore._heads
