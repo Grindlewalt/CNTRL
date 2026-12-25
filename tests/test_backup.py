@@ -140,6 +140,42 @@ def test_rclone_absent_status_says_so(tmp_env, monkeypatch):
         backup.run_backup()
 
 
+def test_the_timer_does_not_fail_every_hour_without_rclone(tmp_env, monkeypatch, capsys):
+    from backend import cli, doctor
+    monkeypatch.setattr(backup.shutil, "which", lambda name: None)
+    monkeypatch.setattr(backup.Path, "home", lambda: tmp_env)
+    cli.state_command("backup", ["--if-configured"])
+    assert "no remote" in capsys.readouterr().out
+    assert doctor._backup_stage()["ok"] is None              # off is not a problem
+    with pytest.raises(SystemExit):                          # by hand: what to do, in full
+        cli.state_command("backup", [])
+    err = capsys.readouterr().err
+    assert "Settings > Backup" in err and "rclone.org/downloads" in err
+
+    cfg = backup.load_config()
+    cfg["remote"] = "r:bk"
+    backup.save_config(cfg)
+    cli.state_command("backup", ["--if-configured"])         # returns: the unit succeeds
+    assert "NOT backed up" in capsys.readouterr().out
+    stage = doctor._backup_stage()                           # but it is not kept quiet
+    assert stage["ok"] is False and stage["optional"] and "rclone" in stage["fix"]
+    with pytest.raises(SystemExit):
+        cli.state_command("backup", [])
+
+
+def test_rclone_in_the_users_own_bin_is_found(tmp_env, monkeypatch):
+    # the way without root; a systemd service has ~/.local/bin not on its PATH
+    monkeypatch.setattr(backup.shutil, "which", lambda name: None)
+    monkeypatch.setattr(backup.Path, "home", lambda: tmp_env)
+    own = tmp_env / ".local" / "bin" / "rclone"
+    own.parent.mkdir(parents=True)
+    own.write_text("#!/bin/sh\n")
+    assert backup.rclone_path() is None                      # not a program yet
+    own.chmod(0o755)
+    assert backup.rclone_path() == str(own)
+    assert backup.status()["rclone"]["install_hint"] is None
+
+
 def test_next_scheduled_is_iso_utc(monkeypatch):
     out = '[{"next":1790212426795078,"unit":"cntrl-backup.timer"}]'
     monkeypatch.setattr(backup.subprocess, "run", lambda argv, **kw:

@@ -86,11 +86,13 @@ main() {
         || die "git is missing and there is no sudo — install git as root, then re-run"
       as_root="sudo"
     fi
-    if   command -v apt-get >/dev/null 2>&1; then $as_root apt-get update -q && $as_root apt-get install -y git
+    if   command -v apt-get >/dev/null 2>&1; then { $as_root apt-get update -q || true; } && $as_root apt-get install -y git
     elif command -v pacman  >/dev/null 2>&1; then $as_root pacman -S --needed --noconfirm git
     elif command -v dnf     >/dev/null 2>&1; then $as_root dnf install -y git
     else die "no apt-get, pacman or dnf here — install git yourself, then re-run"
-    fi
+    fi || die "git could not be installed (why is above); it is the one thing needed to fetch CNTRL.
+       On Arch, a 404 above means that the mirrors have moved on from this machine's
+       package database: a full system upgrade (sudo pacman -Syu) fixes that."
   fi
 
   if [ -e "$dir/.git" ]; then
