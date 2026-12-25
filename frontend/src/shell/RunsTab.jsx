@@ -34,6 +34,7 @@ export default function RunsTab({ project, chatJobs = [] }) {
                               running: j.running, kind: 'this chat' })),
     ...projectJobs.filter((j) => !seen.has(j.id))
       .map((j) => ({ id: j.id, title: j.summary, at: j.started_at, running: !j.done,
+                     failed: j.status === 'failed', error: j.error,
                      kind: j.agent_slug ? `@${j.agent_slug}` : j.kind })),
   ].sort((a, b) => (b.running - a.running) || String(b.at).localeCompare(String(a.at)))
 
@@ -48,8 +49,10 @@ export default function RunsTab({ project, chatJobs = [] }) {
           <li key={r.id} className={open === r.id ? 'open' : undefined}>
             <button type="button" className="dock-run" aria-expanded={open === r.id}
                     onClick={() => setOpen(open === r.id ? null : r.id)}>
-              <span className={`sh-dot ${r.running ? 'live' : 'ok'}`} aria-hidden="true" />
+              <span className={r.failed ? 'run-dot error' : `sh-dot ${r.running ? 'live' : 'ok'}`}
+                    aria-hidden="true" />
               <span className="ellipsis grow" title={r.title}>{r.title || `run #${r.id}`}</span>
+              {r.failed && <span className="small run-failed" title={r.error || ''}>failed</span>}
               <span className="dim small">{r.running ? 'running' : ago(r.at)}</span>
               <span className="dim small">{r.kind}</span>
             </button>
