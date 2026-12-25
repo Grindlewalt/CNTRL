@@ -589,7 +589,7 @@ def test_a_message_in_a_command_substitution_prints_its_answer(srv):
 
 def test_print_mode_uses_model_agent_and_the_latest_chat(cntrl, srv):
     cntrl("-p", "hi", "--model", "x/y", "--agent", "coder")
-    assert srv.posts[-1] == {"message": "hi", "project_mode": "none", "agent": "coder",
+    assert srv.posts[-1] == {"message": "hi", "project_mode": "own", "agent": "coder",
                              "model": "x/y"}
     srv.add(id=31)
     assert cntrl("-p", "-c", "go on", "--model", "x/y")[0] == 0

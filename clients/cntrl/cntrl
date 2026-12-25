@@ -17396,13 +17396,14 @@ async def run_and_wait(api: RunApi, body: dict, rend: Renderer, *, limit: float 
 
 
 def _new_run(args, prompt: str) -> dict:
-    """The POST /api/chat body of a new run. It always says which project, or none, so
-    runs side by side never follow whatever project the server has open."""
+    """The POST /api/chat body of a new run. It always says which project (a named agent's
+    own one unless another is asked for), or none, so runs side by side never follow
+    whatever project the server has open."""
     body: dict = {"message": prompt}
     if args.project:
         body.update(project=args.project, project_mode="pin")
     else:
-        body["project_mode"] = "none"
+        body["project_mode"] = "own" if getattr(args, "agent", None) else "none"
     for key in ("agent", "model"):
         if getattr(args, key, None):
             body[key] = getattr(args, key)

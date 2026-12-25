@@ -58,7 +58,7 @@ answering asks as today. Created from a full login only.
 - Exit codes: 0 done, 1 client/network/server error, 2 usage, 3 run failed, 4 stopped, 5 needs an answer,
   6 not logged in or needs a full login, 124 timed out, 130 ctrl+c.
 - `run` never waits forever on a question: it prints what is asked and exits 5; the run stays alive.
-- Always send `project` or `project_mode: "none"`, so parallel runs never follow the server's active project.
+- Always send `project`, or `project_mode: "none"` (`"own"` with a named agent: its own project, or none), so parallel runs never follow the server's active project.
 
 ## The interactive client
 

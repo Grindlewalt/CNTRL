@@ -21,6 +21,7 @@ from backend import chat as chat_mod
 from backend import pastelogin
 from backend import plan as plan_mod
 from backend.agent import budget
+from backend.config import settings
 from backend.main import app
 
 cn = load_client("cntrlcli_run_app")
@@ -125,6 +126,26 @@ async def test_run_show_continue_and_ps(cntrl):
     rows = json.loads((await cntrl("ps", "-a", "--json"))[1])
     assert {r["id"] for r in rows} == {run["id"] - 1, run["id"]}
     assert (await cntrl("show", "424242"))[0] == 1
+
+
+async def test_a_named_agent_works_in_its_own_project_and_no_run_in_the_open_one(
+        cntrl, client):  # noqa: F811
+    for slug, project in (("at-home", f"project: {SLUG}\n"), ("roaming", "")):
+        d = settings.agents_dir / slug
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "AGENT.md").write_text(f"---\nname: {slug}\ndescription: d\n{project}---\nHi.\n")
+    await client.post("/api/projects", json={"name": "Open", "summary": "o"})
+    assert (await client.post("/api/projects/open/load")).status_code == 200
+
+    async def project(*argv):
+        code, out, err = await cntrl("run", "--json", *argv, "go")
+        assert code == 0, err
+        return json.loads(out)["project"]
+
+    assert await project("--agent", "at-home") == SLUG
+    assert await project("--agent", "roaming") is None      # not "open"
+    assert await project("--agent", "at-home", "--project", "open") == "open"
+    assert await project() is None
 
 
 async def test_a_failed_run_exits_3_and_says_why(cntrl):
