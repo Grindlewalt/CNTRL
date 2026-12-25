@@ -337,7 +337,7 @@ export function describe(verb, host) {
   return `CNTRL is ${d} ${host || 'a page'}`;
 }
 
-// Settings → Add computer: "address=<host:port> code=<code>"
+// Settings > Access > Add computer: "address=<host:port> code=<code>"
 export function parseLoginLine(line) {
   const f = {};
   for (const part of String(line || '').trim().replace(/^['"`]|['"`]$/g, '').split(/\s+/)) {
@@ -348,7 +348,7 @@ export function parseLoginLine(line) {
     }
   }
   if (!f.address || !f.code) {
-    throw new VerbError("that doesn't look like the login line — expected 'address=<host:port> code=<code>' from Settings → Add computer");
+    throw new VerbError("that doesn't look like the login line — expected 'address=<host:port> code=<code>' from Settings > Access > Add computer");
   }
   return { address: f.address, code: f.code };
 }

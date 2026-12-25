@@ -499,8 +499,8 @@ async def on_frame(b: Browser, msg: dict) -> dict | None:
 def resolve(want: str | None) -> Browser:
     if not _browsers:
         raise BrowserError("no browser is connected. Tell the operator to open the "
-                           "CNTRL browser extension and pair it (Settings → Add "
-                           "computer gives the line to paste).")
+                           "CNTRL browser extension and pair it (Settings > Access > "
+                           "Add computer gives the line to paste).")
     if want:
         w = str(want).strip().lower()
         hit = [b for b in _browsers.values() if str(b.device_id) == w or b.name.lower() == w]

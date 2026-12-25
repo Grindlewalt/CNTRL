@@ -15,11 +15,11 @@ browser — in its own window, on sites you allow, while you can see and stop it
 
 ## Pair
 
-1. In CNTRL: **Settings → Add computer** → copy the `address=… code=…` line
+1. In CNTRL: **Settings > Access > Add computer**, copy the `address=… code=…` line
    (valid for 10 minutes, single use).
 2. In the extension: right-click the icon → **Options** → paste the line,
    optionally name the browser, **Pair**.
-3. In CNTRL: **Settings → Browser use** → grant the browser to a project
+3. In CNTRL: **Settings > Access > Browser use** → grant the browser to a project
    (**Read**, and **Act** if it may click and type). Nothing is granted by
    default.
 

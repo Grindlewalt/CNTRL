@@ -1,6 +1,6 @@
 """Devices: authorize a computer's CLI against the API with a pasted code.
 
-Settings -> Add computer (an authenticated browser session) mints a one-time
+Settings > Access > Add computer (an authenticated browser session) mints a one-time
 code and shows `address=<host:port> code=<code>`; `cntrl login` on the other
 machine posts the code to the address and receives a revocable device token
 (`backend/devicetokens.py`, stored sha256). The session that minted the code is
@@ -51,9 +51,9 @@ DESK_CLIENT = _first(_CLIENTS / "cntrl-desk" / "cntrl-desk", _CLIENTS / "jav3-de
 BROWSER_EXT = _CLIENTS / "jav3-browser"
 _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 _BAD_CODE = ("invalid or expired login code — generate a new one in "
-             "Settings → Add computer")
+             "Settings > Access > Add computer")
 
-_AGENT_CODE = ("this code is for a program or an agent: in Settings → Devices use "
+_AGENT_CODE = ("this code is for a program or an agent: use Settings > Access > "
                "Add computer instead, and log in with that code")
 
 # A Host header is a bracketed IPv6 literal or a DNS name / IPv4, plus an
@@ -334,7 +334,7 @@ async def revoke_self(actor: dict = Depends(require_any_actor)):
     token — there is no id parameter to point at another one."""
     if not actor.get("is_device"):
         raise HTTPException(status_code=400, detail="only a device token can "
-                            "revoke itself; use Settings → Devices")
+                            "revoke itself; use Settings > Access")
     await devicetokens.revoke(actor["device_id"])
     return {"ok": True, "stopped_turns": await _stop_device_turns(actor["device_id"])}
 

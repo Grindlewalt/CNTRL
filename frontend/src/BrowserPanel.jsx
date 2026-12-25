@@ -56,7 +56,7 @@ export default function BrowserPanel() {
         : data.browsers.length === 0 ? (
           <EmptyState>No browsers. Install the extension from{' '}
             <a href="/cli/cntrl-browser.zip">cntrl-browser.zip</a> and pair it with the
-            “Add computer” command.</EmptyState>
+            line from “Add computer” on this page.</EmptyState>
         ) : (
           <ul className="device-list desk-list">
             {data.browsers.map((b) => (
