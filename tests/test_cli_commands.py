@@ -81,7 +81,7 @@ async def test_tab_opens_the_argument_menu_and_enter_then_picks_from_it():
         await type_line(pilot, "/mo")
         await pilot.press("tab")
         await pilot.pause(0.1)
-        assert app.editor.text == "/models " and app.popup_items[0] == ("arg", "deepseek/deepseek-flash")
+        assert app.editor.text == "/model " and app.popup_items[0] == ("arg", "deepseek/deepseek-flash")
         await pilot.press("enter")
         assert await wait_for(lambda: app.model == "deepseek/deepseek-flash")
         assert app.editor.text == "" and top(app) == "Screen"

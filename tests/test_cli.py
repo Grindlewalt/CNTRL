@@ -362,10 +362,10 @@ async def test_tui_slash_popup_and_commands(cfg):
         await pilot.pause(0.3)
         await pilot.press("/", "m", "o")
         await pilot.pause(0.1)
-        assert app.popup_open() and app.popup_items[0] == ("cmd", "models")
+        assert app.popup_open() and app.popup_items[0] == ("cmd", "model")
         await pilot.press("tab")                 # takes an argument: completes, stays open
         await pilot.pause(0.1)
-        assert app.editor.text == "/models " and app.popup_items == [
+        assert app.editor.text == "/model " and app.popup_items == [
             ("arg", "deepseek/deepseek-flash")]
         await pilot.press("enter")
         await pilot.pause(0.3)
@@ -1325,7 +1325,7 @@ async def test_tui_security_tabs_and_queue_verdicts_after_confirm(cfg):
         assert await _until(pilot, lambda: scr.loaded["queue"] and scr.loaded["secrets"])
         await pilot.pause(0.1)
         # header counts: 1 host + 1 pending git request + 1 unacked alert
-        assert "Queue 3" in _text(scr.query_one("#sec-tab-queue"))
+        assert "Waiting 3" in _text(scr.query_one("#sec-tab-queue"))
         assert "Secrets 2" in _text(scr.query_one("#sec-tab-secrets"))
         assert scr.query_one("#sec-tab-queue").has_class("-on")
         rows = _rows(scr)
@@ -2844,13 +2844,13 @@ async def test_tui_new_commands_complete_and_are_in_help(cfg):
         assert ("arg", "default") in app.popup_items
         app.editor.text = "/export "
         await pilot.pause(0.1)
-        assert app.popup_items == [("arg", "default")]
+        assert app.popup_items == [("arg", "copy"), ("arg", "default")]
         app.editor.text = ""
         names = dict(app.unique_commands())
         for n in ("stop-all", "stop-a", "screenshot", "themes", "export"):
             assert n in names
         assert app.commands["stop-project"] is app.commands["stop-a"]
-        app.dispatch("/help")
+        app.dispatch("/help all")                    # /help itself is one short screen
         assert await _modal(pilot, app, "Help")
         md = app.top.text
         assert "/stop-all" in md and "/screenshot" in md and "/theme create" in md

@@ -51,7 +51,7 @@ async def test_help_dialog_uses_most_of_the_terminal():
     srv, app = make_app()
     async with app.run_test(size=(160, 40)) as pilot:
         await pilot.pause(0.3)
-        app.dispatch("/help")
+        app.dispatch("/help all")
         assert await wait_for(lambda: top(app) == "Help")
         await pilot.pause(0.2)
         assert app.screen.query_one("#dialog").size.width >= 100

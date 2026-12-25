@@ -81,8 +81,11 @@ async def test_help_and_the_home_screen_mention_them():
         assert "ctrl+x u" in hints and "permissions" in hints
         app.dispatch("/help")
         assert await wait_for(lambda: top(app) == "Help")
-        text = app.screen.text
-        assert "shift+tab" in text and "/permissions" in text and "ctrl+x u" in text
+        assert "shift+tab" in app.screen.text and "/mode" in app.screen.text
+        await pilot.press("escape")
+        app.dispatch("/help mode")                  # its other names and its key
+        assert await wait_for(lambda: top(app) == "Help")
+        assert "/permissions" in app.screen.text and "ctrl+x u" in app.screen.text
 
 
 async def test_the_default_is_explained_once_on_the_first_turn():

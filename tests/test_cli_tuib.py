@@ -533,10 +533,11 @@ async def test_persona_is_the_preset_picker_and_agents_is_the_page_TUI15():
         assert app.commands["persona"] is app.commands["agent"]
         assert app.commands["agents"] is app.commands["agents-view"]     # the page; jav3.2 P0
         assert app.commands["agents"].page == "agents"
-        assert "/agents" in app.commands["persona"].help
-        assert "/persona" in app.commands["agents"].help
-        names = [n for n, _ in app.unique_commands()]
-        assert "persona" in names and "agents" in names and "agents-view" not in names
+        assert "/agents" in app.commands["agent"].help
+        assert "/agent " in app.commands["agents"].help
+        names = [n for n, _ in app.unique_commands()]        # one word per thing: agent
+        assert "agent" in names and "agents" in names
+        assert "agents-view" not in names and "persona" not in names
         app.dispatch("/agents frontend")                     # the old spelling still takes a slug
         assert await _until(pilot, lambda: app.agent == "frontend")
         assert _top(app) == "ChatPage"                        # ...and is not the page
@@ -839,7 +840,7 @@ async def test_the_help_and_palette_list_every_security_tab_TUIB21():
         cmd = app.commands["security"]
         for tab in ("rules", "calls", "profiles"):
             assert tab in cmd.help and tab in cmd.usage
-        app.dispatch("/help")
+        app.dispatch("/help all")
         assert await _until(pilot, lambda: _top(app) == "Help")
         text = app.top.text                                # the plain form of the list
         assert "1-8" in text and "1-6" not in text
@@ -994,7 +995,7 @@ async def test_an_unreachable_server_is_not_an_all_clear():
         assert "nothing waits on you" not in " ".join(_rows(scr))
         assert any("could not load" in r for r in _rows(scr))
         tabs = str(scr.query_one("#sec-tab-queue").render())
-        assert "?" in tabs and "Queue 0" not in tabs
+        assert "?" in tabs and "Waiting 0" not in tabs
         assert "?" in str(scr.query_one("#sec-tab-secrets").render())
         assert _wrapped(sub, 76) <= scr.query_one("#sec-sub").size.height
 
