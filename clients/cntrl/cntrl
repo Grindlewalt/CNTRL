@@ -6950,6 +6950,13 @@ def build_tui(base: str, token: str, **kw):
             return "no project (shared box)"
         return "image builds (fixed policy)" if slug == IMAGE_BUILD else str(slug)
 
+    def _agent_said(r: dict) -> str:
+        """Why an agent asks, in its own short words (backend/reqsummary.py), escaped and
+        on one line; "" on a decided row or when it gave none."""
+        if r.get("status", "pending") not in ("pending", "fetched"):
+            return ""
+        return _esc(" ".join(str(r.get("agent_summary") or "").split()))
+
     def _shared_by(prof: dict) -> str:
         """Who a change to a profile's lists reaches: every project on it, by name."""
         users = [str(x) for x in _jlist(prof.get("projects"))]
@@ -7863,6 +7870,8 @@ def build_tui(base: str, token: str, **kw):
         def row_markup(e: dict, all_projects: bool = True, compact: bool = False) -> str:
             r, ts = e["raw"], row_ts(e.get("ts"))
             t = e["type"]
+            said = _agent_said(r)
+            said = f" [$text-muted]— {said}[/]" if said else ""
             if t == "call":
                 return calls_row(e, compact)
             if t == "rule":
@@ -7885,14 +7894,14 @@ def build_tui(base: str, token: str, **kw):
                 return (f"[$warning b]PR  [/] [$text-muted]{ts}[/] "
                         f"{_esc(pl.get('branch') or '?')} → main "
                         f"[$text-muted]· {n} agent{'s' if n != 1 else ''} · {files} files "
-                        f"in {_esc(r.get('project_slug') or '?')}[/]{err}")
+                        f"in {_esc(r.get('project_slug') or '?')}[/]{err}{said}")
             if t == "git":
                 what = ("connect remote " + str(r.get("message") or "")
                         if r.get("kind") == "remote"
                         else "commit “" + _short(r.get("message") or "", 60) + "”")
                 err = " [$error]failed last time[/]" if r.get("error") else ""
                 return (f"[$warning b]GIT [/] [$text-muted]{ts}[/] {_esc(what)} "
-                        f"[$text-muted]in {_esc(r.get('project_slug') or '?')}[/]{err}")
+                        f"[$text-muted]in {_esc(r.get('project_slug') or '?')}[/]{err}{said}")
             if t in ("alert", "log"):
                 sev = r.get("severity") or "info"
                 col = _SEV_COL.get(sev, "$text-muted")
@@ -7923,13 +7932,21 @@ def build_tui(base: str, token: str, **kw):
             if t == "runev":
                 return SecurityPage._row_runev(e, compact)
             if t in _ROWS:
-                return _ROWS[t](e)
+                return _ROWS[t](e) + said
             hosts = r.get("hosts") or []
             bound = (f"[$text-muted]→ {_esc(', '.join(hosts))}[/]" if hosts
                      else "[$warning]no web host bound — unusable[/]")
             return f"[b]{_esc(r.get('name') or '?')}[/]  {bound}"
 
         def detail_markup(self, e: dict | None) -> str:
+            text = self._detail(e)
+            said = _agent_said(e["raw"]) if e is not None else ""
+            if not said:
+                return text
+            keys, _, rest = text.partition("\n")        # under the keys, over the facts
+            return f"{keys}\n\n[$text-muted]the agent says:[/] {said}\n{rest.lstrip()}"
+
+        def _detail(self, e: dict | None) -> str:
             if e is None:
                 return ""
             r, t = e["raw"], e["type"]
@@ -9138,7 +9155,7 @@ def build_tui(base: str, token: str, **kw):
             mode = await self.app.pick(
                 f"Mute {ev.get('kind')}", [("badge", "Badge only", "counts here, never pings"),
                                            ("record", "Record only",
-                                            "filed in the log, out of the Queue")], "record")
+                                            "filed in the log, no longer waiting")], "record")
             if mode:
                 await self._send("PUT", "/api/notifications/settings",
                                  f"{ev.get('kind')}: {mode} only from now on",
