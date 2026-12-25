@@ -27,11 +27,9 @@ returned on the `final` event as `undelivered`.
 
 Queueing: a turn starts when the server has a slot for it (agentslots.py). Until
 then it yields `queued` events ({"type": "queued", "reason": ...}): one at once and
-one every QUEUE_BEAT_S, so whoever watches sees why nothing happens, and a
+one every agentslots.QUEUE_BEAT_S, so whoever watches sees why nothing happens, and a
 supervisor that counts silence as a stall (plan.py) does not.
 """
-QUEUE_BEAT_S = 15.0
-
 # Conversations with a turn in this function right now: the "is this node
 # running" answer for the agents tree and the node stream. Removed BEFORE the
 # channel's end marker is published, so a subscriber that saw the id here is
@@ -63,6 +61,13 @@ def let_go(conversation_id: int) -> None:
         return
     _kept.pop(conversation_id, None)
     bus.close_job(node_chan(conversation_id))
+
+
+def say_queued(conversation_id: int, reason: str) -> dict:
+    from .. import bus
+    ev = {"type": "queued", "reason": reason}
+    bus.publish(node_chan(conversation_id), ev)
+    return ev
 
 
 def node_chan(conversation_id: int) -> str:
@@ -117,10 +122,8 @@ async def run_agent_turn(conversation_id, system_prompt, history, *, tools=None,
     try:
         wait = 0.0
         while not await ticket.wait(wait):
-            ev = {"type": "queued", "reason": ticket.reason()}
-            bus.publish(chan, ev)
-            yield ev
-            wait = QUEUE_BEAT_S
+            yield say_queued(conversation_id, ticket.reason())
+            wait = agentslots.QUEUE_BEAT_S
         async for ev in guest_turn(
                 conversation_id, system_prompt, history,
                 rules=standing_rules_tail() if self_check else "",

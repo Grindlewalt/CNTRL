@@ -52,6 +52,7 @@ NUDGE_AT = 0.8            # of the time or the tokens: "wrap up"
 KEEP_DONE = 500           # finished children remembered; the rest is in agent_runs
 RESULT_ROOM = 10_500      # of the 12,000 characters a tool result may have
 TICK_S, NEWS_S, BEAT_S = 1.0, 2.0, 15.0
+POSTING = 0               # Child.mail while its row is being written
 
 
 class Share(budget_mod.Budget):
@@ -110,7 +111,7 @@ class Child:
     limit: str | None = None      # the limit of its own that ended it
     waiters: int = 0              # calls waiting for it now
     collected: bool = False       # its result has been handed over
-    mail: int | None = None       # ...or is this row in its parent's inbox
+    mail: int | None = None       # ...or is this row in its parent's inbox (or POSTING)
     done: asyncio.Event = field(default_factory=asyncio.Event)
 
     @property
@@ -468,7 +469,7 @@ def _workplace(project: str | None) -> str | None:
 
 # --- running --------------------------------------------------------------------------------
 
-_entering: dict[str, asyncio.Lock] = {}
+_doors: dict[str, list] = {}         # key -> [lock, how many are in or at it]
 
 
 @contextlib.asynccontextmanager
@@ -482,14 +483,19 @@ async def _workspace(key: str | None):
         return
     from . import orchestrator
     ws = orchestrator.job_workspace(key, top_level=True)
-    async with _entering.setdefault(key, asyncio.Lock()):
-        await ws.__aenter__()
+    door = _doors.setdefault(key, [asyncio.Lock(), 0])
+    door[1] += 1
     try:
-        yield
+        async with door[0]:
+            await ws.__aenter__()
+        try:
+            yield
+        finally:
+            await ws.__aexit__(None, None, None)
     finally:
-        await ws.__aexit__(None, None, None)
-        if not _entering[key].locked():
-            _entering.pop(key, None)
+        door[1] -= 1
+        if not door[1]:
+            _doors.pop(key, None)
 
 
 async def _crew(kids: list[Child], here: str | None, ready: asyncio.Event) -> None:
@@ -552,28 +558,35 @@ def _forget_old() -> None:
 async def _drive(kid: Child) -> None:
     """One child, from its place in the queue to its result."""
     from . import agentcopies, agents_run
-    res, err = None, None
+    res, err, lost = None, None, False
     # its own context: everything set here is seen by this child and what it starts
     runtime.spawn_depth.set(runtime.spawn_depth.get() + 1)
     budget_mod.active_budget.set(kid.budget)       # for when the parent's op is gone
     budget_mod.register(kid.op, kid.budget)
     try:
-        if kid.copy_key:
-            await agentcopies.create(kid.project, kid.batch, kid.copy_key, kid.copy_base)
-        async with _workspace(kid.copy_key):
-            run = asyncio.create_task(agents_run._run_headless(
-                kid.agent, kid.task, kid.project, opened=(kid.cid, kid.project),
-                shared=kid.shared, detached=kid.taint, on_event=kid.saw,
-                check=agentresults.checker(kid.schema),
-                **({"work_key": kid.copy_key} if kid.copy_key else {})))
-            try:
-                await _watch(kid, run)
-            finally:
-                if not run.done():
-                    run.cancel()
-                    await asyncio.wait({run})
-            if not run.cancelled():
-                res = run.result()
+        if kid.stopping:                # before it had a task to cancel
+            raise asyncio.CancelledError
+        async with agentslots.held(kid.op, budget_mod.active_op_id.get() or kid.op,
+                                   lambda why: vm_turn.say_queued(kid.cid, why)):
+            kid.started, kid.state = time.monotonic(), "running"
+            if kid.copy_key:
+                await agentcopies.create(kid.project, kid.batch, kid.copy_key, kid.copy_base)
+            async with _workspace(kid.copy_key):
+                run = asyncio.create_task(agents_run._run_headless(
+                    kid.agent, kid.task, kid.project, opened=(kid.cid, kid.project),
+                    shared=kid.shared, detached=kid.taint, on_event=kid.saw,
+                    check=agentresults.checker(kid.schema),
+                    **({"work_key": kid.copy_key} if kid.copy_key else {})))
+                try:
+                    await _watch(kid, run)
+                finally:
+                    if not run.done():
+                        run.cancel()
+                        await asyncio.wait({run})
+                    if not await agentcopies.bring_home(kid.copy_key):
+                        lost = True
+                if not run.cancelled():
+                    res = run.result()
     except asyncio.CancelledError:
         pass                    # stop(): the only one who cancels this, and only once
     except Exception as e:  # noqa: BLE001 — a child that dies is a result, not a crash
@@ -581,21 +594,19 @@ async def _drive(kid: Child) -> None:
         err = str(e) or repr(e)
     finally:
         budget_mod.release(kid.op)
+    if lost and err is None:
+        kid.limit = kid.limit or "its last changes could not be fetched from the box"
     await _finish(kid, res, err)
 
 
 async def _watch(kid: Child, run: asyncio.Task) -> None:
-    """Wait for the run, within its limits. The clock starts when it gets a slot, so
-    a long queue does not eat a short limit."""
+    """Wait for the run, within its limits. The clock starts when it has its slot,
+    so a long queue does not eat a short limit."""
     nudged = False
     while True:
         await asyncio.wait({run}, timeout=TICK_S)
         if run.done():
             return
-        if kid.started is None:
-            if agentslots.working(kid.op):
-                kid.started, kid.state = time.monotonic(), "running"
-            continue
         spent = (time.monotonic() - kid.started) / kid.seconds
         if spent >= 1:
             kid.limit = f"its time limit of {_took(kid.seconds)} ran out"
@@ -695,11 +706,26 @@ async def _post(kid: Child) -> None:
     if kid.collected or kid.mail is not None:
         return
     from . import agentmsg
+    kid.mail = POSTING
+    mid = None
     with _advisory("result", kid.cid):
-        kid.mail = await agentmsg.note(
+        mid = await agentmsg.note(
             to=kid.parent, sender=kid.cid, label=kid.name, trusted=not kid.taint.tainted,
             body=(f"Agent {kid.cid} (\"{kid.name}\"), which you started, has ended. "
                   f"{agentresults.HOW_TO_READ}\n" + agentresults.render([kid.result], 3600)))
+    kid.mail = mid
+    if kid.collected and mid is not None:       # taken by a wait while this was being written
+        await _unpost([mid])
+
+
+async def _unpost(mail: list[int]) -> None:
+    db = await get_db()
+    try:
+        await db.executemany("DELETE FROM agent_messages WHERE id = ? AND "
+                             "delivered_at IS NULL", [(m,) for m in mail])
+        await db.commit()
+    finally:
+        await db.close()
 
 
 # --- waiting and collecting -------------------------------------------------------------------
@@ -728,8 +754,10 @@ async def _until(kids: list[Child], *, any_: bool = False, seconds: float | None
         now = time.monotonic()
         if end is not None and now >= end:
             return f"Waited {_took(seconds)}."
-        if caller is not None and await agentmsg.waiting(
-                caller, but=[k.mail for k in _kids.values() if k.mail is not None]):
+        # its own children's results are not news here; one just being written cannot
+        # be told apart yet, so that round does not look
+        if caller is not None and not any(k.mail == POSTING for k in _kids.values()) \
+                and await agentmsg.waiting(caller, but=[k.mail for k in _kids.values()]):
             return "A message arrived for you; you get it right after this result."
         if beat is not None and now >= beat_at:
             beat({"type": "waiting", "for": [k.cid for k in kids if not k.over]})
@@ -757,23 +785,17 @@ async def _take(kids: list[Child], op: str | None) -> None:
     mail = []
     for k in kids:
         k.collected = True
-        if k.mail is not None:
-            mail.append((k.mail,))
+        if k.mail:
+            mail.append(k.mail)
         if k.taint.tainted:
             broker.child_taint(op, k.taint.nav)
     if mail:
-        db = await get_db()
-        try:
-            await db.executemany("DELETE FROM agent_messages WHERE id = ? AND "
-                                 "delivered_at IS NULL", mail)
-            await db.commit()
-        finally:
-            await db.close()
+        await _unpost(mail)
 
 
 async def _read_in_mail(kids: list[Child]) -> None:
     """Mark the ones whose result the parent has already had from its inbox."""
-    ids = {k.mail: k for k in kids if k.mail is not None and not k.collected}
+    ids = {k.mail: k for k in kids if k.mail and not k.collected}
     if not ids:
         return
     db = await get_db()
@@ -819,7 +841,9 @@ async def join(cid: int, beat=None) -> tuple[str, bool]:
     if not kids:
         return "", False
     with _waiting_for(kids):
-        await _until(kids, beat=beat)
+        # its own turn is over, but a batch child holds its slot until its run is
+        async with agentslots.parked(f"guest:{cid}"):
+            await _until(kids, beat=beat)
         await _take(kids, None)
     n = len(kids)
     return (f"\n\n[{n} agent{'' if n == 1 else 's'} this run had started ended after the answer "

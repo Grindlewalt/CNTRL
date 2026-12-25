@@ -568,6 +568,8 @@ async def settle(db, conversation_id: int, e: BaseException, rec=None) -> str:
     words = ""
     try:
         await db.rollback()             # the connection was cut off mid-statement
+        if rec is not None:
+            await rec.feed({"type": "tool"})        # keep what it was in the middle of saying
         words = await agentresults.last_words(db, conversation_id)
     except Exception:  # noqa: BLE001
         pass

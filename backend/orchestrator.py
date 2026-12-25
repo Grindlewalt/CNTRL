@@ -155,8 +155,10 @@ async def agent_slot(cid: int):
     workers. The turn that called deploy_agents gives its own up while it waits
     (broker._WAITING_TOOLS)."""
     from . import agentslots
+    from .vm.turn import say_queued
     op = f"guest:{cid}"
-    async with agentslots.held(op, budget_mod.active_op_id.get() or op):
+    async with agentslots.held(op, budget_mod.active_op_id.get() or op,
+                               lambda why: say_queued(cid, why)):
         yield
 
 

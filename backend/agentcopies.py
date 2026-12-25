@@ -260,6 +260,9 @@ async def _merge(db, row, into: str, files: list[str] | None, tainted: bool,
     data = await _blobs(w.git_dir, [theirs[p][1] for p in todo if p in theirs])
     res = {"applied": [], "deleted": []}
     held, refused = [], {p: "a link" if theirs[p][0] == _LINK else "not a file" for p in odd}
+    for p in [p for p in todo if p not in theirs and p not in before]:
+        refused[p] = "its name is not readable text"
+        todo.remove(p)
     flagged: list[str] = []
     for p in sorted(todo, key=lambda p: p not in theirs):       # deletions last
         try:

@@ -211,18 +211,19 @@ async def merge_tree(git_dir: Path, a: str, b: str) -> tuple[str, list[str]]:
     no paths. A conflicted tree holds the conflict markers in the files. The merge base
     is found from history, so both must descend from the job's base."""
     from . import gitsafe
+    # -z: a name that is not plain ASCII comes back as it is, not quoted
     rc, out, err = await gitsafe.git(git_dir, "merge-tree", "--write-tree", "--name-only",
-                                     a, b)
-    lines = out.split("\n")
+                                     "-z", a, b)
+    lines = out.split("\0")
     tree = lines[0].strip()
     if rc not in (0, 1) or len(tree) < 40:
         raise gitsafe.GitError(f"git merge-tree failed: {(err or out).strip()[:300]}")
     paths: list[str] = []
     if rc == 1:
         for ln in lines[1:]:
-            if not ln.strip():
+            if not ln:
                 break
-            paths.append(ln.strip())
+            paths.append(ln)
     return tree, paths
 
 
@@ -244,9 +245,9 @@ async def is_ancestor(git_dir: Path, anc: str, desc: str) -> bool:
 
 async def changed_files(git_dir: Path, a: str, b: str) -> list[str]:
     from . import gitsafe
-    _, out, _ = await gitsafe.git(git_dir, "diff-tree", "-r", "--name-only", "--no-renames",
-                                  a, b)
-    return [x for x in out.split("\n") if x]
+    _, out, _ = await gitsafe.git(git_dir, "diff-tree", "-r", "-z", "--name-only",
+                                  "--no-renames", a, b)
+    return [x for x in out.split("\0") if x]
 
 
 async def set_ref(git_dir: Path, ref: str, sha: str) -> None:

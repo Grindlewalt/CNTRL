@@ -33,6 +33,8 @@ import os
 
 from .config import settings
 
+QUEUE_BEAT_S = 15.0
+
 _turns: dict[str, str] = {}      # op_id -> the parent it counts against; every turn in here
 _entered: dict[str, int] = {}    # op_id -> enter() calls without their leave()
 _held: dict[str, str] = {}       # ...and the ones that hold a slot now
@@ -132,11 +134,16 @@ def enter(op: str, key: str) -> Ticket:
 
 
 @contextlib.asynccontextmanager
-async def held(op: str, key: str):
-    """Hold the slot of the turn `op` for longer than the turn: a job worker takes it
-    before it says it is running (orchestrator.agent_slot)."""
+async def held(op: str, key: str, on_wait=None):
+    """Hold the slot of the turn `op` from before the turn starts: a batch child, so
+    that nothing is prepared for one still queued and they start in order, and a job
+    worker. `on_wait(reason)` is called when it has to queue and every QUEUE_BEAT_S."""
+    ticket = enter(op, key)
     try:
-        await enter(op, key).wait()
+        while not ticket.granted.is_set():
+            if on_wait is not None:
+                on_wait(ticket.reason())
+            await ticket.wait(QUEUE_BEAT_S)
         yield
     finally:
         leave(op)
@@ -189,10 +196,6 @@ async def parked(op: str | None):
                     _held[op] = _turns[op]
                 else:
                     await _ask(Ticket(op, _turns[op], back=True)).wait()
-
-
-def working(op: str) -> bool:
-    return op in _held
 
 
 def queued(op: str) -> str | None:
