@@ -96,6 +96,7 @@ DEFAULT_KIND_MODES = {"docker_weak_isolation": "record", "provider_balance": "pi
 # added when it is read). A kind whose usual severity is critical is locked.
 KNOWN_KINDS = {
     "login_failed": "warn", "write_flag": "warn", "plan_paused": "warn",
+    "plan_interrupted": "warn",
     "backup_config_changed": "warn", "mcp_unpinned_tools": "warn",
     "skill_import_flag": "warn", "skill_pin_mismatch": "critical",
     "provider_balance": "warn", "harness_fault": "info",

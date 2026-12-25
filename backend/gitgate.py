@@ -573,6 +573,32 @@ async def create_merge_request(slug: str, *, job_id: str, branch: str, base_sha:
     return row
 
 
+async def withdraw_merge_request(slug: str, job_id: str) -> list[int]:
+    """Close the job's pending merge request because newer work of the same job is on its
+    way into a new one (plan_branches.integrate). Unlike a rejection it cleans nothing up:
+    the copies and branches are still in use. Returns the ids it closed."""
+    from . import gitea
+    db = await get_db()
+    try:
+        async with db.execute(
+                "SELECT * FROM git_requests WHERE project_slug = ? AND kind = 'merge' "
+                "AND status = 'pending' AND json_extract(payload, '$.job_id') = ?",
+                (slug, str(job_id))) as cur:
+            old = [dict(r) for r in await cur.fetchall()]
+        for r in old:
+            await db.execute(
+                "UPDATE git_requests SET status = 'rejected', error = ?, "
+                "decided_at = datetime('now') WHERE id = ? AND status = 'pending'",
+                ("replaced: the plan has newer work, which comes in a new request", r["id"]))
+        await db.commit()
+    finally:
+        await db.close()
+    if gitea.enabled():
+        for r in old:
+            await gitea.close_merge_mirror(slug, _payload(r), merged=False)
+    return [r["id"] for r in old]
+
+
 def _payload(row: dict) -> dict:
     try:
         return json.loads(row.get("payload") or "{}")

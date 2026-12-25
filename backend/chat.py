@@ -1231,7 +1231,10 @@ async def _run_chat_turn(conversation_id: int, ephemeral: bool,
         # `late +`: the normal path may have closed already and then failed
         late = late + await agentmsg.close_operator_inbox(conversation_id)
         if not answer_published:
-            bus.publish(chan, _final_event(conversation_id, content, late))
+            # said to whoever watches, not kept: the transcript's row is the bare marker
+            note = await _plan_note(conversation_id)
+            bus.publish(chan, _final_event(
+                conversation_id, f"{content}\n{note}" if note else content, late))
         raise
     except Exception as exc:  # surfaced to any tail rather than lost
         msg = _error_text(exc)
@@ -2066,6 +2069,15 @@ async def answer_ask(conversation_id: int, body: AskAnswer,
     if got == "invalid":
         raise HTTPException(status_code=422, detail="answers do not match the questions")
     return {"ok": True}
+
+
+async def _plan_note(conversation_id: int) -> str | None:
+    """A plan this chat launched runs on after the chat is stopped: say so."""
+    from . import plan
+    try:
+        return await plan.still_running_note(conversation_id)
+    except Exception:  # noqa: BLE001 — a missing note must not break the stop
+        return None
 
 
 def _stop(conversation_id: int) -> bool:

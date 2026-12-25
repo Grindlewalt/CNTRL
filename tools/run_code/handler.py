@@ -317,6 +317,16 @@ def _fsize_note(returncode: int, text: str) -> str:
     return ""
 
 
+def _ceiling() -> int:
+    """The longest this run may take: MAX_TIMEOUT, or what the host set for a command it
+    sent itself (guest/backend/server.py `check`). A model's call never sees the latter."""
+    try:
+        from backend import turnctx          # the guest's; the host has none
+        return turnctx.run_limit.get() or MAX_TIMEOUT
+    except (ImportError, AttributeError):
+        return MAX_TIMEOUT
+
+
 async def run(code: str = "", command: str = "", timeout_seconds: int = 0) -> str:
     if not getattr(settings, "in_guest", False):
         return ("error: run_code only executes inside the sandbox guest. The "
@@ -325,7 +335,7 @@ async def run(code: str = "", command: str = "", timeout_seconds: int = 0) -> st
     code, command = (code or "").strip(), (command or "").strip()
     if bool(code) == bool(command):
         return "error: pass exactly one of `code` (python) or `command` (shell)."
-    timeout = min(int(timeout_seconds) or DEFAULT_TIMEOUT, MAX_TIMEOUT)
+    timeout = min(int(timeout_seconds) or DEFAULT_TIMEOUT, _ceiling())
 
     slug = await toolctx.active_slug()
     if slug:

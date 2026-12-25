@@ -196,10 +196,11 @@ class Plans:
 
 
 def _plan_needs(plans: Plans, add) -> None:
+    from . import plan
     for p in plans.all:
-        if p.get("status") == "paused" and p.get("root_id"):
-            add(p["root_id"], 1, "plan paused for your review: "
-                                 + (p.get("paused_reason") or "resume it to go on"))
+        why = plan.waits(p)
+        if why and p.get("root_id"):
+            add(p["root_id"], 1, f"plan {why} (Resume on its Plan panel goes on with it)")
         for it in p["items"]:
             if it["status"] not in ("blocked", "failed"):
                 continue

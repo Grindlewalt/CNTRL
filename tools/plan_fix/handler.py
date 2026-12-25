@@ -4,8 +4,12 @@ from backend.agent.tools.toolctx import require_project
 
 async def run(action: str, item: str = "", guidance: str = "", title: str = "",
               brief: str = "", depends_on: list | None = None, run: bool = True,
-              summary: str = "", soft_deps: list | None = None) -> str:
+              summary: str = "", soft_deps: list | None = None, model: str | None = None,
+              assignee: str | None = None, check: str | None = None, files: list | None = None,
+              reviews: list | None = None, concurrency: int = 0) -> str:
     slug = await require_project()
     return await plan_mod.fix(slug, action=action, item=item or None, guidance=guidance,
                               title=title, brief=brief, depends_on=depends_on, run=run,
-                              summary=summary, soft_deps=soft_deps)
+                              summary=summary, soft_deps=soft_deps, model=model,
+                              assignee=assignee, check=check, files=files, reviews=reviews,
+                              concurrency=concurrency)

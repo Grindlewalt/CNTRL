@@ -350,11 +350,18 @@ class Settings(BaseSettings):
     recent_message_limit: int = 40
 
     # The explicit orchestrator (backend/plan.py): how many checklist items run
-    # at once (clamped to the funnel's fan-out cap), how many times a failed
-    # item is re-spawned, and how long an item may go without a tool call or a
-    # message before the runner nudges it (and, one window later, re-spawns it
-    # once). The tick is how often the runner reconciles operator edits.
-    plan_max_concurrent: int = 3
+    # at once, how many times a failed item is re-spawned, and how long an item
+    # may go without a tool call or a message before the runner nudges it (and,
+    # one window later, re-spawns it once). The tick is how often the runner
+    # reconciles operator edits.
+    # plan_max_concurrent is a new plan's default: 0 = from the host's cores and
+    # memory (plan.default_concurrency); a plan may ask for up to plan_concurrent_cap.
+    plan_max_concurrent: int = 0
+    plan_concurrent_cap: int = 64
+    # Items one plan may hold, and agents one run may start before it stops to ask
+    # the operator (a runaway guard: attempts are already bounded per item).
+    plan_max_items: int = 200
+    plan_max_spawns: int = 1000
     plan_attempts_max: int = 2
     plan_stall_seconds: int = 300
     # While a tool call is outstanding the item is working, not silent (a
@@ -363,6 +370,24 @@ class Settings(BaseSettings):
     # call counts as hung.
     plan_stall_call_seconds: int = 1800
     plan_tick_seconds: float = 5.0
+    # A cancelled attempt still hands its files home; its item starts again only
+    # when that is over. Past this long it is cancelled once more.
+    plan_close_seconds: float = 180.0
+    # The model provider answers 429 (or 529, overloaded): the item goes back to
+    # todo with its attempt returned and nothing new starts for this long, doubling
+    # up to the max each time the retry is refused too. After plan_rate_limit_tries
+    # refusals in a row the run pauses for the operator. This is what comes after
+    # model_busy_wait_seconds: a call waits that long by itself before it gives up.
+    plan_rate_limit_wait_seconds: float = 30.0
+    plan_rate_limit_wait_max: float = 900.0
+    plan_rate_limit_tries: int = 6
+    # An item's check command, and the tests on the merged branch before the pull
+    # request: how long one may run, and how many times a "done" that does not hold
+    # goes back to the same agent before the attempt counts as failed.
+    plan_check_timeout: int = 900
+    plan_check_tries: int = 3
+    # How many times a reviewer item may send the same item back.
+    plan_review_rounds: int = 2
     # Every plan item owns a block of plan_port_block ports on the shared box
     # (one network namespace for all items and projects), handed out round-robin
     # from plan_port_base so a server an item leaves running does not collide with

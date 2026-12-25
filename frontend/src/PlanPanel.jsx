@@ -72,7 +72,10 @@ export default function PlanPanel({ slug, state, setState }) {
   const makePlan = () => post('', { dump })
   const run = () => post('/run', {})
   const stop = () => post('/stop')
-  const todo = plan?.items.filter((it) => it.status === 'todo').length || 0
+  // finished work that no pull request holds is something to run too: the run files it
+  const todo = (plan?.items.filter((it) => it.status === 'todo').length || 0)
+    + (plan?.unfiled?.length || 0)
+  const waits = plan?.status === 'paused' || Boolean(plan?.interrupted)
   // how the run stands, at a glance: the list can be longer than the window
   const tally = { running: 0, failed: 0, blocked: 0, finished: 0 }
   for (const it of plan?.items || []) {
@@ -106,11 +109,18 @@ export default function PlanPanel({ slug, state, setState }) {
             {running
               ? <Button variant="ghost" onClick={stop} disabled={busy}>Stop</Button>
               : <Button onClick={() => run()} disabled={busy || !todo}>
-                  {plan.status === 'paused' ? 'Resume' : 'Run'}</Button>}
+                  {waits ? 'Resume' : 'Run'}</Button>}
           </div>
+          {plan.interrupted && !running && (
+            <div className="small plan-paused">
+              The run was {plan.interrupted}. Nothing is lost and no attempt was spent;
+              press Resume to go on with it.
+            </div>
+          )}
           {plan.status === 'paused' && (
             <div className="small plan-paused">
-              Paused for your review at {(plan.tokens_used || 0).toLocaleString()} tokens:
+              Paused for your review at {(plan.tokens_used || 0).toLocaleString()} tokens
+              {plan.paused_reason ? ` (${plan.paused_reason})` : ''}:
               every running turn finished and nothing new started. Look it over, then
               Resume; it pauses again after the same amount of new work.
             </div>

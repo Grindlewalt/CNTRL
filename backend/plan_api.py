@@ -33,6 +33,7 @@ class PlanDoc(BaseModel):
     attempts_max: int | None = None
     max_concurrent: int | None = None
     max_iterations: int | None = None
+    check: str | None = None               # tests on the merged branch; "" = none
 
 
 class ItemIn(BaseModel):
@@ -41,6 +42,9 @@ class ItemIn(BaseModel):
     depends_on: list[str] | None = None
     soft_deps: list[str] | None = None     # the subset of depends_on that only has to settle
     assignee: str | None = None
+    check: str | None = None               # must exit 0 before the item's "done" counts
+    files: list[str] | None = None         # what it changes, for the overlap warning
+    reviews: list[str] | None = None       # makes it a reviewer of these items
     status: str | None = None
     position: int | None = None
 
@@ -89,7 +93,7 @@ async def put_plan(slug: str, body: PlanDoc):
             plan = plan_mod.load(slug) or plan_mod.empty_plan()
             if body.title is not None:
                 plan["title"] = body.title.strip()[:120]
-            for k in ("attempts_max", "max_concurrent", "max_iterations"):
+            for k in ("attempts_max", "max_concurrent", "max_iterations", "check"):
                 if getattr(body, k) is not None:
                     plan[k] = getattr(body, k)
             plan_mod.replace_items(plan, body.items)
@@ -110,6 +114,7 @@ async def add_item(slug: str, body: ItemIn):
     try:
         async with plan_mod._lock(slug):
             plan = plan_mod.load(slug) or plan_mod.empty_plan()
+            plan_mod.check_size(len(plan["items"]) + 1)
             it = plan_mod.new_item(plan, title=body.title)
             plan["items"].append(it)
             plan_mod.apply_item_edit(plan, it, body.model_dump(exclude_none=True))
@@ -155,7 +160,8 @@ async def delete_item(slug: str, item_id: str):
 @router.post("/run")
 async def run_plan(slug: str, body: RunRequest):
     """Start the runner, detached: the response returns at once with the head
-    conversation to follow on /api/runs/{root_id}/stream."""
+    conversation to follow on /api/runs/{root_id}/stream. The same call resumes a plan
+    that is stopped, paused for review or interrupted by a restart."""
     await project_dir(slug)
     try:
         started = await plan_mod.start_run(slug, resume=True)
