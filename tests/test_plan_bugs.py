@@ -91,6 +91,58 @@ async def test_a_rate_limit_spends_no_attempt_and_blocks_nothing(client, monkeyp
     assert len(seen["i1"]) == 3
 
 
+async def test_a_provider_that_never_answers_pauses_the_run_and_blames_no_item(
+        client, monkeypatch):
+    from backend.vm.guest_turn import GuestLoopError
+    monkeypatch.setattr(settings, "plan_rate_limit_wait_seconds", 0.01)
+    monkeypatch.setattr(settings, "plan_rate_limit_tries", 3)
+    await _put(client, [{"title": "a", "brief": "a"}, {"title": "b", "brief": "b"},
+                        {"title": "c", "brief": "c", "depends_on": ["i1"]}], attempts_max=1)
+
+    async def limited(cid, attempt, text):
+        raise GuestLoopError("ModelError: model API 429: slow down")
+
+    p = await _run(client, monkeypatch, {"i1": limited, "i2": limited})
+    assert p["status"] == "paused" and "did not answer 3 times" in p["paused_reason"]
+    assert [(it["status"], it["attempts"]) for it in p["items"]] == [("todo", 0)] * 3
+
+
+async def test_a_429_for_an_empty_account_pauses_at_once(client, monkeypatch):
+    from backend.vm.guest_turn import GuestLoopError
+    await _put(client, [{"title": "a", "brief": "a"}], attempts_max=1)
+    seen: dict = {}
+
+    async def broke(cid, attempt, text):
+        raise GuestLoopError('ModelError: model API 429: {"code": "insufficient_quota"}')
+
+    p = await _run(client, monkeypatch, {"i1": broke}, seen)
+    assert p["status"] == "paused" and "out of credit" in p["paused_reason"]
+    assert len(seen["i1"]) == 1 and _by_id(p)["i1"]["attempts"] == 0
+
+
+@pytest.mark.parametrize("beat", [
+    {"type": "retry", "kind": "busy", "attempt": 2, "wait_s": 20, "reason": "429 busy"},
+    {"type": "queued", "reason": "queued: 24 agents working now"}])
+async def test_waiting_for_the_provider_or_a_place_is_not_a_stall(client, monkeypatch, beat):
+    monkeypatch.setattr(settings, "plan_stall_seconds", 0.2)
+    monkeypatch.setattr(settings, "plan_tick_seconds", 0.02)
+    await _put(client, [{"title": "a", "brief": "a"}], attempts_max=1)
+    now = []
+
+    async def turn(cid, system_prompt, history, **kw):
+        for _ in range(12):                 # three windows long, never silent for one
+            yield beat
+            await asyncio.sleep(0.05)
+        now.append(await plan_mod.status(SLUG))
+        await _report(cid, "done", "ok")
+        yield {"type": "final", "content": "ok"}
+
+    p = await _run(client, monkeypatch, {}, turn=turn)
+    it = _by_id(p)["i1"]
+    assert it["status"] == "done" and it["stalls"] == 0
+    assert "now: waiting" in now[0] and beat["reason"] in now[0]
+
+
 # --- 2: item:<id> stays inside the sender's project ------------------------------
 
 async def test_an_item_address_never_reaches_another_projects_item(client):

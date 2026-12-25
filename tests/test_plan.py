@@ -12,7 +12,7 @@ import json
 import httpx
 import pytest
 
-from backend import agentmsg, agents_run, orchestrator, runtime
+from backend import agentmsg, agents_run, gitsafe, orchestrator, runtime
 from backend import plan as plan_mod
 from backend.auth import hash_password
 from backend.config import settings
@@ -49,6 +49,8 @@ async def client(tmp_env, monkeypatch):
         await c.post("/api/projects", json={"name": "Alpha", "summary": "a"})
         yield c
     plan_mod._runs.clear()
+    plan_mod._locks.clear()             # a lock belongs to one event loop
+    gitsafe._locks.clear()
     plan_mod._live_items.clear()
 
 

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from backend import agents_run, gitgate, plan_checks, worktrees
+from backend import agents_run, gitgate, gitsafe, plan_checks, worktrees
 from backend import plan as plan_mod
 from backend.config import settings
 from backend.vm.guest_pkg import build_package_tar
@@ -344,6 +344,36 @@ async def test_a_copy_holds_every_file_its_commit_does(client, tmp_env):
     from backend import plan_branches
     rec = await plan_branches.finish_item(SLUG, "JOB", w.key)
     assert await worktrees.changed_files(w.git_dir, base, rec["sha"]) == ["new.txt"]
+
+
+@pytest.mark.parametrize("times,want", [(1, "done"), (99, "failed")])
+async def test_work_that_could_not_be_saved_never_goes_missing_quietly(
+        client, monkeypatch, times, want):
+    """The end of an attempt swallowed a failed snapshot: the item was done, and the pull
+    request was filed without its files."""
+    await _put(client, [{"title": "one", "brief": "o"}], attempts_max=1)
+    await _branches()
+    real, left = gitsafe.snapshot, [times]
+
+    async def full(git_dir, work_tree, ref, message, **kw):
+        if "end of attempt" in message and left[0] > 0:
+            left[0] -= 1
+            raise gitsafe.GitError("git add failed: No space left on device")
+        return await real(git_dir, work_tree, ref, message, **kw)
+    monkeypatch.setattr(gitsafe, "snapshot", full)
+
+    async def one(cid, attempt, text):
+        (_copy() / "one.txt").write_text("1\n")
+        await _report(cid, "done", "one")
+        return "ok"
+
+    p = await _run(client, monkeypatch, {"i1": one})
+    it = _by_id(p)["i1"]
+    assert it["status"] == want
+    if want == "done":
+        assert "one.txt" in await _git("ls-tree", "-r", "--name-only", p["merge"]["sha"])
+    else:
+        assert "No space left" in it["last_error"] and await _requests() == []
 
 
 async def test_a_waiting_request_keeps_its_branch_when_a_new_plan_takes_over(

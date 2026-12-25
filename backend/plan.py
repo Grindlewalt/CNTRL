@@ -1742,7 +1742,7 @@ async def _drive(slug: str, job_id: str, root_id: int, budget=None) -> str:
                             t.exception()                 # retrieved; nobody waits for it
                         need_flush, flush_cid = True, m.get("cid")
                         if iid in idx:
-                            await plan_branches.mark(plan, idx[iid])
+                            await plan_branches.secure(slug, plan, idx[iid], m)
                     elif now - since > settings.plan_close_seconds:
                         t.cancel()                        # it swallowed the first one
                         closing[iid] = (t, m, now)
@@ -1759,7 +1759,10 @@ async def _drive(slug: str, job_id: str, root_id: int, budget=None) -> str:
                         m_done = meta.pop(iid)
                         need_flush, flush_cid = True, m_done.get("cid")
                         _paused = await _settle(plan, idx[iid], t, m_done, job_id)
-                        await plan_branches.mark(plan, idx[iid])
+                        was = idx[iid]["status"]
+                        await plan_branches.secure(slug, plan, idx[iid], m_done)
+                        if idx[iid]["status"] != was:
+                            _emit_item(job_id, idx[iid])
                         if m_done.get("limited"):
                             spawned -= 1                  # it did not get to work
                             wait = pace.refused(len(tasks) + 1,
@@ -1770,8 +1773,9 @@ async def _drive(slug: str, job_id: str, root_id: int, budget=None) -> str:
                             pace.answered()
                         if _paused and not pausing:
                             from . import provider_balance
-                            pause(f"{provider_balance.reason()} ({iid} is back to todo, no attempt spent)"
-                                  if provider_balance.is_empty() else
+                            no_credit = provider_balance.reason() or m_done.get("no_credit")
+                            pause(f"{no_credit} ({iid} is back to todo, no attempt spent)"
+                                  if no_credit else
                                   "the token budget ran out mid-item "
                                   f"({iid} is back to todo, no attempt spent)")
                 if not pausing and pace.tries >= settings.plan_rate_limit_tries:
@@ -1899,7 +1903,7 @@ async def _drive(slug: str, job_id: str, root_id: int, budget=None) -> str:
                             it["status"], it["last_error"] = "done", None  # it only lacked the goodbye
                         else:
                             _cut_off(it, "stopped", STOPPED, m)
-                        await plan_branches.mark(plan, it)
+                        await plan_branches.secure(slug, plan, it, m)
 
 
 async def _notify_paused(slug: str, plan: dict) -> None:
@@ -2115,6 +2119,9 @@ async def _run_item(slug: str, job_id: str, root_id: int, plan: dict, it: dict,
         # the server's limit on working agents: it has not started yet, and says so
         # every few seconds, so its wait is not silence
         m["queued"] = ev.get("reason") if ev.get("type") == "queued" else None
+        # the same for a model that is busy: the host waits and says so (adapters.py)
+        m["busy"] = ((ev.get("reason") or "the model is busy")
+                     if ev.get("type") == "retry" and ev.get("kind") == "busy" else None)
         # the calls still outstanding, by id: a model may issue several at once,
         # and one result must not clear the others (ROBUST-17)
         calls = m.setdefault("calls", {})
@@ -2152,8 +2159,9 @@ async def _run_item(slug: str, job_id: str, root_id: int, plan: dict, it: dict,
                     cur = index(p).get(item_id)
                     if cur is not None:
                         cur["work"] = {**(cur.get("work") or {}), **rec}
-            except Exception:  # noqa: BLE001 — the branch still has what the edit history saved
-                pass
+            except Exception as e:  # noqa: BLE001 — plan_branches.secure does it again
+                print(f"[plan] {slug} {item_id}: could not record its work: {e}")
+                m["unrecorded"] = True
 
 
 async def _report_from_reply(slug: str, cid: int | None, res) -> None:
@@ -2292,8 +2300,8 @@ def _no_report_cause(stop: str | None, rounds, m: dict) -> tuple[str | None, str
     if stop == "dead_end":
         last = ((m.get("trail") or [{}])[-1] or {}).get("line")
         return "dead_end", (
-            f"its tools were withdrawn after {settings.dead_end_force_answer} failed or empty "
-            "tool calls in a row" + (f" (last call: {last})" if last else "")
+            f"its tools were withdrawn after {settings.dead_end_force_answer} rounds in a row "
+            "in which every tool call failed or found nothing" + (f" (last call: {last})" if last else "")
             + ", so it could not call plan_report")
     return None, NO_REPORT
 
@@ -2324,6 +2332,11 @@ async def _settle(plan: dict, it: dict, t: asyncio.Task, m: dict, job_id: str) -
         # spent attempt; retrying would only burn attempts until it is topped up
         _budget_stop(it, plan, result.get("final") or "", cid, job_id)
         it["last_error"] = provider_balance.reason() or "the model provider's balance is empty"
+        return True
+    if "insufficient_quota" in str(exc) and (it.get("report") or {}).get("status") != "done":
+        # a 429 that says the account has no credit: the same as a 402
+        _budget_stop(it, plan, "", cid, job_id)
+        it["last_error"] = m["no_credit"] = "the model provider's account is out of credit"
         return True
     refused = _not_its_fault(it, exc, result.get("final") or "")
     if refused and (it.get("report") or {}).get("status") != "done":
@@ -2849,6 +2862,8 @@ def _now_line(m: dict | None) -> str | None:
     now = time.monotonic()
     if m.get("queued"):
         return f"waiting to start ({m['queued']})"
+    if m.get("busy"):
+        return f"waiting for the model provider ({m['busy']}); nothing for you to fix"
     if m.get("cid") is None:
         return "starting: getting its copy of the project and its box"
     busy = [c for c in m.get("trail") or [] if c["id"] in (m.get("calls") or {})]

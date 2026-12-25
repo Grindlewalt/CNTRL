@@ -162,17 +162,39 @@ def task_note(w: worktrees.Work, extra: str) -> str:
 
 
 async def finish_item(slug: str, plan_job: str, key: str) -> dict:
-    """The copy's state after an attempt: everything on the branch, how much changed."""
+    """The copy's state after an attempt: everything on the branch, how much changed.
+    `error` says why the files could not be saved there (see secure)."""
     w = worktrees.resolve(key)
     ref = f"refs/heads/{w.branch}"
     base = await gitsafe.rev(w.git_dir, ref)
+    error = None
     try:
         await gitsafe.snapshot(w.git_dir, w.dir, ref, f"cntrl {w.part}: end of attempt",
                                start=base)
-    except Exception:  # noqa: BLE001 — recorded as it stands
-        pass
+    except Exception as e:  # noqa: BLE001 — recorded as it stands, and said
+        error = f"{type(e).__name__}: {e}"[:300]
     sha = await gitsafe.rev(w.git_dir, ref)
-    return {"key": key, "branch": w.branch, "sha": sha, "state": "running"}
+    return {"key": key, "branch": w.branch, "sha": sha, "state": "running", "error": error}
+
+
+async def secure(slug: str, plan: dict, it: dict, m: dict) -> None:
+    """After _settle (under the plan lock): a "done" stands only when the item's files are
+    on its branch, because the pull request is made from the branches. When the end of
+    the attempt could not save or record them, do it now; if that fails too, the item is
+    failed with the reason instead of going missing from the request."""
+    if it["status"] == "done" and on(plan) and plan.get("work_job"):
+        work = it.get("work") or {}
+        if work.get("error") or not work.get("sha") or m.get("unrecorded"):
+            try:
+                await catch_up(slug, plan, it)
+                error = (it.get("work") or {}).get("error")
+            except Exception as e:  # noqa: BLE001 — the same answer either way
+                error = f"{type(e).__name__}: {e}"[:300]
+            if error:
+                it["status"] = "failed"
+                it["last_error"] = ("it finished, but its files could not be saved to its branch: "
+                                    f"{error}. They are still in its copy ../{work.get('key')}/")
+    await mark(plan, it)
 
 
 async def catch_up(slug: str, plan: dict, it: dict) -> None:
