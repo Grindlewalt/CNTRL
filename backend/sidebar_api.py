@@ -39,10 +39,10 @@ def _blocked_items(slug: str) -> int:
         return 0
     if not p:
         return 0
-    return (p.get("status") in ("paused", "interrupted")) + sum(
-        1 for it in p.get("items", [])
-               if it.get("status") == "blocked"
-               and not (it.get("last_error") or "").startswith(plan.DEP_BLOCK))
+    asked = sum(1 for it in p.get("items", [])
+                if it.get("status") == "blocked"
+                and not (it.get("last_error") or "").startswith(plan.DEP_BLOCK))
+    return asked + (1 if plan.waits(p) else 0)
 
 
 @router.get("/sidebar")

@@ -376,10 +376,11 @@ class Settings(BaseSettings):
     # The model provider answers 429 (or 529, overloaded): the item goes back to
     # todo with its attempt returned and nothing new starts for this long, doubling
     # up to the max each time the retry is refused too. After plan_rate_limit_tries
-    # refusals in a row the run pauses for the operator.
+    # refusals in a row the run pauses for the operator. This is what comes after
+    # model_busy_wait_seconds: a call waits that long by itself before it gives up.
     plan_rate_limit_wait_seconds: float = 30.0
     plan_rate_limit_wait_max: float = 900.0
-    plan_rate_limit_tries: int = 10
+    plan_rate_limit_tries: int = 6
     # An item's check command, and the tests on the merged branch before the pull
     # request: how long one may run, and how many times a "done" that does not hold
     # goes back to the same agent before the attempt counts as failed.

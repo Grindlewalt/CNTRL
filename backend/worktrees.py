@@ -266,13 +266,31 @@ def _live_jobs() -> set[str]:
     return tags
 
 
+async def _requested_jobs() -> set[str]:
+    """job6 tags of merge requests that still wait for the operator: approving one merges
+    its branch, so it outlives the plan that a newer one has replaced in the project."""
+    import json
+    from .db import get_db
+    db = await get_db()
+    try:
+        async with db.execute("SELECT name FROM sqlite_master WHERE name = 'git_requests'") as cur:
+            if await cur.fetchone() is None:
+                return set()
+        async with db.execute("SELECT payload FROM git_requests WHERE kind = 'merge' "
+                              "AND status = 'pending'") as cur:
+            rows = await cur.fetchall()
+    finally:
+        await db.close()
+    return {job_tag(j) for r in rows if (j := json.loads(r["payload"] or "{}").get("job_id"))}
+
+
 async def reap() -> list[str]:
     """At startup and hourly: copies with no live or pending job. Returns removed keys."""
     out: list[str] = []
     r = root()
     if not r.is_dir():
         return out
-    live = _live_jobs()
+    live = _live_jobs() | await _requested_jobs()
     for d in sorted(r.iterdir()):
         m = KEY_RE.match(d.name)
         if m and m["job"] not in live:

@@ -1,6 +1,7 @@
 import json
 
 from backend import agentmsg, runtime
+from backend.config import settings
 from backend.db import get_db
 
 # one name for "every unfinished item of the plan I am in" (item:* is the

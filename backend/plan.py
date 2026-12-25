@@ -41,8 +41,8 @@ carry a check command that runs in its copy, an attempt that changed and ran
 nothing is asked, and a reviewer item can send others back. What is wrong goes
 back to the same agent as plan_report's answer. A refusal for load by the model
 provider (429) costs an item nothing: the run waits and goes on, narrower. A
-restart of the server ends a run without anyone deciding so: the plan is then
-"interrupted" and waits for one step from the operator (mark_interrupted).
+restart of the server ends a run without anyone deciding so: the plan is then failed,
+says why (`interrupted`), and waits for one step from the operator (mark_interrupted).
 """
 import asyncio
 import contextlib
@@ -79,7 +79,7 @@ MAX_WARNINGS = 8          # plan warnings shown in one result
 DEP_BLOCK = "dependency "                # last_error prefix of a runner-made block
 REPORT_STATUSES = ("done", "failed", "blocked")
 
-PLAN_STATUSES = ("draft", "running", "done", "failed", "stopped", "paused", "interrupted")
+PLAN_STATUSES = ("draft", "running", "done", "failed", "stopped", "paused")
 MAX_ATTEMPTS_CAP = 5      # how many items, agents at once and agents per run: settings.plan_*
 PLANNER_DUMP_CHARS = 40_000
 PLANNER_FILE_CHARS = 12_000
@@ -150,6 +150,8 @@ def empty_plan(*, title: str = "", dump: str = "") -> dict:
             # what tests the merged branch before the pull request: None = the
             # project's own test command (plan_checks.detect), "" = nothing
             "check": None,
+            # why, when a restart of the server cut the last run off (mark_interrupted)
+            "interrupted": None,
             "tokens_used": 0, "pause_at": settings.plan_pause_tokens, "paused_reason": None}
 
 
@@ -1441,15 +1443,22 @@ async def _start_run(slug: str, *, resume: bool) -> dict:
     return {"job_id": job_id, "root_id": root_id}
 
 
-INTERRUPTED = "the server restarted while it was running"
+INTERRUPTED = orchestrator.LOST          # one wording for every run a restart cut off
+
+
+def waits(plan: dict) -> str | None:
+    """What the plan as a whole waits for the operator's Resume for, else None."""
+    if plan.get("status") == "paused":
+        return f"paused: {plan.get('paused_reason') or 'token checkpoint'}"
+    return plan.get("interrupted") if plan.get("status") == "failed" else None
 
 
 async def mark_interrupted() -> list[str]:
     """At startup, before anything runs: a plan the last process left "running" has no
     runner any more. It is NOT started again here, because that spends the operator's
-    money with nobody watching; it is marked, its cut-off items go back to todo with
-    their attempt handed back, and the operator is told. One step resumes it: Resume on
-    the Plan panel, or plan_fix resume. Returns the projects it marked."""
+    money with nobody watching; it is failed with the reason, its cut-off items go back
+    to todo with their attempt handed back, and the operator is told. One step resumes
+    it: Resume on the Plan panel, or plan_fix resume. Returns the projects it marked."""
     out = []
     root = settings.projects_dir
     for d in sorted(root.iterdir()) if root.is_dir() else []:
@@ -1463,15 +1472,30 @@ async def mark_interrupted() -> list[str]:
                         # a "done" that was not settled yet is not believed either: the
                         # last writes may never have left the box
                         _cut_off(it, "interrupted", INTERRUPTED)
-                plan["status"] = "interrupted"
+                plan["status"], plan["interrupted"] = "failed", INTERRUPTED
+            how = (f"{_progress(plan)}. It can be resumed: press Resume on the Plan panel of "
+                   f"project {d.name}")
+            await _end_head(plan.get("root_id"), f"error: {INTERRUPTED}. {how}.")
             await _notify(d.name, plan, "plan_interrupted",
-                          f"Plan '{plan['title'][:60]}' was interrupted: {INTERRUPTED}. "
-                          f"{_progress(plan)}. Nothing goes on until you resume it on the "
-                          "project's Plan panel")
+                          f"Plan '{plan['title'][:60]}' was {INTERRUPTED}. {how}")
             out.append(d.name)
         except Exception as e:  # noqa: BLE001 — one broken plan must not stop the server
             print(f"[plan] could not mark {d.name} as interrupted: {e}")
     return out
+
+
+async def _end_head(root_id, rollup: str) -> None:
+    """The lost run's head says how it ended; one that has a result of its own keeps it
+    (settle_lost_heads, which runs before, writes the bare reason)."""
+    if not root_id:
+        return
+    db = await get_db()
+    try:
+        await db.execute("UPDATE conversations SET rollup = ? WHERE id = ? AND "
+                         "(rollup IS NULL OR rollup = ?)", (rollup, root_id, INTERRUPTED))
+        await db.commit()
+    finally:
+        await db.close()
 
 
 def _progress(plan: dict) -> str:
@@ -1627,9 +1651,10 @@ class _Pace:
     def __init__(self) -> None:
         self.tries, self.until, self._width = 0, 0.0, None
 
-    def refused(self, running: int) -> float | None:
+    def refused(self, running: int, load: bool = True) -> float | None:
         """One attempt was turned away. The new wait in seconds, or None when it belongs
-        to a wave that is already being waited out."""
+        to a wave that is already being waited out. Fewer at once help against `load`,
+        not against a provider that is failing."""
         now = time.monotonic()
         if now < self.until:
             return None
@@ -1637,7 +1662,8 @@ class _Pace:
         wait = min(settings.plan_rate_limit_wait_seconds * 2 ** (self.tries - 1),
                    settings.plan_rate_limit_wait_max)
         self.until = now + wait
-        self._width = max(1, (running + 1) // 2)
+        if load:
+            self._width = max(1, (running + 1) // 2)
         return wait
 
     def answered(self) -> None:
@@ -1674,11 +1700,14 @@ async def _drive(slug: str, job_id: str, root_id: int, budget=None) -> str:
         _driving.add(slug)
         _drive_began.add(slug)
         plan["status"], plan["job_id"], plan["root_id"] = "running", job_id, root_id
+        plan["interrupted"] = None
         await plan_branches.ensure_base(slug, plan, job_id)
         branches = plan_branches.on(plan)
         for it in plan["items"]:
             if it["status"] == "running":          # a previous run's leftovers
                 _cut_off(it, "interrupted", INTERRUPTED)
+            past = it.get("history") or [{}]
+            past[-1].pop("times", None)            # a new run counts refusals anew
 
     def let_go(iid: str) -> dict:
         t, m = tasks.pop(iid), meta.pop(iid)
@@ -1733,7 +1762,8 @@ async def _drive(slug: str, job_id: str, root_id: int, budget=None) -> str:
                         await plan_branches.mark(plan, idx[iid])
                         if m_done.get("limited"):
                             spawned -= 1                  # it did not get to work
-                            wait = pace.refused(len(tasks) + 1)
+                            wait = pace.refused(len(tasks) + 1,
+                                                bool(_LOAD.search(m_done["limited"])))
                             if wait is not None:
                                 _waits[slug] = {"until": pace.until, "why": m_done["limited"]}
                         elif not t.cancelled() and t.exception() is None:
@@ -1745,7 +1775,7 @@ async def _drive(slug: str, job_id: str, root_id: int, budget=None) -> str:
                                   "the token budget ran out mid-item "
                                   f"({iid} is back to todo, no attempt spent)")
                 if not pausing and pace.tries >= settings.plan_rate_limit_tries:
-                    pause(f"the model provider refused requests {pace.tries} times in a row "
+                    pause(f"the model provider did not answer {pace.tries} times in a row "
                           f"({_waits.get(slug, {}).get('why') or 'too many requests'}); no "
                           "attempt was spent")
                 # after settling, so a dependency that just failed for the last
@@ -2153,36 +2183,39 @@ _LOAD = re.compile(r"\b(?:429|529)\b|rate.?limit|too many requests|overloaded", 
 # exact names: a workspace that could not come home is a kind of loop error too, and
 # not the provider's doing
 _MODEL_ERRORS = ("GuestLoopError", "ModelError")
+FLAKY_TRIES = 3           # free retries of an item in a row for any other provider failure
 
 
-def _overloaded(exc, final: str) -> str | None:
-    """The provider's words when an attempt ended because it refused for load, else None."""
-    if exc is not None:
-        if type(exc).__name__ not in _MODEL_ERRORS:
-            return None
-        text = str(exc)
-        if getattr(exc, "status", None) in (429, 529):
-            return _clip(text, 200)
-    elif (final or "").startswith("(guest loop error:"):
-        text = final
-    else:
+def _not_its_fault(it: dict, exc, final: str) -> str | None:
+    """The provider's words when an attempt ended because the model could not be asked (a
+    rate limit, an overloaded or failing provider, a dropped stream), else None. An item
+    that alone runs into it time after time is not left to do so for ever: past the limit
+    it is an ordinary failed attempt."""
+    if exc is None and (final or "").startswith("(guest loop error:"):
+        exc = orchestrator.GuestLoopError(final)
+    if type(exc).__name__ not in _MODEL_ERRORS or not orchestrator.transient(exc):
         return None
-    return _clip(text, 200) if _LOAD.search(text) else None
+    load_ = getattr(exc, "status", None) in (429, 529) or bool(_LOAD.search(str(exc)))
+    past = (it.get("history") or [{}])[-1]
+    if past.get("times", 0) >= (settings.plan_rate_limit_tries if load_ else FLAKY_TRIES):
+        return None
+    return _clip(str(exc), 200)
 
 
 def _rate_limited(it: dict, m: dict, why: str, job_id: str) -> None:
-    """The provider had no room: nothing was wrong with the item, so it goes back to todo
-    with its attempt handed back, and _drive waits before it starts anything (_Pace).
-    `limited` is how _drive knows."""
+    """The provider had no room or no answer: nothing was wrong with the item, so it goes
+    back to todo with its attempt handed back, and _drive waits before it starts anything
+    (_Pace). `limited` is how _drive knows."""
     m["limited"] = why
     if m.get("n_calls"):
         it["trail"] = _trail_of(m, it["attempts"], "rate_limited")
     entry = {"attempt": it["attempts"], "outcome": "rate_limited",
-             "error": f"the model provider refused for load: {why}", "progress": "",
-             "conversation_id": m.get("cid"), "at": _now()}
+             "error": f"the model provider did not answer: {why}", "progress": "",
+             "conversation_id": m.get("cid"), "at": _now(), "times": 1}
     past = it.setdefault("history", [])
     if past and past[-1].get("outcome") == "rate_limited":
-        past.pop()                # ten refusals in a row are one line, not the whole history
+        # ten refusals in a row are one line, not the whole history
+        entry["times"] = past.pop().get("times", 0) + 1
     past.append(entry)
     it["history"] = past[-HISTORY_KEEP:]
     it["attempts"] = max(0, it["attempts"] - 1)
@@ -2292,9 +2325,9 @@ async def _settle(plan: dict, it: dict, t: asyncio.Task, m: dict, job_id: str) -
         _budget_stop(it, plan, result.get("final") or "", cid, job_id)
         it["last_error"] = provider_balance.reason() or "the model provider's balance is empty"
         return True
-    load_ = _overloaded(exc, result.get("final") or "")
-    if load_ and (it.get("report") or {}).get("status") != "done":
-        _rate_limited(it, m, load_, job_id)
+    refused = _not_its_fault(it, exc, result.get("final") or "")
+    if refused and (it.get("report") or {}).get("status") != "done":
+        _rate_limited(it, m, refused, job_id)
         return False
     rep = it.get("report") or {}
     final = ""
@@ -2510,11 +2543,12 @@ a small unblocking fix directly (a missing stub, a name clash, a wrong path).
    was filed already: work you accept, retry or add then goes into a new request
    that replaces it. The request carries the result of the project's tests on the
    merged branch. If they failed, add an item that fixes them (it starts from the
-   merged work). A run "interrupted" by a server restart goes on with plan_fix
-   resume. Keep going until every item is done or skipped. Exception: every {pause_tokens} tokens the run PAUSES for the
-   operator's review (running turns finish, nothing new starts). Then report
-   where it stands and stop; only the operator resumes it. Go to the operator ONLY for what agents cannot do at all:
-   a credential or account, money, a decision that is genuinely theirs. While
+   merged work). A run a server restart interrupted goes on with plan_fix resume.
+   Keep going until every item is done or skipped. Exception: every {pause_tokens}
+   tokens the run PAUSES for the operator's review (running turns finish, nothing
+   new starts). Then report where it stands and stop; only the operator resumes
+   it. Go to the operator ONLY for what agents cannot do at all: a credential or
+   account, money, a decision that is genuinely theirs. While
    a run is live never park on that question: nobody watches the plan while you
    wait. Put open questions in your final report; if one truly cannot wait,
    ask_user hands control back after about two minutes with the question left
@@ -2721,7 +2755,8 @@ async def _fix(slug: str, *, action: str, item: str | None = None,
             if (action == "accept" and not live and not has_work
                     and plan.get("status") == "failed"
                     and all(i["status"] in SETTLED for i in plan["items"])):
-                plan["status"] = "done"     # the last failure was accepted: nothing to run
+                # the last failure was accepted: nothing to run
+                plan["status"], plan["interrupted"] = "done", None
     except LookupError:
         return "error: this project has no plan — call orchestrate first"
     except ValueError as e:                             # an agent, a model or a size refused
@@ -2887,12 +2922,12 @@ def _status_text(plan: dict, running: bool, rollup: str | None, why: str,
         lines.append("PAUSED for the operator's review (" + (plan.get("paused_reason") or
                      "token checkpoint") + "). Only the operator can resume it: tell them "
                      "what state the plan is in and stop; plan_fix cannot relaunch it.")
-    if plan.get("status") == "interrupted" and not running:
-        lines.append(f"INTERRUPTED: {INTERRUPTED}. Nothing is lost and no attempt was spent; "
-                     "plan_fix resume (or Resume on the Plan panel) goes on with it.")
+    if plan.get("interrupted") and not running:
+        lines.append(f"The run was {plan['interrupted']}. Nothing is lost and no attempt was "
+                     "spent: plan_fix resume (or Resume on the Plan panel) goes on with it.")
     if waiting:
         left = max(0.0, waiting["until"] - time.monotonic())
-        lines.append(f"The model provider is refusing requests for load ({waiting['why']}). "
+        lines.append(f"The model provider is not taking requests ({waiting['why']}). "
                      f"Nothing new starts for {_seconds(left)}; no attempt is spent, and there "
                      "is nothing for you to fix.")
     late = [it["id"] for it in plan_branches.unfiled(plan)] if not running else []
