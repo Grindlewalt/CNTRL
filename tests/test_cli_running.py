@@ -141,6 +141,9 @@ def test_turn_state_counts_and_freezes():
         t.count(name)
     t.plans = 1
     assert t.stats()[1:] == ["4 tools", "2 agents", "1 plan"]
+    t.count("spawn_batch", {"tasks": ["a", "b", {"task": "c"}]})     # one call, three agents
+    t.count("spawn_batch", {"tasks": "odd"})
+    assert t.stats()[1:3] == ["6 tools", "6 agents"]
     t.cost = 0.0234
     assert t.stats()[0] == "1m 15s" and t.stats()[-1] == "$0.02"
     t.ended = t.started + 30

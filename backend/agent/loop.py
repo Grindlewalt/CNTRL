@@ -35,7 +35,7 @@ WRITE_PINNED = frozenset({"write_file", "edit_file", "journal_update",
 # Delegation tools whose successful results carry a trust note: the observed
 # failure mode is the head re-fetching a subagent's sources to "verify" —
 # which re-spends every token the delegation saved.
-DELEGATION_TOOLS = frozenset({"research", "spawn_agent", "deploy_agents"})
+DELEGATION_TOOLS = frozenset({"research", "spawn_agent", "spawn_temp_agent", "deploy_agents"})
 
 _TRUST_NOTE = ("\n\n[system note: this is a delegated result. Build on it rather than "
                "redoing it: don't re-fetch its sources one by one. Before you rely on it, "

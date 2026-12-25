@@ -2196,10 +2196,13 @@ class TurnState:
                     return True
         return False
 
-    def count(self, name: str) -> None:
+    def count(self, name: str, args=None) -> None:
         self.ntools += 1
         if name in DELEGATION_TOOLS:
             self.agents += 1
+        elif name == "spawn_batch":                # one call, an agent for each task
+            tasks = args.get("tasks") if isinstance(args, dict) else None
+            self.agents += len(tasks) if isinstance(tasks, list) else 1
 
     def stats(self, now: float | None = None) -> list[str]:
         """["2m 13s", "14 tools", "2 agents", "$0.02"]: what the status line
@@ -12554,7 +12557,7 @@ def build_tui(base: str, token: str, **kw):
                 tv = turn.running.pop(key, None) if key is not None else None
                 if tv is None:
                     tv = ToolView(a["name"], args)
-                    turn.count(a["name"])
+                    turn.count(a["name"], a.get("args"))
                     await self.mount_log(tv)
                 ok = a.get("ok") is not False
                 tv.finish(ok, a.get("result", ""))
@@ -12822,7 +12825,7 @@ def build_tui(base: str, token: str, **kw):
                 # of another one's: its result is matched by name, oldest first
                 key = ev.get("id") or f"{name}\0{turn.ntools}"
                 turn.running[key] = tv
-                turn.count(name)
+                turn.count(name, ev.get("args"))
                 await self.mount_log(tv)
             elif t == "tool_result":
                 if turn.claim(ev):

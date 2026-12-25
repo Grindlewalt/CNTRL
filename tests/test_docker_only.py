@@ -263,3 +263,11 @@ async def test_a_shell_never_replaces_a_copy_an_agent_is_working_on(monkeypatch)
         await guest_shell._prime_project("alpha")
     finally:
         guest_turn.release_workspace("alpha")
+
+
+def test_a_profile_says_where_its_projects_really_run(monkeypatch):
+    p = {"name": "Default", **profiles.setup_fields("ask", "shared", True, True)}
+    monkeypatch.setattr(boxes, "docker_only", lambda: True)
+    assert "runs in its own container" in profiles.describe(p)
+    monkeypatch.setattr(boxes, "docker_only", lambda: False)
+    assert "runs in the shared box" in profiles.describe(p)
