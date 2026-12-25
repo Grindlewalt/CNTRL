@@ -2103,7 +2103,7 @@ class ChatState:
         self.reconnecting = False             # the stream broke and the client is trying to get it back
         self.queue: list[str] = []
         self.pending: list = []               # QueuedMsg posted mid-turn, not yet delivered
-        self.orchestrator = False             # this chat is an orchestrator (/orchestration)
+        self.orchestrator = False             # this chat is an orchestrator (/plan)
         self.helper_next = False              # /helper: the next turn carries the manual
         self.child_of: int | None = None      # this view is an agent under that conversation
         self.attachments: list[str] = []
@@ -5278,7 +5278,7 @@ def build_tui(base: str, token: str, **kw):
             self.dismiss(None)
 
     class BrainDump(ModalScreen):
-        """/orchestration's second step: a multi-line brain-dump for a project."""
+        """/plan's second step: a multi-line brain-dump for a project."""
 
         BINDINGS = [Binding("escape", "cancel", show=False),
                     Binding("ctrl+s,ctrl+enter", "send", show=False, priority=True),
@@ -12828,7 +12828,7 @@ def build_tui(base: str, token: str, **kw):
 
         def cycle_permission(self) -> None:
             """safe-yolo → auto → ask → safe-yolo. It never lands on yolo (nothing asks):
-            that takes /permissions yolo and a yes. From yolo it goes to safe-yolo."""
+            that takes /mode yolo and a yes. From yolo it goes to safe-yolo."""
             modes = self.PERM_CYCLE
             nxt = modes[(modes.index(self.perm_mode) + 1) % len(modes)] \
                 if self.perm_mode in modes else "safe-yolo"
@@ -12841,7 +12841,7 @@ def build_tui(base: str, token: str, **kw):
             self.run_worker(self._save_perm_mode(self.cid, self.perm_mode), group="perm")
 
         async def c_permissions(self, arg: str) -> None:
-            """/permissions [safe-yolo|auto|ask|yolo]: whether agents ask before they
+            """/mode [safe-yolo|auto|ask|yolo]: whether agents ask before they
             write or run something. shift+tab cycles the first three from the prompt."""
             if not arg:
                 rows = [(m, f"{m}  (the default)" if m == "safe-yolo" else m,
@@ -15371,7 +15371,7 @@ def build_tui(base: str, token: str, **kw):
 
         def _mount_panel(self, panel: "Panel"):
             """Mount a tile with no chat in context. A widget's message loop keeps the
-            context it started in, so a tile mounted from a chat's worker (/new-panel runs
+            context it started in, so a tile mounted from a chat's worker (/tile runs
             bound to the chat it was typed in) saw that chat as `self.chat` in its own
             handlers: ↑ ↓ in its prompt asked the other tile's popup, and its menu never
             moved."""
