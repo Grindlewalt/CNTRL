@@ -19,8 +19,9 @@ owner and keeps them contained. Your job is to set it up, not to use it.
 - A FastAPI server runs on the host as a `systemd --user` service, with a web UI
   (React) and a terminal client (`cntrl`).
 - The agents it runs work **inside a sandbox**: a KVM virtual machine (the
-  default, strongest isolation) or a hardened Docker container (lighter, for
-  hosts without KVM or with little RAM).
+  default, strongest isolation) or, on a machine without KVM, a hardened Docker
+  container (weaker isolation: it shares the host's kernel). The installer
+  finds out which one this machine can do; nobody has to choose.
 - The model API key stays on the host. The sandbox reaches the model only
   through a gateway. It has no internet access at all until the owner turns
   egress on (`CNTRL_VM_EGRESS`, off by default; this installer does not turn
@@ -68,7 +69,7 @@ machine you reach over ssh. Ask the person which machine it is.
 7. **Everything is re-runnable.** `scripts/install.sh`, `backend.cli setup`,
    `docker-setup` and `gitea-setup` all check before they act. When unsure,
    re-run the step or `doctor`. Never "clean up" by deleting state.
-8. **Long commands:** the image build takes about 10 minutes, and some agent
+8. **Long commands:** an image build takes about 10 minutes, and some agent
    shells kill commands after 2–10 minutes. If yours does, run long steps with
    `nohup … > ~/cntrl-install.log 2>&1 &` and poll the log.
 9. **Say what you are doing**, one line per step, so the person can follow
@@ -103,10 +104,16 @@ curl -fsSL https://raw.githubusercontent.com/Grindlewalt/cntrl/main/scripts/inst
 The fields to read:
 
 - `ready`: true means nothing is missing.
-- `kvm`, `vsock`, `docker`: which sandbox runtimes this host can use.
-- `blocked`: needs a human at the machine (virtualization off in BIOS).
+- `runtime`: where agents will run here: `kvm`, `docker` or `none`.
+- `kvm`, `vsock`, `docker`: which of them work right now, for this user.
+- `blocked`: agents can run in neither, and only a person can change that. A
+  machine without KVM is **not** blocked: `runtime` is `docker` then.
 - `missing_root` and `missing_packages`: what the one root command will do.
-- `conflict`: the port, the config dir or the unit belongs to something else.
+  `docker` and `docker-group` in it matter to the person: see Phase 3.
+- `root_command`: that command, whole. Show it, never rewrite it.
+- `port`, `pages_port`: the ports it will use. A new install steps around taken
+  ones by itself; a port somebody chose is never swapped.
+- `conflict`: a chosen port, the config dir or the unit belongs to something else.
 - `problems[]`: each problem with its `fix` commands.
 - `warnings[]`: things that aren't failures.
 
@@ -137,48 +144,51 @@ Phase 0 already settled, and say why you left them out.
    dirs to the new names (never over existing ones; the old state path stays
    as a link to the new one) and starts `cntrl.service`.
    `--rename-only` does just that move, nothing else.
-3. **Port** for the web UI (default 8000). If 8000 is taken, propose a free
-   one, e.g. 8780.
+3. **Port** for the web UI: `port` from the preflight is the default (8000, or
+   the next free one). Ask only if they may care.
 4. **Who reaches it:** this machine only, the LAN (default: the server listens
    on the LAN), or the internet. CNTRL speaks plain HTTP. For the internet, put
    it behind something that terminates TLS *and* authenticates, such as a
    Cloudflare Tunnel with Access or a reverse proxy with auth. That is outside
    the installer. Offer to explain it; don't set it up unless asked.
-5. **Sandbox runtime:**
-   - KVM available: KVM VMs (default, strongest), optionally plus Docker boxes
-     as a lighter per-project option.
-   - No KVM on x86: virtualization may be off in the BIOS (`blocked` says so).
-     The person can enable it later (a reboot, their call), or run **Docker
-     only**. With Docker only, agents run in *projects* set to "own
-     container"; plain chats outside a project need KVM.
-   - Docker not installed: installing Docker is the person's job (their
-     distro's docs). CNTRL never installs it.
-6. **Golden VM image:** build it now (default when KVM works; about 10 minutes,
-   downloads a Debian cloud image) or later (`--no-image`).
+5. **Where agents run:** `runtime` has settled it, so tell them instead of asking.
+   - `kvm`: virtual machines, optionally plus Docker boxes as a lighter
+     per-project option.
+   - `docker`: containers. Say once that they isolate less than a VM, and that
+     turning on virtualization in the BIOS later (a reboot, their call) and
+     running the installer again moves agents to VMs. Nothing of QEMU is
+     installed. Two things need their yes: the user joins the `docker` group,
+     **which amounts to root on this machine**, and, if Docker is not there yet,
+     the root command installs and starts it from the distribution's packages.
+   - `none`: the server and its web UI run, agents do not. `blocked` has the
+     ways out.
+6. **Golden VM image** (only with `runtime: kvm`): build it now (default; about
+   10 minutes, downloads a Debian cloud image) or later (`--no-image`).
 7. **State directory**, where projects, memory and the database live (default
-   `~/.local/share/cntrl`). Choose a bigger disk if `~` is small.
+   `~/.local/share/cntrl`). Choose a bigger disk if `~` is small. The preflight
+   says how much room the install itself needs, about 5 to 8 GB, and stops
+   before it downloads anything when that is not there.
 8. **Login name** for the web UI and TUI. The person sets the password
    themselves (at least 8 characters).
 9. **Model provider**: DeepSeek, OpenAI, Anthropic, OpenRouter, Google, Groq,
    Mistral, xAI, a local server such as Ollama, and more. The full list comes
    later from `setup --list-providers`. The person types the key themselves.
    They can skip this and add it later in Settings.
-10. **Default security profile**, which new projects use:
-    - Network for agents: **ask me about each new site** (default), allow new
+10. **Default security profile**, which new projects use. Setup does not ask;
+    it takes these defaults, and Security > Profiles or
+    `setup --profile-only` changes them. Mention them, ask only if they care:
+    - Network for agents: **ask about each new site** (default), allow new
       sites, or no network. This is the profile's rule for when egress is on.
       Egress itself stays off after the install (no network for any agent)
       until the person sets `CNTRL_VM_EGRESS=1` and gives the host nftables,
       dnsmasq, tcpdump and a passwordless sudo rule for
       `vm/net/net_up.sh`; the installer does none of that. Say so.
-    - Where projects run: **the shared box** (default), each in its own VM, or
-      each in its own container (needs Docker). A project's own VM or
-      container needs boxes on (`CNTRL_VM_BOXES_ENABLED=true`): the installer's
-      Docker step sets it when Docker works; without it every project runs in
-      the shared box whatever this answer says.
-    - May agents request background services? (default yes; each request still waits for your approval)
-    - May agents request extra packages? (default yes; each request still waits for your approval)
-11. **Gitea**, a local git server for agent pull requests: yes (default) or
-    skip. Skip it on very small machines.
+    - Where projects run: **the shared box** (default with KVM), each in its own
+      VM, or each in its own container (the default where only Docker works).
+    - Agents may request background services and extra packages (default yes for
+      both; each request still waits for the person's approval).
+11. **Gitea**, a local git server for agent pull requests: no (default) or yes
+    (`--gitea`). It can be added any time later.
 12. **Backups** with rclone to a remote. Usually set up later
     (`CNTRL_BACKUP_REMOTE`, or Settings). Just ask whether they want it.
 13. **Anything special:** other services on this box to keep away from, disk or
@@ -194,14 +204,15 @@ wait for an explicit "go". The flags:
 
 | Answer | Installer flag |
 |---|---|
-| checkout dir | `CNTRL_DIR=<dir>` for the bootstrap (or `git clone … <dir>`) |
+| checkout dir | `CNTRL_DIR=<dir>` for the bootstrap (or `git clone … <dir>`). Without it the bootstrap reuses a checkout it finds, and says so: the current directory, `~/cntrl`, `~/projects/cntrl` |
+| another branch or tag | `CNTRL_REF=<ref>` for the bootstrap, also on a checkout that is already there |
 | second instance | `--name <n>` (unit `cntrl-<n>.service`, config `~/.config/cntrl-<n>`, state `~/.local/share/cntrl-<n>`, free ports from 8091 for pages and 3001 for Gitea; only one instance per host can run VM turns at a time) |
 | migrate | `--from user@host:path` |
-| port | `--port <n>` |
+| port | `--port <n>` (without it: the first free one from 8000) |
 | state dir | `--state-dir <dir>` |
 | no image now | `--no-image` |
-| no Docker boxes | `--no-docker` |
-| no Gitea | `--no-gitea` |
+| no Docker at all | `--no-docker` (without KVM, agents then have nowhere to run) |
+| Gitea too | `--gitea` |
 | no questions (you are an agent: always) | `--yes` |
 | a dev install, only if the person asks for one ([DEV-INSTALL.md](DEV-INSTALL.md)) | `--dev` (bootstrap from the `dev` branch's URL) |
 
@@ -217,19 +228,32 @@ git clone https://github.com/Grindlewalt/cntrl.git ~/cntrl    # or: git -C ~/cnt
 bash ~/cntrl/scripts/install.sh --check --json <flags>
 ```
 
-- If `root_command` is set, show it to the person with what it does:
-  `missing_packages`, loading `kvm`/`vhost_vsock`, adding the user to the `kvm`
-  group, enabling linger. It prints what it changed and how to revert each
-  change. Wait for them to say it's done, then re-run `--check --json`.
+- If `root_command` is set, show it to the person, word for word, with what it
+  does here:
+
+  | In it | Why it needs root |
+  |---|---|
+  | `missing_packages` | the package manager |
+  | linger | so the server survives their logout and starts at boot |
+  | `kvm` and `vhost_vsock` modules, the `kvm` group (KVM only) | QEMU runs without root and must open `/dev/kvm` |
+  | `--docker-group` | the user may use Docker. **Whoever is in that group can become root on this machine without a password.** Say this before they run it |
+  | `--install-docker` | installs Docker from the distribution's packages and starts it, now and at boot |
+
+  Without `--docker-group` or `--install-docker` the root phase does neither. It
+  does every step even if one before it fails, ends with what it changed and how
+  to revert each, and prints itself again if something is still owed. Wait for
+  them to say it's done, then re-run `--check --json`.
 - On Arch, if the root phase stops with "run pacman -Syu yourself", that's the
-  person's call. Stop until they have done it (ground rule 3).
-- If `blocked` isn't empty, virtualization is off in firmware. Explain it and
-  offer the Docker-only path (question 5). Don't wait on a reboot.
-- A newly added `kvm` group only reaches new logins. Your shell won't have it,
-  so don't worry if `/dev/kvm` still looks unopenable to you. If the test turn
-  in Phase 6 fails on `/dev/kvm` permissions, the user's systemd manager
-  started before the change. Ask the person to log out and in (or reboot) at
-  a time that suits them.
+  person's call. Stop until they have done it (ground rule 3). The groups and
+  linger are done by then; the same command finishes the packages.
+- New groups normally reach only new logins, and not a user's systemd manager
+  that is already running. The root phase gets around that for Docker: the user
+  may use the running Docker right away (an access rule on its socket, gone at
+  the next boot, when the group takes over). Where it cannot, it prints
+  `sudo systemctl restart user@<uid>.service`. **That stops all of the user's
+  background services and ends their desktop session**, so never suggest it
+  without saying so; a reboot at a time that suits them does the same.
+- If `blocked` isn't empty, explain it and go on. Don't wait on a reboot.
 
 ---
 
@@ -239,14 +263,21 @@ bash ~/cntrl/scripts/install.sh --check --json <flags>
 bash ~/cntrl/scripts/install.sh --yes <flags>
 ```
 
-This builds the venv and the web UI, installs and enables the systemd unit,
-also installs and enables the published-pages server (`cntrl-pages.service`,
-port 8090, `CNTRL_PAGES_PORT` to change it; `doctor` has an optional stage for it),
-builds the image (unless `--no-image`), sets up Gitea and Docker boxes when
-chosen and possible, and starts the service. A failed check prints its fix
-beside it. Optional steps (Gitea, Docker) only warn and carry on, so don't
-treat a zero exit as done: Phase 6's `doctor` says what is still missing.
-Run the installer again after any fix. It is idempotent.
+This builds the venv and the web UI, builds what agents run in (the Docker box
+image, or the VM image unless `--no-image`), installs, enables and starts
+`cntrl.service` and the published-pages server (`cntrl-pages.service`, port 8090
+or the next free one), and sets up Gitea if chosen. A port it had to pick is
+saved in the config dir's `env` file. It also installs the `cntrl` client for
+this user (`~/.local/bin/cntrl`, run from this checkout) and writes
+`~/.config/cntrl/server.json`, which tells `cntrl server` where the server is.
+
+It exits 0 only when the server answers and has stayed up; 1 means it did not,
+with the log lines that say why. What agents need can still be missing at exit 0:
+then the last lines say "agents cannot run yet" and why, and Phase 6's `doctor`
+has the details. Run the installer again after any fix. It is idempotent.
+
+(In a person's own terminal, without `--yes`, it offers to run the root command
+itself through sudo, and then carries on into the setup questions.)
 
 With `--yes` it skips the interactive first-run setup and prints a **one-time
 setup link**, `http://<host>:<port>/setup?token=…`. Print it again any time:
@@ -261,8 +292,11 @@ setup link**, `http://<host>:<port>/setup?token=…`. Print it again any time:
 
 Give the person one of these two routes.
 
-**A. Browser (simplest):** open the one-time `/setup` link. It asks for the
-login, the provider and key (and tests the key), and the security profile.
+Both ask for three things only: a user name, a password, and a model provider
+with its key, which is tested before anything is saved. The rest gets the
+defaults from question 10.
+
+**A. Browser (simplest):** open the one-time `/setup` link.
 
 **B. Their own terminal** (not yours, because the prompts are hidden):
 
@@ -273,13 +307,26 @@ login, the provider and key (and tests the key), and the security profile.
 If your harness can hand the person a terminal, use it. Claude Code users can
 type `! <command>` to run a command in the session themselves.
 
+**Signed in without typing the password again:** after setup, `link` prints a
+one-time sign-in, good for 10 minutes. It gives full access, so the person runs
+it in their own terminal; its output does not belong in your transcript.
+
+```sh
+~/cntrl/.venv/bin/python -m backend.cli link             # a line to paste into `cntrl login`, here or on another computer
+~/cntrl/.venv/bin/python -m backend.cli link --browser   # an address that opens the web UI signed in
+```
+
+(`cntrl server link` is the same command. When the person ran the installer and
+its setup in their own terminal, both are already done: `cntrl` is signed in on
+the server, and the address in the last lines signs a browser in once.)
+
 Things you can run yourself, because no secret is involved:
 
 ```sh
 PY=~/cntrl/.venv/bin/python
 $PY -m backend.cli setup --list-providers            # provider ids for --provider
 $PY -m backend.cli setup --profile-only --yes \
-    --network ask --placement shared                 # + --services / --packages if they said yes
+    --network ask --placement shared      # also vm or container; --no-services, --no-packages
 ```
 
 Adding or replacing a provider key later: the person runs
@@ -297,7 +344,7 @@ Optional extras, if chosen and the installer skipped them:
 
 ```sh
 $PY -m backend.cli docker-setup --dry-run   # then without --dry-run (needs a working `docker info`)
-$PY -m backend.cli gitea-setup --dry-run    # then without --dry-run
+$PY -m backend.cli gitea-setup --dry-run    # then without --dry-run; picks a free port from 3000
 ```
 
 `gitea-setup` writes a random admin password to
@@ -319,7 +366,9 @@ and `who`:
 - `who: "agent"`: run the `fix`, then run `doctor` again.
 - `who: "human"`: hand it to the person with the exact command.
 
-Loop until `ready` is true. Optional stages never block it. Then:
+Loop until `ready` is true. Optional stages never block it. When its fix is
+`bash …/scripts/install.sh`, run that with `--yes` and the same flags as before;
+if it ends in a root command, that one is the person's. Then:
 
 ```sh
 curl -fsS http://127.0.0.1:<port>/api/health
@@ -342,21 +391,24 @@ End with a short report the person can keep:
   `systemctl --user restart <unit>`; logs with `journalctl --user -u <unit> -f`.
 - **Where things are:** checkout `<dir>`, state `<state dir>`, config
   `<config dir>/env` (0600)
-- **Sandbox:** KVM and/or Docker, the image built (yes/no), the default profile
-- **Skipped, and how to add it later:** the image, Docker, Gitea, backups,
+- **Sandbox:** KVM or Docker (weaker isolation, and how to upgrade), the image
+  built (yes/no), the default profile
+- **On the server itself:** `cntrl` opens the client, `cntrl server doctor`
+  checks the install, `cntrl server logs`, `cntrl server upgrade`
+- **Skipped, and how to add it later:** the image, Gitea (`--gitea`), backups,
   the provider
 - **Still owed by the person:** root steps, BIOS, the Gitea password change,
   rotating a secret that passed through chat, and anything from `doctor` with
   `who: human`
 - **Upgrading later:** `cd <dir> && git pull --ff-only && bash scripts/install.sh --yes <same flags>`
-- **The terminal client (optional):** on any computer that can reach the server,
-  `curl -fsSL http://<host>:<port>/cli/install.sh | sh`, then `cntrl`, which asks
-  for the line from Settings → Add computer. It keeps itself current from this
+- **The terminal client on other computers (optional):** on any that can reach the
+  server, `curl -fsSL http://<host>:<port>/cli/install.sh | sh`, then `cntrl`, which
+  asks for the line from Settings → Add computer (or from `cntrl server link`). It keeps itself current from this
   server: after a server upgrade (the `git pull` above) it says "a newer cntrl is
   on the server: /update" within the hour, and `/update` in it (or `cntrl update`
   in a shell) swaps its own file, keeping `cntrl.bak-<date>` beside it, and offers
   to restart into it (open tabs and chats come back). It never touches its launcher or its venv, refuses to run from
-  a git checkout (use `git pull` there), and when the new client needs newer
+  a git checkout (the one on the server itself comes with the server's upgrade), and when the new client needs newer
   libraries it prints the installer line above instead: re-running that line is
   always safe.
 
@@ -366,15 +418,19 @@ End with a short report the person can keep:
 
 | Symptom | What to do |
 |---|---|
-| `conflict: ["port"]` | Something else has the port. Pick another: `--port 8780`. |
+| `conflict: ["port"]` | Something else has a port somebody chose, or that an existing install uses. Pick another: `--port 8780`. |
 | `conflict: ["config-dir"]` or `["unit"]` | Another install owns it. Use `--name <n>` for a separate instance. |
 | npm missing, web UI 404 | It's in the root phase's package list. Once npm exists, re-run the installer. |
 | `/dev/kvm` exists but isn't openable | The `kvm` group. The root phase adds it; it takes effect at the next login or service start. |
-| no `/dev/kvm` on x86, `blocked` set | Virtualization is off in BIOS. That's a human at the machine, or use Docker only. |
+| no `/dev/kvm` on x86 | Virtualization is off in the BIOS. With Docker, agents run in containers and nothing is owed. Turning it on takes a person at the machine; run the installer again afterwards. |
+| "agents cannot run yet" at the end | The same line says why, usually the root step or a Docker image that was not built. Fix it, run the installer again. |
+| not enough disk | The preflight names the disk and both numbers. Free some, or put the state elsewhere with `--state-dir`. |
+| `cntrl: command not found` | `~/.local/bin` is not on the PATH. The installer's last lines have the one command for this shell. |
 | pacman says it would upgrade installed packages | The person runs `pacman -Syu` themselves, then the root phase again. |
-| service won't start / no health | `journalctl --user -u <unit> -n 50`, then fix what it says and re-run the installer. |
+| exit code 1, service won't start / no health | `journalctl --user -u <unit> -n 50`, then fix what it says and re-run the installer. |
 | `/setup` says it needs the one-time link | `setup --status` prints the link with the token. |
-| Docker "permission denied" | The user isn't in the `docker` group. That's the person's call (the docker group is effectively root). |
+| Docker "permission denied" | The user isn't in the `docker` group, or is but the session is older than that. Run the installer again: its root command handles both. Joining is the person's call (the docker group amounts to root). |
+| Gitea did not come up | Its unit was switched off again, so nothing keeps restarting. `journalctl --user -u cntrl-gitea-<port>`, then `gitea-setup` again. |
 | a Docker box's `--memory` is ignored (Raspberry Pi) | The kernel boots with the memory cgroup off. Fixing it means editing `/boot/firmware/cmdline.txt` and rebooting: the person's call. |
 | `doctor` says a Gitea account "cannot open every repo yet" | A person's Gitea account was enabled or made outside CNTRL. Run `$PY -m backend.cli gitea-setup --access` (add `--dry-run` to preview). It only adds read access. |
 | disk full during the image build | Pick a state dir on a bigger disk (`--state-dir`), then re-run. |
@@ -392,10 +448,22 @@ The one-line install, run as the user the server will run as (not root):
 curl -fsSL https://raw.githubusercontent.com/Grindlewalt/cntrl/main/scripts/bootstrap.sh | sh
 ```
 
-It clones to `~/cntrl` (`CNTRL_DIR=...` to change that) and runs
-`scripts/install.sh`. That checks the machine, prints the one `sudo` command if
-root steps are owed, installs, and walks you through the login and provider.
-Installer flags pass through: `| sh -s -- --port 8780 --no-gitea`.
+It uses the checkout you are in, or the one in `~/cntrl` or `~/projects/cntrl`,
+and says which; with none it clones to `~/cntrl` (`CNTRL_DIR=...` to choose,
+`CNTRL_REF=...` for a branch or tag). Then `scripts/install.sh` checks the
+machine and
+
+1. explains the root step and offers to run it (sudo asks for your password; it
+   installs packages, keeps your services running after logout and, where agents
+   run in Docker, puts you in the `docker` group, which amounts to root here);
+2. builds and installs, stepping around ports that are taken;
+3. asks for a user name, a password and a model provider with its key;
+4. ends with the web address, which signs your browser in once, and two commands:
+   `cntrl` and `cntrl server doctor`.
+
+No KVM is fine: agents then run in Docker containers. Run the same line again to
+upgrade, or after fixing whatever stopped it. Installer flags pass through:
+`| sh -s -- --port 8780 --gitea`.
 
 Or have your coding agent do it. Paste this into Claude Code, Codex, OpenCode,
 OpenClaw or similar, on the machine that will host CNTRL:
