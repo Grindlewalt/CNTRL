@@ -441,7 +441,7 @@ function InstructionsEditor({ slug, name, ins, onClose, onSaved }) {
   return (
     <Modal title="Instructions" width={640} onClose={onClose} onSubmit={save} submitLabel="Save"
            submitDisabled={text === ins.text} busy={busy} closeOnScrim={false}
-           help={`Every chat in ${name} gets these in its prompt, after the project's journal. `
+           help={`Every chat in ${name} gets these in its prompt, however long the project's journal is. `
              + 'They are saved as instructions.md in the project. Empty them to remove the file.'}
            footerStart={error
              ? <span className="ph-error" role="alert">{error}</span>
@@ -529,8 +529,8 @@ function ContextRow({ slug, ctx, onChange }) {
       <p className="ph-sub ph-sub-row">
         <span>Loaded into every prompt</span>
         <HelpTip label="About context files" align="right">
-          These files ride every prompt in this project, after the journal and the instructions,
-          until {fmtTokens(ctx.budget)} tokens are used (the total counts all three). A file past
+          These files ride every prompt in this project until {fmtTokens(ctx.budget)} tokens are
+          used: the instructions count first, then the journal, then these. A file past
           that is named to the model to read when it needs it. Text files and PDFs (as their
           text). Only you can change this list.
         </HelpTip>
