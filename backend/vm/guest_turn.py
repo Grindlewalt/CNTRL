@@ -167,6 +167,8 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
                 settings.max_op_input_tokens, settings.max_op_output_tokens))
         if envelope is not None:
             registered_env = True
+            # the names the guest is about to be handed are the ones it may call
+            envelope.granted = frozenset(t["function"]["name"] for t in tool_specs or [])
             broker.register_turn(envelope)
         # The turn's capability token: an op_id names a turn, this proves one. Minted
         # here because this is the single place op_ids are handed out, registered
