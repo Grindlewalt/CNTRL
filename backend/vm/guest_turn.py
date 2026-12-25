@@ -20,7 +20,7 @@ import socket  # noqa: F401 -- tests patch gt.socket.socket
 from ..agent import budget as budget_mod
 from ..agent.budget import Budget
 from .. import runtime as _rt
-from .. import taintpaths
+from .. import compaction, taintpaths
 from ..worktrees import project_of
 from .. import turnstats
 from ..config import settings
@@ -210,6 +210,9 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
             "inject_rules": inject_rules,
             "max_iterations": max_iterations,
             "config": config_snapshot(),
+            # the pressure knob above, less for a model with a small context. Its
+            # own key: the config is shared by every turn in the guest
+            "evict_chars": compaction.eviction_chars(model_name, base_url),
             "active_slug": active_slug,
             # WP5: whether this turn is addressable. On, the guest loop drains its
             # inbox over the broker between iterations; off, it never asks and pays

@@ -395,8 +395,13 @@ class Settings(BaseSettings):
     # (tool specs, rule injection, chars/4 estimate error). After
     # compact_failures_max consecutive summarize failures a conversation
     # falls back to the plain recent_message_limit window.
+    # A chat turn is sized by its own model: the provider catalogue's context,
+    # with this as the most any model gets (lower it to compact sooner).
     # v4-flash is a 1M-token window (input + output share it); 64k was v3's.
     model_context_window: int = 1_000_000
+    # ...and what a model the catalogue does not know is taken to have. A local
+    # server with a smaller window needs this lowered to match.
+    unknown_model_context: int = 64_000
     compact_buffer_tokens: int = 8_000
     compact_recent_fraction: float = 0.3
     compact_failures_max: int = 3
@@ -666,6 +671,11 @@ class Settings(BaseSettings):
     # a call's arguments, is cut to this many characters; the last 30 calls
     # are kept (compaction.FAILED_TURN_TRACE_CALLS). 0 turns the replay off.
     failed_turn_trace_chars: int = 600
+    # Every other past turn that did something leaves a record in the model's
+    # history: files changed, commands and how they ended, failures
+    # (backend/turnrecord.py), in about this many characters (~300 tokens); the
+    # older turns get a third. 0 turns the records off.
+    turn_trace_chars: int = 1_200
     # Sampling for the local tier only (never sent to DeepSeek). A 4B with a
     # prose-heavy history loops on its own last phrasing; a small presence
     # penalty is the cheap half of the fix. The token cap is a runaway guard —
