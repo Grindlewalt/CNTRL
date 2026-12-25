@@ -343,6 +343,8 @@ async def _handle_tool_broker_call(loop, conn, req: dict, box=None,
         pending if pending is not None else bytearray())
     if res is None:
         return False
+    if res.get("refused"):          # the turn reads why and goes on; the log keeps it
+        await _refused(req, box, "tool_broker_call", res["refused"])
     out = {"type": "broker_result", "result": res["result"], "taint": res["taint"]}
     if res.get("image"):
         out["image"] = res["image"]
