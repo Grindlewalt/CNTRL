@@ -212,10 +212,12 @@ def _guard_blind_edit(conversation_id: int, name: str, args: dict,
     seen = _files_seen.get(conversation_id, set())
     if path in seen or posixpath.normpath(path) in seen:
         return None
-    find = args.get("find")
-    if (messages and isinstance(find, str) and len(find.strip()) >= _MIN_FIND_SEEN
-            and any(m.get("role") == "tool" and isinstance(m.get("content"), str)
-                    and find in m["content"] for m in messages)):
+    # every edit of the call: the further ones ride in `more`
+    more = args.get("more") or []
+    finds = [args.get("find"), *(e.get("find") if isinstance(e, dict) else None for e in more)]
+    if messages and all(isinstance(find, str) and len(find.strip()) >= _MIN_FIND_SEEN
+                        and any(m.get("role") == "tool" and isinstance(m.get("content"), str)
+                                and find in m["content"] for m in messages) for find in finds):
         return None
     return (f"error: you haven't read '{path}' in this conversation. Call "
             "read_file on it first so 'find' matches the current text, then "

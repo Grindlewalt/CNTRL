@@ -488,3 +488,18 @@ def test_a_dropped_read_names_the_lines_it_really_had():
     whole = loop_mod._stub({"name": "read_file", "path": "a.py", "span": (1, float("inf"))},
                            "def one():\n")
     assert "whole file" in whole and "L1 one" in whole
+
+
+def test_every_edit_of_a_call_needs_its_text_seen_when_the_file_was_not_read():
+    """A `find` a tool returned this turn stands in for a read; the further edits
+    of the call must not ride through on the first one's."""
+    loop_mod._files_seen.clear()
+    seen = "    timeout = min(int(timeout_seconds) or DEFAULT_TIMEOUT, MAX_TIMEOUT)"
+    messages = [{"role": "tool", "content": f"  259: {seen}\n"}]
+    args = {"path": "a.py", "find": seen, "replace": "x"}
+    assert loop_mod._guard_blind_edit(7, "edit_file", args, messages) is None
+    more = [{"find": seen.strip(), "replace": "y"}]
+    assert loop_mod._guard_blind_edit(7, "edit_file", {**args, "more": more}, messages) is None
+    for bad in ([{"find": "def never_shown_anywhere(self, x):", "replace": "y"}], ["junk"], "junk"):
+        out = loop_mod._guard_blind_edit(7, "edit_file", {**args, "more": bad}, messages)
+        assert out and "haven't read" in out

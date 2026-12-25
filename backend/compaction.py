@@ -209,16 +209,14 @@ async def _summarize(older: list[dict], prior_summary: str | None) -> str:
 
 async def compact(db: aiosqlite.Connection, conversation_id: int,
                   rows: list[dict], prior_summary: str | None,
-                  window: int | None = None) -> str | None:
+                  most: int | None = None) -> str | None:
     """Summarize the older portion of `rows` ([{id, role, content}], oldest
-    first), persist the checkpoint, and return the new summary. Returns None
+    first; the tail that stays is at most `most` tokens), persist the checkpoint, and return the new summary. Returns None
     on failure (caller falls back to the recent-window cliff); the circuit
     breaker stops retrying a conversation that keeps failing."""
     if _failures.get(conversation_id, 0) >= settings.compact_failures_max:
         return None
-    # half the window at most stays verbatim, or a chat that moved to a smaller
-    # model would be summarized and still not fit
-    split = split_index(rows, effective_window(window) // 2)
+    split = split_index(rows, most)
     older = rows[:split]
     try:
         summary = await _summarize(older, prior_summary)
@@ -274,6 +272,7 @@ async def assemble(db: aiosqlite.Connection, conversation_id: int,
     Both are moot when `tool_trace` already replays every turn.
     """
     window = effective_window(window, model_name, base_url)
+    room = _history_room(system_prompt, window)
 
     async def load() -> tuple[str | None, list[dict]]:
         summary, rows = await load_history(db, conversation_id)
@@ -283,7 +282,9 @@ async def assemble(db: aiosqlite.Connection, conversation_id: int,
 
     summary, rows = await load()
     if len(rows) > 1 and needs_compaction(system_prompt, rows, summary, window):
-        new_summary = await compact(db, conversation_id, rows, summary, window)
+        # half the room at most stays verbatim, or a chat that moved to a smaller
+        # model would be summarized and still not fit
+        new_summary = await compact(db, conversation_id, rows, summary, room // 2)
         if new_summary is not None:
             summary, rows = await load()
         else:
@@ -296,8 +297,7 @@ async def assemble(db: aiosqlite.Connection, conversation_id: int,
         history = await _with_failed_turn(db, conversation_id, rows, failed_trace)
     else:
         history = _plain(rows)
-    return _fit((summary_messages(summary) if summary else []) + history,
-                _history_room(system_prompt, window))
+    return _fit((summary_messages(summary) if summary else []) + history, room)
 
 
 def _fit(history: list[dict], room: int) -> list[dict]:
