@@ -262,8 +262,10 @@ def no_variant_image_message(box: "boxes.Box") -> str:
     variant = box.image[0]
     return (f"this box asks for the `{variant}` image variant, which has no Docker image "
             f"({image_for(box)} is not built on this host, and only KVM layers are built "
-            f"for variants). Run the project in a KVM box instead (the project's Runs in, "
-            f"or its security profile's runtime), or set the image to `main`.")
+            + ("for variants), and this server has no KVM to run one. Set the image to `main` "
+               "(the project's Runs in, or its security profile)." if boxes.docker_only() else
+               "for variants). Run the project in a KVM box instead (the project's Runs in, "
+               "or its security profile's runtime), or set the image to `main`."))
 
 
 # --- the run spec -------------------------------------------------------------------
@@ -277,9 +279,12 @@ def srv_volume(box: "boxes.Box") -> str:
 
 
 def _jarvis_tmpfs_mb(box: "boxes.Box") -> int:
-    # the pushed package + workspace copy live here; tmpfs pages count against
-    # the container's memory limit, so it is capped at half of it
-    return max(64, int(box.mem_mb) // 2)
+    # the pushed package + the workspace copies live here (the project's, and one per
+    # plan item working on its own branch); tmpfs pages count against the container's
+    # memory limit, so it is capped at half of it, two thirds in a box big enough that
+    # the rest still runs the agents and their commands
+    mem = int(box.mem_mb)
+    return max(64, mem // 2 if mem < 2048 else mem * 2 // 3)
 
 
 def run_spec(box: "boxes.Box", iso: Isolation) -> list[str]:
@@ -303,7 +308,8 @@ def run_spec(box: "boxes.Box", iso: Isolation) -> list[str]:
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges=true",
         "--read-only",
-        "--tmpfs", f"/tmp:rw,size={settings.docker_tmpfs_mb}m,mode=1777,noexec,nosuid,nodev",
+        "--tmpfs", (f"/tmp:rw,size={min(settings.docker_tmpfs_mb, max(64, mem // 2))}m,"
+                    "mode=1777,noexec,nosuid,nodev"),
         "--tmpfs", f"/run:rw,size={RUN_TMPFS_MB}m,mode=0755,noexec,nosuid,nodev",
         "--tmpfs", (f"/home/jav3:rw,size={HOME_TMPFS_MB}m,mode=0700,"
                     f"uid={GUEST_UID},gid={GUEST_GID},nosuid,nodev"),
@@ -313,7 +319,9 @@ def run_spec(box: "boxes.Box", iso: Isolation) -> list[str]:
         "--pids-limit", str(int(settings.docker_box_pids)),
         "--memory", f"{mem}m", "--memory-swap", f"{mem}m",
         "--cpus", str(settings.docker_box_cpus),
-        "--ulimit", "core=0", "--ulimit", "nofile=1024:4096",
+        # half the usual weight: when the machine is busy, what else runs on it goes first
+        "--cpu-shares", "512",
+        "--ulimit", "core=0", "--ulimit", "nofile=4096:8192",
         "--oom-score-adj", "500",
         "--ipc", "private", "--cgroupns", "private",
         "--restart", "no", "--stop-timeout", "5",
@@ -645,14 +653,18 @@ class DockerBox:
                 raise
             self.isolation = iso
             if iso.warnings:
+                # a chat outside a project has a box too (no KVM here): one fact about
+                # this host, stated once a day for all of them, not once per chat
+                chat = boxes.is_chat_store(self.box.project)
                 await security_event(
                     "docker_weak_isolation" if iso.weak else "docker_isolation_note",
-                    f"docker box {self.box.id}: " + "; ".join(iso.warnings),
+                    ("docker boxes of chats outside a project: " if chat
+                     else f"docker box {self.box.id}: ") + "; ".join(iso.warnings),
                     "warn" if iso.weak else "info", self.box,
-                    {"box": self.box.id, "userns": iso.userns,
+                    {"box": "chats" if chat else self.box.id, "userns": iso.userns,
                      "oci_runtime": iso.oci_runtime or "runc",
                      # security.py states the fact once per allocation, not per start
-                     "allocation": int(self.box.allocated_at)})
+                     "allocation": None if chat else int(self.box.allocated_at)})
             self.guest_uid = guest_host_uid(iso)
             argv = run_spec(self.box, iso)
             validate_spec(argv, self.box)

@@ -79,6 +79,8 @@ def actor_for(box) -> str:
     if sc and sc.get("actor"):
         return sc["actor"]
     op = _bound_op(box)
+    if op and op.startswith("job:"):        # a job holding the workspace (guest_turn)
+        return op
     return f"turn {op}" if op else "app"
 
 

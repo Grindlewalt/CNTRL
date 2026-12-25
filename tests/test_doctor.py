@@ -147,6 +147,49 @@ async def test_turn_facts_follow_the_default_profile(tmp_env, monkeypatch):
     assert f["docker_problem"] == doctor.NO_BOX_IMAGE
 
 
+async def test_turn_facts_say_where_a_chat_without_a_project_runs(tmp_env, monkeypatch):
+    from backend.vm import boxes, docker_runtime
+    await init_db()
+
+    async def up(*, refresh=False):
+        return {"available": True, "reason": None}
+    monkeypatch.setattr(docker_runtime, "availability", up)
+    monkeypatch.setattr(boxes, "docker_only", lambda: True)
+    assert (await doctor.turn_facts())["chats_in"] == "docker"
+    monkeypatch.setattr(boxes, "docker_only", lambda: False)
+    assert (await doctor.turn_facts())["chats_in"] == "kvm"
+
+
+def test_chats_without_a_project_are_checked_too(host, monkeypatch):
+    c = _runtime(chats_in="docker")["chats"]
+    assert c["ok"] is True and "a small container per chat" in c["detail"]
+    # Docker's image, or Docker itself, is missing: said in those words, with the fix
+    c = _runtime(chats_in="docker", docker_problem=doctor.NO_BOX_IMAGE)["chats"]
+    assert c["ok"] is False and not c["optional"]
+    assert doctor.NO_BOX_IMAGE in c["detail"] and "docker-setup" in c["fix"]
+    monkeypatch.setattr(doctor.shutil, "which", lambda b: None)
+    c = _runtime(chats_in="kvm", runs_in="kvm", place="shared", docker_on=False)["chats"]
+    assert c["ok"] is False and "Docker is not installed" in c["detail"]
+    assert c["fix"] == "bash /repo/scripts/install.sh" and c["who"] == "human"
+    # a service from before this check does not say: nothing is claimed about it
+    assert "chats" not in _runtime()
+
+
+def test_on_a_kvm_host_chats_need_the_guest_even_when_projects_use_docker(host):
+    """The report said ready, and the first chat failed: no guest image."""
+    st = _runtime(chats_in="kvm", kvm_missing=["guest image"])
+    assert st["turns"]["ok"] is True
+    assert st["chats"]["ok"] is False and "the shared box" in st["chats"]["detail"]
+    assert "build_base.sh" in st["chats"]["fix"]
+    assert st["image"]["ok"] is False and not st["image"]["optional"]
+    # KVM is there but not usable: Docker does not take the chats over then
+    st = _runtime(chats_in="kvm", kvm_missing=["/dev/vhost-vsock", "guest image"])
+    assert st["kvm"]["ok"] is False and not st["kvm"]["optional"]
+    assert st["chats"]["fix"] == "bash /repo/scripts/install.sh --check"
+    st = _runtime(chats_in="kvm", kvm_missing=[])
+    assert st["chats"]["ok"] is True and "the shared box" in st["chats"]["detail"]
+
+
 # --- the service, the port, the model, the disk ---------------------------------------
 
 def _show(monkeypatch, **kv):

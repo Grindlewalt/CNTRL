@@ -48,14 +48,39 @@ Box directory (non-shared): `overlay.qcow2`, `efi_vars_run.fd`, `qmp.sock`,
 `console.log`; a docker box's sockets live in `<vm_dir>/sock/<cid>/` (section C).
 
 Caps (all reservations count, running or not; the shared box always counts):
-`vm_max_boxes` (4, includes shared), `vm_max_project_boxes` (1),
-`vm_guest_ram_budget_mb` (2400), which counts each box's real cost: `mem_mb`
+`vm_max_boxes`, `vm_max_project_boxes`, `vm_guest_ram_budget_mb`, which counts each box's real cost: `mem_mb`
 plus `vm_kvm_box_overhead_mb` (144, QEMU + firmware, measured) per KVM box
 (`budget.ram_mb_overhead_per_kvm_box`). Defaults per kind: shared `vm_memory_mb`
 768, project `vm_project_box_mem_mb` 768 (profile `box_mem_mb` overrides),
 service 384, builder 1024; variant `desktop` is floored at
 `vm_desktop_min_mem_mb` 1280, which the budget then keeps from running beside
-another large box. Over a cap: `BoxCapError`, refused, never queued silently.
+another large box.
+
+The caps and the `docker_box_*` sizes follow the machine unless they are set
+(`config.box_defaults`; an explicit `CNTRL_*` setting wins). 40 % of the RAM is
+always left to everything else on the machine:
+
+| | Pi 4, 4 GB | 46 GB, 24 threads, no KVM |
+|---|---|---|
+| RAM budget (`vm_guest_ram_budget_mb`) | 2400 MB | 28 GB |
+| project boxes at a time (`vm_max_project_boxes`) | 1 (4 without KVM) | 40, in practice what the RAM holds |
+| a project's Docker box (`docker_box_mem_mb`) | 512 MB, 1 CPU, 256 processes | 3840 MB, 8 CPUs, 1920 processes |
+| a chat outside a project, no KVM (`docker_chat_box_mem_mb`) | 512 MB | 1 GB |
+
+Over a cap `for_project` and `allocate` raise `BoxCapError`. A turn or a job goes
+through `turn_box` instead: it waits for a box to go idle, first come first served,
+for at most `vm_box_wait_seconds` (900; 0 = refuse at once), and says why on its
+stream: `{"type":"waiting","reason":"..."}`, then `{"type":"waiting","reason":null}`.
+What could never fit is refused at once (`BoxCapError.never`).
+
+**A host without KVM** (`boxes.docker_only()`: no `/dev/kvm`, Docker and boxes on)
+has no shared box. `placement.resolve` turns "shared" and "a VM of its own" into the
+project's own Docker box; the answer keeps `asked` and a `note`, and the stored
+setting is unchanged. A chat (or run) outside a project gets a small Docker box of its
+own, `p-chat-<id>` (`boxes.turn_key`; `placement.for_chat()` says where such a chat
+runs, without a database). It is still no project: its traffic has the Default profile,
+no secrets and no project's allowlist. The shared row stays in `GET /api/vm/boxes` with
+`available: false`, the reason in `unavailable`, and no cost in the budget.
 
 ## B. Python API (import `from backend.vm import boxes`)
 
@@ -63,6 +88,7 @@ another large box. Over a cap: `BoxCapError`, refused, never queued silently.
 |---|---|
 | `boxes.enabled()` | `settings.vm_boxes_enabled` |
 | `boxes.shared()` | the shared Box (always exists) |
+| `boxes.turn_box(slug)` | for a caller that can wait (turns, jobs): an async generator of `("wait", why)`, then `("box", box)`. Bind the op with no await after the box |
 | `await boxes.for_project(slug)` | flag off / no slug / profile without `separate_box`: shared. Else the project box (allocated on first use). A profile that asks for a box it cannot get raises `BoxCapError`: never a silent fallback to the shared box |
 | `boxes.allocate(kind, *, project, service_id, placement, variant, version, mem_mb, runtime)` | reserve (idempotent per id). `BoxError` / `BoxCapError` |
 | `boxes.release(box_id)` | drop a reservation (stop it first). Shared cannot be released |
@@ -161,6 +187,16 @@ box.json = today's literals (vsock; 10.201.0.2/24 via 10.201.0.1).
 ## E. Guest run-turn modes (guest/backend/server.py, port 5556)
 
 Existing: run_turn (no mode), `prime`, `pull`, `persist_mount`, `persist_unmount`.
+`drop` deletes a finished plan item's workspace copy (`{"type":"dropped","ok":true}`).
+`check` runs one command of the host's in a copy. A copy is not swapped or dropped while
+a check runs in it, and a check whose host hung up is ended.
+
+A workspace copy is unpacked beside the old one and swapped in whole. When that fails
+the guest keeps neither, forgets which files it was sent, and says so: `prime` answers
+`{"type":"primed","ok":false,"error":...}`, a turn that shipped a copy sends
+`{"type":"workspace","ok":false,"error":...}` first (`ok:true` when it is in), and
+`pull` answers `{"type":"error",...}` when it cannot pack. The host treats each one,
+and a guest that hangs up instead, as an error (`guest_turn.WorkspaceError`).
 New: **`{"mode":"ps"}`** -> `{"type":"ps","ok":true,"snapshot":<procwatch.snapshot()>}`
 or `{"type":"ps","ok":false,"error":"..."}` when `backend/procwatch.py` is not
 in the package. **WP4** owns `procwatch.snapshot()` and its shape; the host
@@ -226,8 +262,8 @@ which owns any rename together with egress.py); `egress_events.peer_ip`,
 `vm_svc_ping_seconds`, `vm_procwatch_seconds`, `persist_retire_days`,
 `services_lan_ip` ("" = no LAN exposure), `docker_enabled`, `docker_bin`,
 `docker_image_turn`, `docker_image_svc`, `docker_image_builder`,
-`docker_oci_runtime` ("" or "runsc"), `docker_box_mem_mb`, `docker_box_pids`,
-`docker_box_cpus`, `docker_tmpfs_mb`.
+`docker_oci_runtime` ("" or "runsc"), `docker_box_mem_mb`, `docker_chat_box_mem_mb`,
+`docker_box_pids`, `docker_box_cpus`, `docker_tmpfs_mb`, `vm_box_wait_seconds`.
 
 ## J. HTTP API shapes
 
@@ -238,8 +274,9 @@ All control-plane routes are cookie-only (`require_user`), same-origin gated.
 - `GET /api/vm/boxes` -> `{enabled, boxes:[{id, kind, project, cid, runtime,
   service_id, placement, state:"running"|"stopped", image:{variant,version},
   mem_mb, rss_bytes, cpu_pct, uptime_s, inflight,
-  disk:{overlay_bytes,data_bytes}, net:{tap,host_ip,guest_ip}}],
-  budget:{ram_mb_used, ram_mb_cap, boxes, boxes_cap, project_boxes, project_boxes_cap}}`
+  disk:{overlay_bytes,data_bytes}, net:{tap,host_ip,guest_ip}, available,
+  unavailable}], budget:{ram_mb_used, ram_mb_cap, boxes, boxes_cap, project_boxes,
+  project_boxes_cap, waiting}}`
 - `POST /api/vm/boxes/{id}/start` -> the row. `p-<slug>` may be started
   before it is allocated (operator warm-up). 409 on `BoxCapError`, 404 unknown.
 - `POST /api/vm/boxes/{id}/stop` -> the row.
