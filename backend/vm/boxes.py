@@ -771,15 +771,16 @@ async def _join_box(slug: str, box_id: str) -> Box:
 _waiting: list[object] = []
 _ticket: contextvars.ContextVar = contextvars.ContextVar("box_ticket", default=None)
 WAIT_POLL_SECONDS = 0.5
+WAIT_SAY_SECONDS = 15.0       # a changed reason (it names the boxes in use) is told this often
 
 
 async def turn_box(slug: str | None):
     """for_project for a caller that can wait (a turn, a job). An async generator:
-    ("wait", why) each time the reason changes, then ("box", box) once. Over a cap it
+    ("wait", why) at once and as the reason changes, then ("box", box) once. Over a cap it
     waits for a box to go idle, at most settings.vm_box_wait_seconds, then raises the
     BoxCapError with the reason; one that could never fit raises at once. The caller
     binds its op with NO await after the box: until then it counts as idle."""
-    me, said, t0 = object(), None, time.monotonic()
+    me, said, said_at, t0 = object(), None, 0.0, time.monotonic()
     try:
         while True:
             err = None
@@ -802,8 +803,9 @@ async def turn_box(slug: str | None):
             waited = time.monotonic() - t0
             if waited >= settings.vm_box_wait_seconds:
                 raise BoxCapError(f"no box became free in {_mins(waited)}: {err or said}")
-            if err is not None and str(err) != said:
-                said = str(err)
+            if (err is not None and str(err) != said
+                    and (said is None or time.monotonic() - said_at >= WAIT_SAY_SECONDS)):
+                said, said_at = str(err), time.monotonic()
                 yield "wait", f"waiting for a box: {said}"
             await asyncio.sleep(WAIT_POLL_SECONDS)
     finally:

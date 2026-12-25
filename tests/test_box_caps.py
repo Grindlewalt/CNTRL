@@ -136,6 +136,20 @@ async def test_first_come_first_served(one_box):
     await asyncio.gather(*ts)
 
 
+async def test_a_reason_that_keeps_changing_is_not_repeated_every_poll(one_box, monkeypatch):
+    log, n = [], iter(range(10**6))
+    await take("alpha", "op-a", log)
+
+    async def full(slug):
+        raise boxes.BoxCapError(f"no room {next(n)}")
+    monkeypatch.setattr(boxes, "for_project", full)
+    t = asyncio.create_task(take("beta", "op-b", log))
+    await asyncio.sleep(0.2)
+    t.cancel()
+    await asyncio.gather(t, return_exceptions=True)
+    assert next(n) > 3 and len(log) == 2
+
+
 async def test_the_wait_ends(one_box, monkeypatch):
     monkeypatch.setattr(settings, "vm_box_wait_seconds", 0.1)
     log = []
