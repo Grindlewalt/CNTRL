@@ -20,7 +20,11 @@ parameters:
       description: The most tool rounds each worker gets. Default 30, maximum 60. A worker that runs out is named in the rollup as partial.
   required: [brief]
 ---
-Node rollups are written under runs/<job>/ in the active project. Trust the
-returned rollup — don't redo the team's work call-by-call.
+Each worker's rollup and full report are written to runs/<job>/ in the active
+project: read one when the returned rollup leaves out a detail you need. Trust
+the rollup — don't redo the team's work call-by-call.
+Workers see their own part and a short extract of the brief, never this chat:
+put the paths, names, limits and what done looks like in the brief.
 Each worker gets 30 tool rounds (max_rounds, 60 at most); one that runs out is
-named in the rollup as partial.
+named in the rollup as partial. A part that failed is named too: do that part
+again, not the whole job.

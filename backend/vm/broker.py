@@ -369,7 +369,7 @@ _CHILD_TAINT_NOTE = (
 # enough of them would leave none for the agents they wait for (agentslots.py).
 # A batch spawn that waits, and a question to the operator, do the same themselves.
 _WAITING_TOOLS = frozenset({"spawn_agent", "spawn_temp_agent", "agents_wait",
-                            "deploy_agents", "plan_status"})
+                            "deploy_agents", "research", "plan_status"})
 
 
 def _nav_source(name: str) -> str | None:

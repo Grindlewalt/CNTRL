@@ -183,14 +183,14 @@ def test_host_preload_marks(monkeypatch):
     assert "media" in v.loaded and "media" in _names(v.wire())
 
 
-def test_wire_order_is_stable_whatever_the_load_order(monkeypatch):
-    specs = _all_specs(monkeypatch)
-    a = View(specs, _hist("hi"))
-    a.meta_call({"section": "git"})
-    a.meta_call({"section": "media"})
-    b = View(specs, _hist("hi"))
-    b.meta_call({"section": "media,git"})
-    assert a.wire() == b.wire()
+def test_a_load_never_changes_what_comes_before_it(monkeypatch):
+    v = View(_all_specs(monkeypatch), _hist("hi"))
+    core = v.wire()
+    v.meta_call({"section": "git"})
+    with_git = v.wire()
+    v.meta_call({"section": "agents"})
+    assert with_git[:len(core)] == core and _names(with_git)[len(core):] == ["git"]
+    assert v.wire()[:len(with_git)] == with_git and _names(v.wire())[-1] == "agents"
 
 
 # --- toolFilters: plans, subagents, presets -------------------------------------------
@@ -316,9 +316,10 @@ async def test_preload_sections_from_this_conversations_calls(tmp_env, monkeypat
                              "VALUES (?, ?, ?, 'ok')", (cid, tool, json.dumps(args)))
         await db.commit()
         secs = await chat._preload_sections(db, cid, specs, None)
-        assert {"media", "agents"} <= secs and "git" not in secs
+        # the order they were loaded in, which is the order the list keeps
+        assert list(secs) == ["media", "agents"] and "git" not in secs
         # core tools were shown anyway: using them never pulls their section in
-        assert not {"files", "project", "system"} & secs
+        assert not {"files", "project", "system"} & set(secs)
         monkeypatch.setattr(gitea, "enabled", lambda: True)
         assert "git" in await chat._preload_sections(db, cid, specs, "demo")
     finally:

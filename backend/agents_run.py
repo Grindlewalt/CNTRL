@@ -453,7 +453,7 @@ async def _headless(agent: dict, task: str, active, seen: dict, *,
     variables set here end with it."""
     from . import runtime
     db = await get_db()
-    conversation_id = None
+    conversation_id = rec = None
     try:
         # take the RESOLVED slug back: _project_autonomy below binds `active`
         # as an SQL parameter, and the raw _USE_DB object() crashes aiosqlite
@@ -492,8 +492,8 @@ async def _headless(agent: dict, task: str, active, seen: dict, *,
             more["rewrite_rules"] = False
 
         async def turn(history: list[dict], rounds: int):
-            """One pass of the loop: (its answer, why it ended if not on that,
-            the narration recorder to link the answer to)."""
+            """One pass of the loop: (its answer, why it ended if not on that)."""
+            nonlocal rec
             rec, final, stop = narration.Recorder(db, conversation_id), "", None
             async for event in run_agent_turn(conversation_id, system_prompt, history,
                                               tools=tools, model_name=mdl,
@@ -507,11 +507,11 @@ async def _headless(agent: dict, task: str, active, seen: dict, *,
                     on_event(event)
                 if event["type"] == "final":
                     final, stop = event["content"], event.get("stop")
-            return final, stop, rec
+            return final, stop
 
         history = [{"role": "user", "content": task}]
         # `stop`: why the loop ended other than an answer (loop.py "stop")
-        final_content, stop, rec = await turn(history, cap)
+        final_content, stop = await turn(history, cap)
         rounds, ended = await turn_outcome(db, conversation_id, stop, final_content)
         fix = check(final_content) if check is not None and ended != "budget" else None
         if fix:
@@ -519,7 +519,7 @@ async def _headless(agent: dict, task: str, active, seen: dict, *,
             await _say(db, conversation_id, "user", fix)
             history += [{"role": "assistant", "content": final_content},
                         {"role": "user", "content": fix}]
-            again, _, rec = await turn(history, REPAIR_ROUNDS)
+            again, _ = await turn(history, REPAIR_ROUNDS)
             final_content = agentresults.with_block(final_content, again)
         # its own agents may still be at work: this run is not over before they
         # are, and what they found is part of what it hands back
@@ -539,20 +539,12 @@ async def _headless(agent: dict, task: str, active, seen: dict, *,
                 # names only a budget stop, so the loop's own turn_stats row
                 # is where a hit round cap is recorded
                 "ended": ended, "rounds": rounds, "cap": cap}
-    except asyncio.CancelledError:
-        # stopped: by the operator, with its parent, or by its own time limit.
-        # Said in the transcript, or it reads as a run that produced nothing
+    except (Exception, asyncio.CancelledError) as e:
+        # stopped (by the operator, with its parent, by its own time limit) or
+        # died: said in the transcript, and nothing it started outlives it
         if conversation_id is not None:
             subagents.stop_children(conversation_id)
-            seen["final"] = await _settle(db, conversation_id, "stopped",
-                                          subagents.stop_reason(conversation_id))
-        raise
-    except Exception as e:
-        # the error went to the caller and nowhere else: the run's own page only
-        # showed a task with no answer
-        if conversation_id is not None:
-            subagents.stop_children(conversation_id)
-            await _settle(db, conversation_id, "failed", str(e) or repr(e))
+            seen["final"] = await settle(db, conversation_id, e, rec)
         raise
     finally:
         if conversation_id is not None:
@@ -568,20 +560,41 @@ async def _say(db, conversation_id: int, role: str, content: str) -> int:
     return cur.lastrowid
 
 
-async def _settle(db, conversation_id: int, status: str, why: str | None) -> str:
+async def settle(db, conversation_id: int, e: BaseException, rec=None) -> str:
     """Leave a run that did not finish with a reason on it, and return the last
     thing it said. Best effort: it must not replace the error that ended the run."""
+    stopped = isinstance(e, asyncio.CancelledError)
+    why = subagents.stop_reason(conversation_id) if stopped else str(e) or type(e).__name__
+    words = ""
     try:
         await db.rollback()             # the connection was cut off mid-statement
         words = await agentresults.last_words(db, conversation_id)
-        tainted, _ = broker.take_ended_taint(f"guest:{conversation_id}")
-        if status == "stopped":
-            await _say(db, conversation_id, "assistant",
-                       f"[Request interrupted: {why}]" if why else INTERRUPTED_MARKER)
-        await subagents.run_ended(db, conversation_id, status, why, tainted=tainted)
-        return words
     except Exception:  # noqa: BLE001
-        return ""
+        pass
+    await record_failure(db, conversation_id, e, rec, why)
+    tainted, _ = broker.take_ended_taint(f"guest:{conversation_id}")
+    await subagents.run_ended(db, conversation_id, "stopped" if stopped else "failed", why,
+                              tainted=tainted)
+    return words
+
+
+async def record_failure(db, conversation_id: int, e: BaseException, rec=None,
+                         why: str | None = None) -> None:
+    """The last row of a run nobody watched that raised: the same one a chat turn
+    leaves when it dies, or the stop marker (`why` = what stopped it, when it was
+    not the operator). Without it the run has no answer and no reason, which is
+    what one still running looks like."""
+    from .chat import _persist_failure
+    if not isinstance(e, asyncio.CancelledError):
+        await _persist_failure(db, conversation_id, str(e) or type(e).__name__, None, None, rec)
+        return
+    try:
+        mid = await _say(db, conversation_id, "assistant",
+                         f"[Request interrupted: {why}]" if why else INTERRUPTED_MARKER)
+        if rec is not None:
+            await rec.link(mid)
+    except Exception:  # noqa: BLE001 — the marker is best-effort
+        pass
 
 
 async def turn_outcome(db, conversation_id: int, stop, final_content: str):
@@ -756,7 +769,7 @@ async def _run_interactive(conversation_id: int, agent: dict, task: str,
             db, conversation_id, "done",
             tainted=broker.take_ended_taint(f"guest:{conversation_id}")[0] or late_taint)
         bus.publish(chan, {"type": "final", "content": final_content})
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as e:
         # the operator hit stop. Same contract as chat.py's stop: leave the
         # interruption in the transcript so a reopened run doesn't look like it
         # silently produced nothing, publish a final so every attached tail
@@ -765,24 +778,14 @@ async def _run_interactive(conversation_id: int, agent: dict, task: str,
         final_content = INTERRUPTED_MARKER
         subagents.stop_children(conversation_id)
         if db is not None:
-            try:
-                cur = await db.execute(
-                    "INSERT INTO messages (conversation_id, role, content) "
-                    "VALUES (?, 'assistant', ?)",
-                    (conversation_id, INTERRUPTED_MARKER))
-                await db.commit()
-                if rec is not None:
-                    await rec.link(cur.lastrowid)
-                await subagents.run_ended(db, conversation_id, "stopped")
-            except Exception:  # noqa: BLE001 — the marker is best-effort
-                pass
+            await settle(db, conversation_id, e, rec)
         bus.publish(chan, {"type": "final", "content": INTERRUPTED_MARKER})
         raise
     except Exception as e:  # noqa: BLE001 — surface to the GUI, don't 500 mid-stream
         error = str(e) or repr(e)              # a timeout's str() is "" (ROBUST-09)
         subagents.stop_children(conversation_id)
         if db is not None:
-            await _settle(db, conversation_id, "failed", error)
+            await settle(db, conversation_id, e, rec)
         bus.publish(chan, {"type": "error", "message": error})
     finally:
         # the notice fires however the run ended — an agent that died after the

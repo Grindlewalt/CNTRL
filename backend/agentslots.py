@@ -34,6 +34,7 @@ import os
 from .config import settings
 
 _turns: dict[str, str] = {}      # op_id -> the parent it counts against; every turn in here
+_entered: dict[str, int] = {}    # op_id -> enter() calls without their leave()
 _held: dict[str, str] = {}       # ...and the ones that hold a slot now
 _parked: dict[str, int] = {}     # op_id -> waits it is inside of
 _waiting: list["Ticket"] = []    # in the order they came
@@ -119,9 +120,26 @@ def _grant() -> None:
 
 
 def enter(op: str, key: str) -> Ticket:
-    """Ask for a slot for the turn `op`, spawned by `key`. Pair it with leave()."""
+    """Ask for a slot for the turn `op`, spawned by `key`. Pair it with leave().
+    Inside `held` for the same turn it is that slot, not a second one."""
+    _entered[op] = _entered.get(op, 0) + 1
+    if op in _turns:
+        t = Ticket(op, _turns[op])
+        t.granted.set()
+        return t
     _turns[op] = key
     return _ask(Ticket(op, key))
+
+
+@contextlib.asynccontextmanager
+async def held(op: str, key: str):
+    """Hold the slot of the turn `op` for longer than the turn: a job worker takes it
+    before it says it is running (orchestrator.agent_slot)."""
+    try:
+        await enter(op, key).wait()
+        yield
+    finally:
+        leave(op)
 
 
 def _ask(t: Ticket) -> Ticket:
@@ -132,6 +150,10 @@ def _ask(t: Ticket) -> Ticket:
 
 def leave(op: str) -> None:
     """The turn is over, wherever it was: working, queued or waiting."""
+    _entered[op] = _entered.get(op, 0) - 1
+    if _entered[op] > 0:
+        return
+    del _entered[op]
     _turns.pop(op, None)
     _held.pop(op, None)
     for t in [t for t in _waiting if t.op == op]:
@@ -184,6 +206,6 @@ def snapshot() -> dict:
 
 
 def reset_for_tests() -> None:
-    for d in (_turns, _held, _parked, _served):
+    for d in (_turns, _entered, _held, _parked, _served):
         d.clear()
     _waiting.clear()

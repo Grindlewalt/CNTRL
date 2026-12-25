@@ -45,7 +45,6 @@ from .vm import turn as vm_turn
 log = logging.getLogger("cntrl.subagents")
 
 OVER = ("done", "partial", "failed", "stopped")
-RESTARTED = "interrupted by a restart before it finished"
 WITH_PARENT = "it was stopped with the agent that started it"
 MAX_WAIT_S = 3600
 MIN_SECONDS, MAX_SECONDS = 10, 6 * 3600
@@ -195,16 +194,13 @@ async def run_started(db, cid: int, task: asyncio.Task | None = None) -> None:
 
 async def run_ended(db, cid: int, status: str, why: str | None = None, *,
                     tainted: bool = False) -> None:
-    """How the run ended. A failure is also the conversation's rollup, which is where
-    the agents view and the run's own page look for one."""
+    """How the run ended. Its transcript says so too (agents_run.settle): that is
+    where the agents view and the run's own page look."""
     with _advisory("end", cid):
         await db.execute(
             "UPDATE agent_runs SET status = ?, why = ?, tainted = MAX(tainted, ?), "
             "ended_at = datetime('now') WHERE conversation_id = ?",
             (status, why, int(tainted), cid))
-        if status == "failed":
-            await db.execute("UPDATE conversations SET rollup = ? WHERE id = ? AND "
-                             "rollup IS NULL", (f"error: {why}", cid))
         await db.commit()
 
 
@@ -436,7 +432,8 @@ async def spawn(tasks, context: str = "", wait_for_all: bool = False) -> str:
         opened.clear()
     finally:
         for cid in opened:             # cut off half way: say so on the ones already open
-            await run_ended(db, cid, "failed", "it was never started: the spawn was cut off")
+            await agents_run.settle(db, cid, RuntimeError(
+                "it was never started: the spawn was cut off"))
         await db.close()
     for kid in kids:
         _kids[kid.cid] = kid
@@ -654,8 +651,8 @@ async def _finish(kid: Child, res: dict | None, err: str | None) -> None:
                 row = await cur.fetchone()
             if row and row["status"] == "queued":       # it never got as far as its first turn
                 from . import agents_run
-                await agents_run._settle(db, kid.cid, "failed" if status == "failed"
-                                         else "stopped", why)
+                await agents_run.settle(db, kid.cid, RuntimeError(why) if status == "failed"
+                                        else asyncio.CancelledError())
             final = (res or {}).get("final") or await agentresults.last_words(db, kid.cid)
             claimed = agentresults.claims(final, kid.schema)
             wrong = claimed.pop("errors", None)
@@ -1118,7 +1115,8 @@ async def settle_lost() -> int:
     """No run survives a restart. The rows that say "running" are wrong now: say what
     happened, on the run and to the chat that was waiting for it, and keep what a
     child had already changed in its own copy."""
-    from . import agentcopies, agentmsg
+    from . import agentcopies, agentmsg, agents_run
+    from .orchestrator import LOST
     db = await get_db()
     try:
         async with db.execute(
@@ -1128,10 +1126,16 @@ async def settle_lost() -> int:
             rows = [dict(r) for r in await cur.fetchall()]
         for r in rows:
             cid = r["conversation_id"]
-            await run_ended(db, cid, "failed", RESTARTED)
+            async with db.execute("SELECT role, content FROM messages WHERE conversation_id = ? "
+                                  "ORDER BY id DESC LIMIT 1", (cid,)) as cur:
+                last = await cur.fetchone()
+            if last is None or last["role"] != "assistant":
+                # settle_lost_heads has said it for a run that had no answer at all
+                await agents_run.record_failure(db, cid, RuntimeError(LOST))
+            await run_ended(db, cid, "failed", LOST)
             if not r["batch"]:
                 continue
-            result = {"id": cid, "name": r["name"], "status": "failed", "why": RESTARTED,
+            result = {"id": cid, "name": r["name"], "status": "failed", "why": LOST,
                       "recorded": await agentresults.recorded(db, cid),
                       "claimed": agentresults.claims(
                           await agentresults.last_words(db, cid), None)}
@@ -1150,7 +1154,7 @@ async def settle_lost() -> int:
                     await agentmsg.note(
                         to=r["parent_id"], sender=cid, label=r["name"] or "agent",
                         trusted=not r["tainted"],
-                        body=f"Agent {cid}, which you started, did not finish: {RESTARTED}. "
+                        body=f"Agent {cid}, which you started, did not finish: {LOST}. "
                              "Start it again if you still need it.\n"
                              + agentresults.render([result], 3000))
         return len(rows)

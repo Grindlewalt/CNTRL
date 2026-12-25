@@ -20,6 +20,7 @@ import json
 import re
 
 from .agenttree import INTERRUPTED_PREFIX
+from .compaction import is_failed_turn
 
 HOW_TO_READ = ("`recorded` is CNTRL's own record of what the agent did; `claimed` is the "
                "agent's own words, unverified.")
@@ -347,11 +348,11 @@ async def last_words(db, cid: int) -> str:
     said between two calls. What a child stopped at a limit hands back."""
     async with db.execute(
             "SELECT content FROM messages WHERE conversation_id = ? AND role = 'assistant' "
-            "AND content NOT LIKE ? ORDER BY id DESC LIMIT 1",
+            "AND content NOT LIKE ? ORDER BY id DESC LIMIT 5",
             (cid, INTERRUPTED_PREFIX + "%")) as cur:
-        row = await cur.fetchone()
-    if row and (row["content"] or "").strip():
-        return row["content"]
+        async for row in cur:           # not the row that says how it died, either
+            if (row["content"] or "").strip() and not is_failed_turn(row["content"]):
+                return row["content"]
     async with db.execute("SELECT text FROM turn_narration WHERE conversation_id = ? "
                           "ORDER BY id DESC LIMIT 1", (cid,)) as cur:
         row = await cur.fetchone()
