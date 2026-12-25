@@ -1,3 +1,4 @@
+from backend.codeindex import text_lines
 from backend.config import settings
 from backend.fsutil import find_file, list_tree
 from backend.writes import resolve
@@ -53,19 +54,21 @@ async def run(path: str, offset=None, limit=None) -> str:
         if p is None:
             return _missing(slug, path)
     try:
-        text = p.read_text()
+        text = p.read_text(encoding="utf-8")
     except UnicodeDecodeError:
         return f"error: {path} is binary ({p.stat().st_size} bytes)"
     if not text:
         return note + "(empty file)"
 
+    # what this returns never passes `cap`, its own header and notes included: the
+    # loop cuts a longer result, and its cut knows nothing of lines or offsets
     cap = settings.read_file_max_chars
-    lines = text.splitlines()
+    lines = text_lines(text)
     total = len(lines)
 
     if offset is None and limit is None:
         # throw, don't truncate: a tiny error beats a cap-sized dump in context
-        if len(text) > cap:
+        if len(note) + len(text) > cap:
             return (f"error: {path} is {total} lines / {len(text):,} chars — too big to "
                     "return whole. Re-call read_file with offset (1-based start line) and "
                     "limit (line count) to read a slice, or use search_codebase to find "
@@ -76,8 +79,27 @@ async def run(path: str, offset=None, limit=None) -> str:
     if start > total:
         return f"error: {path} has only {total} lines (you asked for offset {start})."
     end = min(total, start - 1 + (limit if limit is not None else total))
-    # no per-line number prefixes: edit_file needs the exact text to match
-    body = "\n".join(lines[start - 1:end])
-    if len(body) > cap:
-        body = body[:cap] + f"\n...(slice truncated at {cap:,} chars — use a smaller limit)"
-    return f"{note}(lines {start}-{end} of {total} — {path})\n{body}"
+
+    def page(last: int, body: str, more: str = "") -> str:
+        # no per-line number prefixes: edit_file needs the exact text to match
+        return f"{note}(lines {start}-{last} of {total} — {path})\n{body}{more}"
+
+    whole = page(end, "\n".join(lines[start - 1:end]))
+    if len(whole) <= cap:
+        return whole
+    # too much for one result: whole lines while they fit, and where to go on
+    def go_on(last: int) -> str:
+        return (f"\n...(cut at {cap:,} chars: lines {last + 1}-{end} are not shown; go on "
+                f"with offset={last + 1})")
+
+    last, room = start - 1, cap - len(page(end, "", go_on(end)))
+    while last < end and len(lines[last]) + 1 <= room:
+        room -= len(lines[last]) + 1
+        last += 1
+    if last >= start:
+        return page(last, "\n".join(lines[start - 1:last]), go_on(last))
+    long = lines[start - 1]
+    more = (f"\n...(line {start} alone has {len(long):,} chars and is cut here; the rest of it "
+            "is only reachable with run_code"
+            + (f"; go on with offset={start + 1})" if start < total else ")"))
+    return page(start, long[:max(0, cap - len(page(start, "", more)))], more)

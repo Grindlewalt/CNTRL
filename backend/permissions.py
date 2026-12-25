@@ -355,13 +355,22 @@ async def judge(tool: str, args: dict, cid: int | None = None) -> tuple[str, str
 
 # --- the gate --------------------------------------------------------------------
 
+def _edits_text(args: dict) -> str:
+    """Every edit of an edit_file call: the further ones ride in `more`, and an
+    operator who is shown only the first would approve the rest unseen."""
+    more = args.get("more")
+    edits = [args, *(more if isinstance(more, list) else [more] if more else [])]
+    text = "\n".join(f"- {e.get('find', '')}\n+ {e.get('replace', '')}" if isinstance(e, dict)
+                     else str(e) for e in edits)
+    return f"{len(edits)} edits:\n{text}" if len(edits) > 1 else text
+
+
 def preview(tool: str, args: dict) -> str:
     """What the operator is shown: the command, or path + a head of the content."""
     if tool == "run_code":
         text = args.get("command") or args.get("code") or ""
     elif tool in ("write_file", "edit_file"):
-        body = args.get("content") if tool == "write_file" else (
-            f"- {args.get('find', '')}\n+ {args.get('replace', '')}")
+        body = args.get("content") if tool == "write_file" else _edits_text(args)
         text = f"{args.get('path', '?')}\n{body or ''}"
     else:
         text = json.dumps(args, ensure_ascii=False, indent=1)
