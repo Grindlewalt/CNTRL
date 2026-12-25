@@ -47,7 +47,8 @@ Run this as the user the server will run as:
 curl -fsSL https://raw.githubusercontent.com/Grindlewalt/cntrl/main/scripts/bootstrap.sh | sh
 ```
 
-It gets the code into `~/cntrl` and starts `scripts/install.sh`. A checkout that
+It gets the code into `~/cntrl` and starts `scripts/install.sh`. If git is
+missing it installs that first, with `sudo`. A checkout that
 is already there is updated and used. You can also clone the repository yourself
 and run `bash scripts/install.sh` in it.
 
@@ -92,9 +93,9 @@ The rest runs as you, and stays in your home directory:
 | the services `cntrl`, `cntrl-pages` and `cntrl-backup` | `~/.config/systemd/user` |
 | the `cntrl` command | `~/.local/bin` |
 
-If the system has no Node that can build the web app, or no Python between 3.11
-and 3.14, the installer downloads a private copy into `~/cntrl/.private` and
-checks its checksum. Nothing else on the machine uses it.
+If the system has no Node that can build the web app, or its Python is older than
+3.11 or newer than 3.14, the installer downloads a private copy into
+`~/cntrl/.private` and checks its checksum. Nothing else on the machine uses it.
 
 **Ports.** The web app takes the first free port from 8000, published pages the
 first free one from 8090. A port you choose with `--port` is never swapped for
@@ -207,8 +208,8 @@ Good to know:
 - There are two kinds of login. Your password gives full access. The line from
   the web app (**Settings > Access > Add computer**) works once and gives a login
   that can only chat: no new projects, no `/undo`, `/history` or `/waiting`, no
-  security pages. Use it on a computer you trust less. You can paste it into the
-  same login form.
+  security pages. It can still read and delete every chat. You can paste it into
+  the same login form.
 - `/project <name>` in a chat that has begun starts a new chat in that project.
   `/project move <name>` moves the chat you are in.
 - You can close the client while an agent works. The work goes on, on the server.
@@ -390,11 +391,10 @@ Then the only way out is a proxy on the server:
   skills, services, published pages, memory notes and schedules. Each has a short
   summary, and "Inspect" opens the chat at the step that asked.
 - **Teams of agents.** An agent can start one or many others, or turn a big job
-  into a plan.
-  In a plan each item works on its own branch. An item can have a check command
-  that must pass before its "done" counts, and a reviewer can send work back. At
-  the end you approve one pull request. A plan that a restart cut off can be
-  resumed.
+  into a plan. In a plan each item works on its own branch. An item can have a
+  check command that must pass before its "done" counts, and a reviewer can send
+  work back. At the end you approve one pull request. A plan that a restart cut
+  off can be resumed.
 - **Research.** Reads many pages at once and writes a report with its sources.
 - **Memory you control.** Plain files. A note an agent writes stays out of its
   prompt until you approve it.
@@ -420,11 +420,11 @@ same way, and you allow it for each project. See
 
 ### Backups
 
-Off until you set an rclone remote in Settings, then hourly: memory, projects,
-agents, skills and the database. The installer does not install
-[rclone](https://rclone.org); **Settings > System** says how to get it. Secrets are included only if
-you turn that on, and only through an rclone crypt remote. To restore, run
-`.venv/bin/python -m backend.cli restore` in `~/cntrl`.
+Off until you set an rclone remote in **Settings > System**, then hourly: memory,
+projects, agents, skills and the database. The installer does not install
+[rclone](https://rclone.org); the same page says how to get it. Secrets are
+included only if you turn that on, and only through an rclone crypt remote. To
+restore, run `.venv/bin/python -m backend.cli restore` in `~/cntrl`.
 
 ## How it works
 
@@ -466,7 +466,7 @@ people need none. The ones you may want:
 | --- | --- | --- |
 | `CNTRL_VM_EGRESS` | off | gives the sandbox a network, through the proxy |
 | `CNTRL_SEARXNG_URL` | port 8080 on this machine | your search server |
-| `CNTRL_COOKIE_SECURE` | off | set it when the server is behind HTTPS |
+| `CNTRL_COOKIE_SECURE` | off | turn it on once the server is behind HTTPS, not before: a browser then logs in over HTTPS only |
 | `CNTRL_VM_GUEST_RAM_BUDGET_MB` | 60 % of the RAM | the most all sandboxes may use together |
 | `CNTRL_DOCKER_BOX_MEM_MB` | 1/12 of the RAM | memory of a project's container |
 | `CNTRL_DOCKER_BOX_CPUS` | 1/3 of the CPUs | CPUs of a container |
