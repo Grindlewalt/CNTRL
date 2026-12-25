@@ -318,7 +318,10 @@ async def test_empty_and_locked():
     seen: list = []
     app = jav3.build_tui("http://h:1", "jvd_x", transport=_server(seen))
     async with app.run_test(size=(150, 45)) as pilot:
-        await pilot.pause(0.3)
+        # this server refuses the token: the login opens by itself, and esc puts it off
+        assert await _until(pilot, lambda: mounted_name(app.top) == "Login")
+        await pilot.press("escape")
+        assert await _until(pilot, lambda: mounted_name(app.top) != "Login")
         app.dispatch("/security calls")
         assert await _until(pilot, lambda: mounted_name(app.top) == "SecurityPage")
         await pilot.pause(0.3)

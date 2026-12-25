@@ -498,12 +498,16 @@ async def test_tui_logged_out_state_and_hint(cfg):
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause(0.3)
         assert app.logged_in is False and app._access_label() == "not logged in"
+        # the login opens by itself, over a home screen that says where it is
+        assert await _until(pilot, lambda: mounted_name(app.top) == "Login")
+        await pilot.press("escape")
+        assert await _until(pilot, lambda: mounted_name(app.top) != "Login")
         assert "not logged in" in _text(app.query_one("#status-left"))
+        assert "/login" in _text(app.query_one("#home-hints"))
         app.editor.text = "hello"
         await pilot.press("enter")
-        await pilot.pause(0.2)
-        assert seen == []
-        assert any("/login" in _text(n) for n in app.query("Note"))
+        assert await _until(pilot, lambda: mounted_name(app.top) == "Login")
+        assert seen == [] and app.editor.text == "hello"
     # a refused token is the same state, not a crash
     app = jav3.build_tui("http://h:1", "jvd_revoked", transport=_fake_server([], seen))
     async with app.run_test(size=(140, 40)) as pilot:
@@ -601,21 +605,11 @@ async def test_tui_password_login_stores_a_session_and_sends_the_cookie(cfg, mon
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause(0.3)
         assert app.logged_in is False
-        app.dispatch("/login")
-        await _until(pilot, lambda: mounted_name(app.top) == "Picker")
-        assert app.top.query_one("#choices").highlighted == 0      # password first
-        await pilot.press("enter")
-        await _until(pilot, lambda: mounted_name(app.top) == "Ask")
+        assert await _until(pilot, lambda: mounted_name(app.top) == "Login")
         await pilot.press(*"h:1", "enter")                         # address
-        assert await _until(pilot, lambda: mounted_name(app.top) == "Confirm")
-        assert "plain http" in app.top.question                 # said before the password
-        await pilot.press("y")
-        assert await _until(pilot, lambda: mounted_name(app.top) == "Ask"
-                            and app.top.question == "Username")
-        await pilot.press(*"operator", "enter")                    # username
-        assert await _until(pilot, lambda: mounted_name(app.top) == "Ask"
-                            and app.top.question == "Password")
-        assert app.top.query_one("#answer").password is True     # hidden
+        assert "plain http" in _text(app.top.query_one("#login-note"))   # before the password
+        await pilot.press(*"operator", "enter")                    # user name
+        assert app.focused.id == "login-password" and app.focused.password is True   # hidden
         await pilot.press("p", "w", "enter")
         assert await _until(pilot, lambda: app.logged_in is True)
         assert app.token == "session:sess" and app.full_access
@@ -1086,8 +1080,8 @@ async def test_tui_agents_screen(cfg):
         # we came from 20, which has finished: the finished view opens on it, green
         assert scr.mode == "finished" and sel() == [20]
         assert [r.nid for r in scr.query("AgentRow") if r.has_class("current")] == [20]
-        # esc: back to the active view, on the Finished row
-        await pilot.press("escape")
+        # ←: the active view, on the Finished row (esc would leave: it opened here by itself)
+        await pilot.press("left")
         await pilot.pause(0.1)
         assert scr.mode == "active" and sel() == ["finished"]
         assert "1 running" in str(scr.query_one("#ag-head").render())

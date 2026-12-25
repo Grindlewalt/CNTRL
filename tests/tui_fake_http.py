@@ -642,6 +642,9 @@ class SeededServer(FakeServer):
             feed.put({"topic": "security", "event": {"type": "stream_open"}}
                      if path == "/api/events" else {"type": "stream_open"})
             return logged(self._sse(feed))          # stays open, says nothing more
+        if path == "/api/notifications" and method == "GET":        # what waits (the status row)
+            waiting = {"asks": 1, "sites": 2, "alerts": 2}
+            return logged(J({"count": sum(waiting.values()), "waiting": waiting, "items": []}))
         if path == "/api/notifications/dnd" and method == "GET":    # off: the status row stays plain
             return logged(J({"on": False, "since": None, "until": None, "break_critical": True}))
         # -- /security

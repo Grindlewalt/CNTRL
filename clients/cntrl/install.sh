@@ -65,10 +65,38 @@ EOF
     chmod 755 "$bin_dir/$name"
   done
 
+  # the first login starts with this server's address filled in. An existing login
+  # (credentials.json, next to it) has its own and is not touched
+  conf="${XDG_CONFIG_HOME:-$HOME/.config}/cntrl"
+  if [ ! -L "$conf" ]; then
+    (umask 077; mkdir -p "$conf" && rm -f "$conf/server" \
+      && printf '%s\n' "$BASE" > "$conf/server") 2>/dev/null || true
+  fi
+
   [ ! -d "$old" ] || echo "note: the old install in $old is no longer used; remove it when you like"
   echo "installed: $bin_dir/cntrl (and $bin_dir/jav3)"
-  case ":$PATH:" in *":$bin_dir:"*) ;; *) echo "note: $bin_dir is not on your PATH" ;; esac
-  echo "next: cntrl         (logs in on first run: paste the line from Settings → Add computer)"
+  run=cntrl
+  case ":$PATH:" in *":$bin_dir:"*) ;; *) path_help; run="$bin_dir/cntrl" ;; esac
+  echo "next: $run"
+  echo "      asks for your user name and password the first time; the server is filled in."
+  echo "      Or paste the line from Settings > Access > Add computer in the web app."
+}
+
+# bin_dir is not on the PATH: the one line that puts it there, for this user's shell.
+path_help() {
+  case "$bin_dir" in "$HOME"/*) dir="\$HOME/${bin_dir#"$HOME"/}" ;; *) dir="$bin_dir" ;; esac
+  add="export PATH=\"$dir:\$PATH\""
+  case "${SHELL##*/}" in
+    zsh) rc="~/.zshrc"; [ -z "${ZDOTDIR:-}" ] || rc="$ZDOTDIR/.zshrc" ;;
+    # a terminal window on a Mac is a login shell, which does not read ~/.bashrc
+    bash) rc="~/.bashrc"; [ "$(uname)" != Darwin ] || rc="~/.bash_profile" ;;
+    fish) rc="" ;;
+    *) rc="~/.profile" ;;
+  esac
+  echo
+  echo "$bin_dir is not on your PATH. Run this once, then open a new terminal:"
+  if [ -n "$rc" ]; then echo "  echo '$add' >> $rc"; else echo "  fish_add_path \"$dir\""; fi
+  echo
 }
 
 { main "$@"; exit; }
