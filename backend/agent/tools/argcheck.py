@@ -241,10 +241,11 @@ def prepare(name: str, handler, args: dict, *, read_only: bool) -> tuple[dict, s
 def _user_fault(e: BaseException) -> str | None:
     detail = getattr(e, "detail", None)
     status = getattr(e, "status_code", None)
+    # the guest's safe_join raises a plain ValueError with the same words
+    if "escapes base directory" in str(detail or (e if isinstance(e, ValueError) else "")):
+        return ("that path is outside the project — use a path relative to the "
+                "project root, without '..' or a leading '/'")
     if isinstance(status, int) and 400 <= status < 500 and isinstance(detail, str):
-        if "escapes" in detail:
-            return ("that path is outside the project — use a path relative to the "
-                    "project root, without '..' or a leading '/'")
         return detail
     if isinstance(e, (FileExistsError, NotADirectoryError)):
         return ("a folder in that path is really a file — pick a path whose parent "
