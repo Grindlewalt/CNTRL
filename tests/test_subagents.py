@@ -468,7 +468,7 @@ async def test_cancel_ends_a_child_and_everything_under_it(chat, monkeypatch):
     assert [r["status"] for r in rows] == ["stopped"] * 2
     assert all("agent that started it" in r["why"] for r in rows)
     assert f"{two} \"agent 2\" · working" in await chat.agents("status")
-    out = await chat.agents("cancel", ids="all")
+    out = await chat.agents("cancel", ids=["all"])
     assert list(results(out)) == [two]
     await _until(lambda: guest.now == 0)
 

@@ -982,7 +982,7 @@ def _caller() -> int:
 async def wait(ids=None, any_: bool = False, seconds=None) -> str:
     try:
         caller = _caller()
-        if ids in (None, "", [], "all"):
+        if ids in (None, "", [], "all", ["all"]):
             kids, old = [k for k in _kids.values() if k.parent == caller and not k.collected], []
             await _read_in_mail(kids)
             kids = [k for k in kids if not k.collected]
@@ -1017,7 +1017,7 @@ def _line(k: Child, depth: int = 0) -> str:
 async def status(ids=None) -> str:
     try:
         caller = _caller()
-        if ids in (None, "", [], "all"):
+        if ids in (None, "", [], "all", ["all"]):
             tops, old = [k for k in _kids.values() if k.parent == caller], []
         else:
             tops, old = await _named(caller, ids)
@@ -1090,7 +1090,7 @@ async def cancel(ids) -> str:
         if ids in (None, "", []):
             return "error: name the ids to cancel, or \"all\"."
         kids, old = ([k for k in _kids.values() if k.parent == caller and not k.over], []) \
-            if ids == "all" else await _named(caller, ids)
+            if ids in ("all", ["all"]) else await _named(caller, ids)
     except ValueError as e:
         return str(e)
     live = [k for k in kids if not k.over]
