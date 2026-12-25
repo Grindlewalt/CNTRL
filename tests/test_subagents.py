@@ -228,6 +228,32 @@ async def test_waiting_parents_do_not_block_their_children(chat, monkeypatch, li
     assert len(guest.of("leaf")) == (3 if how == "spawn" else 6)
 
 
+@pytest.mark.parametrize("tool", ["deploy_agents", "research"])
+async def test_a_turn_that_waits_for_a_job_gives_its_place_to_the_workers(
+        chat, monkeypatch, tool):
+    """Jobs take their places from the same queue (orchestrator.agent_slot)."""
+    from backend import orchestrator
+    from backend.agent.tools import registry
+    real, seen = registry.dispatch, []
+
+    async def job(name, args):
+        if name != tool:
+            return await real(name, args)
+        async with orchestrator.agent_slot(chat.cid + 1000):
+            seen.append(agentslots.snapshot()["working"])
+        return "the workers are done"
+    monkeypatch.setattr(registry, "dispatch", job)
+    monkeypatch.setattr(settings, "agents_max_working", 1)
+
+    async def lead(g):
+        broker.get_turn(g.op).granted |= {tool}        # as a scheduled run has it
+        assert agentslots.snapshot()["working"] == 1
+        return await g.call(tool)
+    Guest(monkeypatch, lambda g: lead)
+    out = await asyncio.wait_for(chat.agents("batch", tasks=["a"], wait=True), 10)
+    assert "the workers are done" in out and seen == [1]
+
+
 async def test_a_queued_child_says_why(chat, monkeypatch):
     monkeypatch.setattr(settings, "agents_max_working", 1)
     Guest(monkeypatch, lambda g: _hang)
