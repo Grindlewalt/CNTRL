@@ -21,7 +21,6 @@ from .agent.loop import db_tool_sink
 from .agent import budget as budget_mod
 from .agent.model import model
 from .vm import broker
-from .vm import turn as vm_turn
 from .vm.turn import run_agent_turn
 from .agent.tools.registry import load_registry, openai_tool_specs
 from .agents_api import _read
