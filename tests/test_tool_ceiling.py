@@ -109,10 +109,93 @@ def test_flat_and_inactive_unchanged(monkeypatch):
     assert not v.active and len(v.wire()) == 5
 
 
-def test_wire_order_stays_registry_order(monkeypatch):
-    v = _build(monkeypatch, {c: 2 for c in "abcd"})
-    for c in "dcba":
+def test_core_leads_and_a_load_appends(monkeypatch):
+    """A load changes nothing before it: the core and `tools` first and always
+    the same, then the sections in the order they were loaded."""
+    v = _build(monkeypatch, {c: 1 for c in "abcdz"})
+    start = v.wire()
+    assert _names(v) == [f"core_{i}" for i in range(10)] + [META]
+    for c in "dbca":
+        before = v.wire()
         v.meta_call({"section": c})
-    order = [s["function"]["name"] for s in v.specs]
-    names = [n for n in _names(v) if n != META]
-    assert names == sorted(names, key=order.index)
+        assert v.wire()[:len(before)] == before and _names(v)[-1] == f"{c}_t0"
+    v.resolve("d_t0", {})                            # a use moves nothing
+    assert _names(v)[len(start):] == ["d_t0", "b_t0", "c_t0", "a_t0"]
+
+
+def test_a_put_away_section_is_the_cheapest_of_the_old_ones(monkeypatch):
+    """Dropping a tool makes the provider re-read everything after it, so of the
+    sections not used recently the one furthest back goes."""
+    v = _build(monkeypatch, {c: 1 for c in "abcde"})
+    for c in "abcd":
+        v.meta_call({"section": c})
+    out = v.meta_call({"section": "e"})              # a and b are the older half
+    assert "section 'b' was put away" in out
+    assert _names(v)[11:] == ["a_t0", "c_t0", "d_t0", "e_t0"]
+    v = _build(monkeypatch, {c: 1 for c in "abcde"})
+    for c in "abcd":
+        v.meta_call({"section": c})
+    v.resolve("b_t0", {})                            # now a and c are
+    v.meta_call({"section": "e"})
+    assert _names(v)[11:] == ["a_t0", "b_t0", "d_t0", "e_t0"]
+
+
+def test_a_held_section_stays_once_used(monkeypatch):
+    """`hold` (the agents section): children may still be running, so the tools
+    to wait for them stay, unless nothing else can make room."""
+    meta = {"h": {"hold": True}}
+    v = _build(monkeypatch, {c: 1 for c in "habcde"}, meta=meta)
+    v.meta_call({"section": "a"})
+    v.resolve("h_t0", {})
+    for c in "bcde":
+        v.meta_call({"section": c})
+    assert "h" in v.loaded and len(v.wire()) <= MAX_VISIBLE
+    v = _build(monkeypatch, {c: 1 for c in "habcde"}, meta=meta)
+    v.meta_call({"section": "a,h,b,c,d"})            # only looked at: nothing to hold
+    assert "h" not in v.loaded and "a" in v.loaded
+    v = _build(monkeypatch, {"h": 2, "big": 4}, meta=meta)
+    v.resolve("h_t0", {})
+    v.meta_call({"section": "big"})                  # the ceiling still wins
+    assert "h" not in v.loaded and len(v.wire()) == MAX_VISIBLE
+
+
+# --- the next turn starts where this one ended ------------------------------------------
+
+def _next(v, calls, first=(), **kw):
+    carried = toolsections.carried(v.specs, calls, first, **kw)
+    return View(toolsections.mark_load(v.specs, carried))
+
+
+def test_the_next_turn_shows_the_same_list_in_the_same_order(monkeypatch):
+    calls = [("core_1", {}), ("d_t0", {}), (META, {"section": "b"}), ("a_t0", {}),
+             ("c_t0", {}), ("d_t0", {}), ("e_t0", {}), ("a_t0", {}), ("nope", {})]
+    v = _build(monkeypatch, {c: 1 for c in "abcde"})
+    for name, args in calls:
+        v.meta_call(args) if name == META else v.resolve(name, args)
+    nxt = _next(v, calls)
+    assert nxt.wire() == v.wire()
+    # and it puts away the same section next, so it knows what was used last
+    v.meta_call({"section": "b"})
+    nxt.meta_call({"section": "b"})
+    assert nxt.wire() == v.wire()
+
+
+def test_a_section_loaded_up_front_keeps_its_place(monkeypatch):
+    """git on a Gitea project: first on every turn, used or not."""
+    v = _build(monkeypatch, {"a": 1, "g": 1, "z": 3})
+    assert _names(_next(v, [], first=("g",)))[11:] == ["g_t0"]
+    assert _names(_next(v, [("a_t0", {})], first=("g",)))[11:] == ["g_t0", "a_t0"]
+
+
+def test_preload_goes_by_recency_when_not_everything_fits(monkeypatch):
+    v = _build(monkeypatch, {c: 2 for c in "abc"})
+    marked = toolsections.mark_load(v.specs, {"a": 2, "b": 0, "c": 1})   # section -> recency
+    v = View(marked)
+    assert v.loaded == {"a", "c"} and _names(v)[11:] == ["a_t0", "a_t1", "c_t0", "c_t1"]
+
+
+def test_a_section_not_used_for_long_is_not_carried(monkeypatch):
+    v = _build(monkeypatch, {"a": 1, "b": 1, "z": 3})
+    calls = [("a_t0", {})] + [("b_t0", {})] * 5
+    assert list(toolsections.carried(v.specs, calls)) == ["a", "b"]
+    assert list(toolsections.carried(v.specs, calls, recent=5)) == ["b"]
