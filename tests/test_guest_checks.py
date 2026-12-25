@@ -109,3 +109,57 @@ async def test_a_finished_items_copy_goes_last(tmp_env, monkeypatch):
     want = [(m, k) for k in ("alpha--i1", "alpha--merge")
             for m in ("prime", None, "check", "pull", "drop")]
     assert [(s.get("mode"), s["active_slug"]) for s in b.specs] == want
+
+
+TURN = """
+import os
+from backend.agent.tools import registry
+async def run_turn(cid, system_prompt, history, **kw):
+    yield {'type': 'tool_call', 'name': 'run_code'}
+    try:
+        await registry._load_handler('run_code')(
+            command='echo $$ > pid.tmp; mv pid.tmp pid; sleep 20', timeout_seconds=30)
+    except asyncio.CancelledError:
+        state['cancelled'] = True
+        raise
+    yield {'type': 'final', 'content': 'done'}
+server.run_turn = run_turn
+def alive(pid):
+    try:
+        os.kill(pid, 0); return True
+    except ProcessLookupError:
+        return False
+"""
+
+
+def test_a_stopped_turn_ends_its_quiet_command(tmp_path):
+    """`cntrl stop` said stopped while the command ran on in the box until its own time
+    limit: the guest only noticed the closed connection when it next had something to say."""
+    out = _script(tmp_path, CHECK + TURN + """
+await prime({'a.txt': 'one'})
+a, b = socket.socketpair(); a.setblocking(False); b.setblocking(False)
+t = asyncio.create_task(server._handle(asyncio.get_running_loop(), b))
+await asyncio.get_running_loop().sock_sendall(a, (json.dumps(
+    {'conversation_id': 1, 'system_prompt': '', 'active_slug': 'alpha'}) + '\\n').encode())
+await begun('pid')
+pid = int((root / 'alpha' / 'pid').read_text())
+out['before'] = alive(pid)
+a.close()
+await asyncio.wait_for(t, 5)
+await asyncio.sleep(0.2)
+out['after'], out['cancelled'] = alive(pid), state.get('cancelled')
+""")
+    assert out == {"before": True, "after": False, "cancelled": True}
+
+
+def test_a_turn_that_is_waited_for_runs_to_its_end(tmp_path):
+    out = _script(tmp_path, CHECK + """
+async def run_turn(cid, system_prompt, history, **kw):
+    yield {'type': 'token', 'text': 'a'}
+    await asyncio.sleep(0.3)
+    yield {'type': 'final', 'content': 'done'}
+server.run_turn = run_turn
+out['ev'] = await ask({'conversation_id': 1, 'system_prompt': '', 'active_slug': 'alpha',
+                       'workspace_tar_b64': tar({'a.txt': 'one'})})
+""")
+    assert [e["type"] for e in out["ev"]] == ["workspace", "token", "final", "staged"]

@@ -266,3 +266,44 @@ async def test_a_cancelled_call_is_ledgered(tmp_env, monkeypatch):
     assert b.input_tokens >= 100 and len(await _rows()) == 1
 
 
+
+
+# --- a model server that cannot parse its own model's tool call ------------------
+
+BROKEN = ('{"error":{"message":"error parsing tool call: invalid character \']\' after object '
+          'key:value pair","type":"api_error"}}')
+
+
+async def test_a_broken_tool_call_is_asked_for_again_in_other_words(monkeypatch, wire):
+    """The end-to-end run on a local model, 2026-12-24: three identical requests gave the
+    same broken call three times, and the whole planned run ended there."""
+    replies, calls = wire
+    sent = []
+    real = ModelClient._stream_once
+
+    def spy(self, base, key, payload):
+        sent.append(list(payload["messages"]))
+        return real(self, base, key, payload)
+    monkeypatch.setattr(ModelClient, "_stream_once", spy)
+    replies += [httpx.Response(500, text=BROKEN) for _ in range(3)]
+    replies.append(_resp([_chunk({"content": "ok"}), _chunk(finish="stop"), DONE]))
+    out = await _run()
+    assert out[-1]["type"] == "message" and out[-1]["content"] == "ok"
+    assert [len(m) for m in sent] == [1, 1, 1, 2] and "valid JSON" in sent[-1][-1]["content"]
+    assert any(e["type"] == "retry" and "not valid JSON" in e["reason"] for e in out)
+
+
+async def test_a_model_that_never_writes_a_readable_call_still_ends(wire):
+    replies, calls = wire
+    replies += [httpx.Response(500, text=BROKEN) for _ in range(20)]
+    with pytest.raises(ModelError, match="parsing tool call"):
+        await _run()
+    assert calls["n"] == 6
+
+
+async def test_another_server_error_is_not_answered_with_advice(wire):
+    replies, calls = wire
+    replies += [httpx.Response(500, text="out of memory") for _ in range(20)]
+    with pytest.raises(ModelError):
+        await _run()
+    assert calls["n"] == 3

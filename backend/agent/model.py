@@ -212,6 +212,18 @@ def _openai_messages(messages: list[dict], reasoning: bool = False) -> list[dict
     return out
 
 
+BROKEN_CALL = ("(from CNTRL) Your last reply held a tool call whose arguments were not valid JSON, so "
+               "nothing ran. Make the call again with valid JSON: escape quotes and line breaks "
+               "inside strings, and close every bracket. For a long text, use smaller steps.")
+
+
+def _unreadable_call(e: ModelError) -> bool:
+    """A model server that parses tool calls itself (Ollama, llama.cpp, vLLM) answers 5xx
+    when its model wrote one that does not parse."""
+    text = str(e).lower()
+    return (e.status or 0) >= 500 and "tool call" in text and "pars" in text
+
+
 class ModelClient:
     """Pure transport to an OpenAI-compatible chat-completions endpoint (every
     provider of kind openai/ollama — DeepSeek, OpenAI, OpenRouter, Groq, ...):
@@ -288,6 +300,7 @@ class ModelClient:
         # a failed attempt is asked again, a provider that refuses calls for a while
         # is waited out (adapters.retrying)
         raw: dict | None = None
+        told = False
         while True:
             try:
                 async for ev in retrying(lambda: self._stream_once(base, key, payload),
@@ -298,6 +311,15 @@ class ModelClient:
                         raw = ev
                 break
             except ModelError as e:
+                if not told and _unreadable_call(e):
+                    # the same request gave the same broken call every time: a changed one
+                    # gets past it, where giving up would end a whole job over one bracket
+                    told = True
+                    payload["messages"] = [*payload["messages"],
+                                           {"role": "user", "content": BROKEN_CALL}]
+                    yield {"type": "retry", "reason": "the model wrote a tool call that is not "
+                                                      "valid JSON, asking again"}
+                    continue
                 if not reasoning or e.status != 400 or "reasoning_content" not in str(e):
                     raise
                 # it did not take the history's reasoning. Thinking is what needs it, and

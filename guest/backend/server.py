@@ -225,10 +225,10 @@ async def _check_in_copy(slug: str, command: str, timeout) -> dict:
         turnctx.run_limit.reset(limit)
 
 
-async def _while_waited_for(loop, conn, work) -> dict | None:
+async def _while_waited_for(loop, conn, work):
     """What `work` returns, or None with it cancelled when the host hangs up first (it
     sends nothing after its request). A check nobody waits for would run on in a copy
-    that the next attempt is about to replace."""
+    that the next attempt is about to replace; a stopped turn, in a box others use."""
     task = asyncio.ensure_future(work)
     gone = asyncio.ensure_future(loop.sock_recv(conn, 1))
     try:
@@ -358,34 +358,41 @@ async def _handle(loop, conn) -> None:
             await send({"type": "workspace", "ok": True})
         tokens = turnctx.enter(spec, slug)
 
-        try:
-            async for ev in run_turn(
-                    spec.get("conversation_id") or 0,
-                    # the host sets `persist` only when it mounted the disk
-                    spec["system_prompt"] + persist.note(spec.get("persist")),
-                    spec.get("history") or [],
-                    tools=spec.get("tool_specs"),
-                    model_name=spec.get("model_name"),
-                    base_url=spec.get("base_url"),
-                    self_check=spec.get("self_check", True),
-                    rewrite_rules=spec.get("rewrite_rules", True),
-                    inject_rules=spec.get("inject_rules", True),
-                    max_iterations=spec.get("max_iterations"),
-                    evict_chars=spec.get("evict_chars"),
-                    # WP5: drain messages other agents addressed to this turn
-                    # between iterations. The drain brokers to the host, which
-                    # resolves WHOSE inbox from the op_id envelope — the guest
-                    # supplies no identity and so cannot read another's.
-                    inbox=spec.get("inbox", False),
-                    on_tool_call=None):
-                await send(ev)
-        except Exception as e:  # noqa: BLE001 — surface any loop crash as a final
-            # `error` marks it as a failure, not an answer: the host raises it
-            # (after the edits come home) so the chat shows an error; `content`
-            # keeps older hosts working
-            await send({"type": "final",
-                        "content": f"(guest loop error: {type(e).__name__}: {e})",
-                        "error": f"{type(e).__name__}: {e}"})
+        async def turn() -> bool:
+            try:
+                async for ev in run_turn(
+                        spec.get("conversation_id") or 0,
+                        # the host sets `persist` only when it mounted the disk
+                        spec["system_prompt"] + persist.note(spec.get("persist")),
+                        spec.get("history") or [],
+                        tools=spec.get("tool_specs"),
+                        model_name=spec.get("model_name"),
+                        base_url=spec.get("base_url"),
+                        self_check=spec.get("self_check", True),
+                        rewrite_rules=spec.get("rewrite_rules", True),
+                        inject_rules=spec.get("inject_rules", True),
+                        max_iterations=spec.get("max_iterations"),
+                        evict_chars=spec.get("evict_chars"),
+                        # WP5: drain messages other agents addressed to this turn
+                        # between iterations. The drain brokers to the host, which
+                        # resolves WHOSE inbox from the op_id envelope — the guest
+                        # supplies no identity and so cannot read another's.
+                        inbox=spec.get("inbox", False),
+                        on_tool_call=None):
+                    await send(ev)
+            except Exception as e:  # noqa: BLE001 — surface any loop crash as a final
+                # `error` marks it as a failure, not an answer: the host raises it
+                # (after the edits come home) so the chat shows an error; `content`
+                # keeps older hosts working
+                await send({"type": "final",
+                            "content": f"(guest loop error: {type(e).__name__}: {e})",
+                            "error": f"{type(e).__name__}: {e}"})
+            return True
+
+        # a stop closes the connection. A turn inside a quiet command sends nothing, so
+        # it would not notice until the command ended, and that ran on in the box
+        if not await _while_waited_for(loop, conn, turn()):
+            return
 
         # ship the guest's staged edits back for host-side reconcile + approval
         if owns_workspace:
