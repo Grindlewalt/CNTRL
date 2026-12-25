@@ -452,11 +452,17 @@ class Settings(BaseSettings):
     # research instead of reading pages itself. 0 disables.
     web_handroll_nudge: int = 6
 
-    # Transient model-API failures (connect errors, 5xx) retry with exponential
-    # backoff — but only if no tokens have streamed to the client yet, so a
-    # retry can never duplicate visible output.
+    # Transient model-API failures (connect errors, dropped streams, 5xx) retry
+    # with exponential backoff; a retry event voids what had already streamed.
     model_retries: int = 2
     model_retry_backoff_seconds: float = 0.5
+    # A provider that refuses calls for a while (429, 529, 503) is waited out
+    # instead: Retry-After when it sends one, else a backoff that starts at
+    # `backoff` and doubles up to a minute. `wait` is the most ONE model call waits
+    # in total before its turn fails (0 = do not wait). Agents on the same model
+    # wait together. Host only: the guest never retries (agent/adapters.py).
+    model_busy_wait_seconds: float = 600
+    model_busy_backoff_seconds: float = 2.0
 
     # Token budget (chars/4 estimate) for the active-project block of the
     # system prompt: project.md plus the operator-ticked context files. Files
