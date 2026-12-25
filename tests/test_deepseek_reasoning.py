@@ -286,8 +286,8 @@ async def test_a_chat_keeps_it_never_shows_it_and_sends_it_on(client, monkeypatc
     assert await _column(cid) == [None, "SECRET THOUGHT"]
     shown = [r.text] + [(await client.get(u)).text for u in (
         "/api/conversations", f"/api/conversations/{cid}/messages",
-        f"/api/logs/conversations/{cid}")]
-    assert "All pass." in shown[2] and "All pass." in shown[3]
+        f"/api/logs/conversations/{cid}", f"/api/chat/{cid}/result")]
+    assert all("All pass." in s for s in shown[2:])
     assert not any("SECRET THOUGHT" in s for s in shown)
     seen = []
     await _say(client, monkeypatch, "sure?", _guest(seen), cid=cid)
