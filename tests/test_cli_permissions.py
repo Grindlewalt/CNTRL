@@ -1,5 +1,5 @@
 """Permission modes in the terminal client (TUI-04): /permissions and a leader key
-choose safe-yolo / auto / ask / yolo, /help and the home screen say so, and the default is
+choose safe-yolo / auto / ask / yolo, /help and the prompt say so, and the default is
 explained once, the first time a turn starts with it."""
 import json
 
@@ -72,13 +72,12 @@ async def test_the_slash_menu_and_the_leader_key_reach_it():
         assert app.screen.title_text == "Permissions"
 
 
-async def test_help_and_the_home_screen_mention_them():
+async def test_help_and_the_prompt_mention_them():
     srv = FakeServer()
     app = jav3.build_tui("http://h:1", "jvd_x", transport=srv.transport())
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause(0.3)
-        hints = str(app.query_one("#home-hints").render())
-        assert "ctrl+x u" in hints and "permissions" in hints
+        assert any("⏵ safe-yolo" in str(w.render()) for w in app.query("Static"))
         app.dispatch("/help")
         assert await wait_for(lambda: top(app) == "Help")
         text = app.screen.text

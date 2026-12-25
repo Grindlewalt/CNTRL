@@ -261,7 +261,8 @@ async def test_home_names_the_keys_a_new_user_needs_and_where_chats_go():
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause(0.3)
         hints = str(app.query_one("#home-hints").render())
-        for key in ("/help", "←", "ctrl+j", "shift+tab", "ctrl+x u", "ctrl+x l", "ctrl+p"):
+        # the few that get someone going; /help has the rest
+        for key in ("enter", "← →", "ctrl+x g", "/help"):
             assert key in hints, key
         assert "files and chats go to" not in hints           # no project loaded
         app.project = "benchmark-game"

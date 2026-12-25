@@ -116,21 +116,17 @@ async def test_slash_login_with_a_bad_address_leaves_the_app_running():
     app = jav3.build_tui("http://h:1", SESSION, transport=_srv())
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause(0.3)
-        notes: list = []
-        real = app.note
-
-        async def note(text, kind="info"):
-            notes.append((text, kind))
-            await real(text, kind)
-        app.note = note
         app.dispatch("/login password")
-        assert await _until(pilot, lambda: _top(app) == "Ask")
-        app.top.query_one("#answer").value = "10.0.0.999:8000"
+        assert await _until(pilot, lambda: _top(app) == "Login")
+        for name, value in (("address", "10.0.0.999:8000"), ("user", "bob"), ("password", "x")):
+            app.top.query_one(f"#login-{name}").value = value
+        app.top.query_one("#login-password").focus()
         await pilot.press("enter")
-        assert await _until(pilot, lambda: any("not a valid server address" in t
-                                               for t, _ in notes))      # said at the address step
-        await pilot.pause(0.3)
-        assert app.is_running and _top(app) != "Ask"
+        # the form is back, at the address, with what is wrong with it
+        assert await _until(pilot, lambda: _top(app) == "Login" and "not a valid server address"
+                            in str(app.top.query_one("#login-note").render()))
+        assert app.focused.id == "login-address" and app.focused.value == "10.0.0.999:8000"
+        assert app.is_running
 
 
 async def test_an_unexpected_error_in_a_command_is_a_note_not_a_crash():
@@ -545,7 +541,7 @@ async def test_persona_is_the_preset_picker_and_agents_is_the_page_TUI15():
 
 # --- TUIB-15 / TUIB-16: the login flows ----------------------------------------------------------------
 
-async def test_the_tui_login_warns_about_plain_http_before_the_password_is_asked_TUIB15(
+async def test_the_tui_login_warns_about_plain_http_before_the_password_is_sent_TUIB15(
         monkeypatch):
     pytest.importorskip("textual")
     sent: list = []
@@ -561,16 +557,18 @@ async def test_the_tui_login_warns_about_plain_http_before_the_password_is_asked
     app = jav3.build_tui("", None, transport=httpx.MockTransport(handler))
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause(0.3)
-        app.dispatch("/login password")
-        assert await _until(pilot, lambda: _top(app) == "Ask")
-        ask = app.top
-        assert "10.0.0.82:8000" in ask.query_one("#answer").placeholder    # an example
-        await pilot.press(*"203.0.113.1:8000", "enter")
-        assert await _until(pilot, lambda: _top(app) == "Confirm")         # before the password
+        assert await _until(pilot, lambda: _top(app) == "Login")
+        form = app.top
+        assert "10.0.0.82:8000" in form.query_one("#login-address").placeholder    # an example
+        await pilot.press(*"203.0.113.1:8000")
+        assert "plain http" in str(form.query_one("#login-note").render())  # as it is typed
+        await pilot.press("enter", *"bob", "enter", *"pw", "enter")
+        assert await _until(pilot, lambda: _top(app) == "Confirm")          # and asked, not sent
         assert "plain http" in app.top.question and "/api/auth/login" not in sent
+        await pilot.pause(0.6)
         await pilot.press("n")                                             # declined: stops here
-        await pilot.pause(0.3)
-        assert _top(app) not in ("Ask", "Confirm") and "/api/auth/login" not in sent
+        assert await _until(pilot, lambda: _top(app) == "Login")
+        assert "/api/auth/login" not in sent and app.logged_in is False
 
 
 async def test_a_loopback_address_needs_no_plain_http_confirm_TUIB15(monkeypatch):
@@ -584,11 +582,12 @@ async def test_a_loopback_address_needs_no_plain_http_confirm_TUIB15(monkeypatch
     app = jav3.build_tui("", None, transport=httpx.MockTransport(handler))
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause(0.3)
-        app.dispatch("/login password")
-        assert await _until(pilot, lambda: _top(app) == "Ask")
+        assert await _until(pilot, lambda: _top(app) == "Login")
         await pilot.press(*"127.0.0.1:8000", "enter")
-        assert await _until(pilot, lambda: _top(app) == "Ask"
-                            and app.top.question == "Username")
+        assert not app.top.query_one("#login-note").display            # nothing to say
+        await pilot.press(*"bob", "enter", *"pw", "enter")
+        assert await _until(pilot, lambda: "wrong username or password" in str(
+            app.top.query_one("#login-note").render()) if _top(app) == "Login" else False)
         await pilot.press("escape")
 
 
@@ -933,7 +932,9 @@ async def test_logged_out_says_not_logged_in_once_and_enter_offers_the_login():
     pytest.importorskip("textual")
     app = jav3.build_tui("http://h:1", None, transport=_srv())
     async with app.run_test(size=(100, 30)) as pilot:
-        await pilot.pause(0.3)
+        assert await _until(pilot, lambda: _top(app) == "Login")      # it opens by itself
+        await pilot.press("escape")
+        assert await _until(pilot, lambda: _top(app) != "Login")
         app.dispatch("/security")
         assert await _until(pilot, lambda: _top(app) == "SecurityPage")
         scr = app.top
@@ -944,8 +945,8 @@ async def test_logged_out_says_not_logged_in_once_and_enter_offers_the_login():
         assert not any("logged in" in r and "not logged in" in r for r in _rows(scr))
         assert "device token" not in " ".join(_rows(scr))
         await pilot.press("enter")                    # offers the password login
-        assert await _until(pilot, lambda: _top(app) == "Ask")
-        assert "Server address" in str(app.top.query_one("Static").render())
+        assert await _until(pilot, lambda: _top(app) == "Login")
+        assert app.top.query_one("#login-address").value == "http://h:1"
         await pilot.press("escape")
         assert await _until(pilot, lambda: _top(app) == "SecurityPage")
 

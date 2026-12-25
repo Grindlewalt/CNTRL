@@ -6,9 +6,11 @@ colours) and **no shift+arrows** (every key route needs a plain key).
 
 ## For the operator
 
-- Install: `curl -fsSL http://10.0.0.82:8000/cli/install.sh | sh`, then `cntrl login` (paste the
-  line from Settings → Add computer; chat only) or `cntrl login --password` (full access: /vms,
-  /security). `cntrl --server 10.0.0.82:8000` points one run at another server with the saved login.
+- Install: `curl -fsSL http://10.0.0.82:8000/cli/install.sh | sh`, then `cntrl`: the login opens
+  by itself with that server filled in (user name, password: full access; or paste the line from
+  Settings > Access > Add computer into any field: chat only). `esc` puts it off, `/login` opens it
+  again. Without the full-screen client: `cntrl login` (the line) or `cntrl login --password`.
+  `cntrl --server 10.0.0.82:8000` points one run at another server with the saved login.
   An installed copy updates itself: `/update` (or `cntrl update`) after the notice
   "a newer cntrl is on the server"; a checkout says `git pull` instead.
 - Pages (jav3.2): `/agents [finished]`, `/security [tab]`, `/vms [tab]` open over the chat with the
@@ -17,6 +19,16 @@ colours) and **no shift+arrows** (every key route needs a plain key).
   and `ctrl+x` plus a letter works there as everywhere. Pages the web has and the terminal does
   not (`/memory /settings /logs /schedules /tools /artifacts`) answer "not in the terminal yet";
   `/web memory` opens that page in the browser.
+- `ctrl+x v` opens Security in a tab of its own; `esc` there goes back to the tab, tile and chat you
+  came from and closes that tab (it stays when you said something in it).
+- The status row says what waits for you and the key that goes there (`3 waiting · ctrl+x v`), and
+  how many runs go on elsewhere (`4 running`). A chat-only login counts the agents that ask.
+- While a turn runs, `/new` (`ctrl+n`), `/sessions`, `/project` and `/agent` leave it running on the
+  server and open the other chat here; `/models` counts from the next message. What you typed for the
+  turn and the agent has not read is in the prompt when you open that chat again. A temporary or
+  `/local` chat has to stay on screen: the other chat opens in a new tab.
+- `/project <name>` works in another project: a new chat there once this one has begun.
+  `/project move <name>` (or `m` in the picker) moves the chat you are in.
 - Panels (jav3.2): the area above the prompt tiles like tmux, up to four panels. `/new-panel`
   splits the focused panel along its longer side with a new chat; a trailing `panel` on a page
   command (`/vms images panel`, `/sessions 7 panel`, `/work panel`) opens it in a new panel. Each
