@@ -184,15 +184,21 @@ def _live_jobs() -> set[str]:
 
 
 async def reap() -> list[str]:
-    """At startup and hourly: copies with no live or pending job. Returns removed keys."""
+    """At startup and hourly: copies with no live or pending job, and no agent whose
+    changes are still only in there (agentcopies.py). Returns removed keys."""
     out: list[str] = []
     r = root()
     if not r.is_dir():
         return out
+    from . import agentcopies
+    try:
+        keep = await agentcopies.working_keys()
+    except Exception:  # noqa: BLE001 — cannot tell what is in use: remove nothing
+        return out
     live = _live_jobs()
     for d in sorted(r.iterdir()):
         m = KEY_RE.match(d.name)
-        if m and m["job"] not in live:
+        if m and m["job"] not in live and d.name not in keep:
             await remove(d.name)
             out.append(d.name)
     return out

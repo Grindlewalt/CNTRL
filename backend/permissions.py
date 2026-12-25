@@ -49,7 +49,10 @@ IN_GUEST_GATED = frozenset({"write_file", "edit_file", "run_code"})
 # still a write-type call: ask mode asks and auto mode's judge sees it first.
 GATED_TOOLS = IN_GUEST_GATED | {"git_commit_request", "git_remote_request", "git_push_request",
                                 "service_request", "package_request",
-                                "environment_request", "skill_request", "gitea_issue"}
+                                "environment_request", "skill_request", "gitea_issue",
+                                # not a tool: bringing an agent's copy over the project's
+                                # files (subagents.copy asks), many writes in one
+                                "agents_merge"}
 GATE_OP = "permission_gate"          # the guest's "may this run?" broker call
 
 YES = "Yes"
@@ -356,6 +359,8 @@ def _headline(tool: str, args: dict) -> str:
         return f"Run in the VM: {what[:160]}"
     if tool in ("write_file", "edit_file"):
         return f"{'Write' if tool == 'write_file' else 'Edit'} {args.get('path', '?')}"
+    if tool == "agents_merge":
+        return f"Merge the changes of agent {args.get('agent')} into {args.get('into')}"
     return f"Allow {tool}?"
 
 

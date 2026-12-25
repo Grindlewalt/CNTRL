@@ -12,8 +12,9 @@ from pydantic import BaseModel
 
 from . import narration
 from .agent.loop import db_tool_sink
+from .vm import broker
 from .vm.turn import run_agent_turn
-from . import providers
+from . import providers, subagents
 from .agents_run import run_agent_headless
 from .auth import require_user
 from .db import get_db, open_conversation
@@ -340,6 +341,8 @@ async def _run_jarvis_headless(task: str, project_slug: str | None,
         cidtoken = runtime.conversation_id.set(conversation_id)
         final = ""
         rec = narration.Recorder(db, conversation_id)
+        await subagents.run_started(db, conversation_id)
+        status, why, tainted = "stopped", None, False
         try:
             async for ev in run_agent_turn(conversation_id, system_prompt,
                                            [{"role": "user", "content": task}],
@@ -348,7 +351,18 @@ async def _run_jarvis_headless(task: str, project_slug: str | None,
                 await rec.feed(ev)
                 if ev["type"] == "final":
                     final = ev["content"]
+            # agents it left at work: nobody will prompt this chat to read them
+            late, tainted = await subagents.join(conversation_id)
+            final += late
+            status = "done"
+        except Exception as e:
+            status, why = "failed", str(e) or repr(e)
+            raise
         finally:
+            subagents.stop_children(conversation_id)
+            tainted = broker.take_ended_taint(f"guest:{conversation_id}")[0] or tainted
+            await subagents.run_ended(db, conversation_id, status, why, tainted=tainted)
+            subagents.run_gone(conversation_id)
             runtime.conversation_id.reset(cidtoken)
             runtime.active_project.reset(ptoken)
             runtime.web_session.reset(wtoken)

@@ -13,9 +13,10 @@ The turn's context envelope is registered host-side by op_id (register_turn) and
 resolved here — the guest never carries it, so a compromised guest can't forge
 active_project / web_session / ephemeral.
 """
+import contextlib
 from dataclasses import dataclass
 
-from .. import runtime
+from .. import agentslots, runtime
 from ..agent import budget as budget_mod
 from ..agent import imageresult
 from ..agent.tools import registry
@@ -44,6 +45,29 @@ class TurnEnvelope:
     parent_op: str | None = None
     # nov2: the work key of the item's copy on a branch (None = the project itself)
     work_key: str | None = None
+    # how many spawns down this turn is (a chat = 0). A brokered spawn runs in a
+    # gateway task, not in the turn's own context, so without this every
+    # generation arrived at depth 0 and autonomy.MAX_SPAWN_DEPTH stopped nothing
+    spawn_depth: int = 0
+    # tools the definition this turn runs as leaves out: a temporary agent it
+    # spawns writes its own role, so it must not get them back that way
+    denied: frozenset = frozenset()
+    # set for a child that runs on its own after the call that spawned it has
+    # returned (subagents.py); None for one its parent is waiting for
+    detached: "Detached | None" = None
+
+
+@dataclass
+class Detached:
+    """The taint of a child that runs beside its parent. A child its parent waits
+    for hands its taint up as it ends (release_turn), because its report is the
+    next thing the parent reads. This one may be read much later, or never, so
+    the ledger entry is kept here and passed on when the parent does read it
+    (subagents.py). `tainted` going in is the parent's own state at the spawn:
+    the brief may be a paraphrase of a web page the parent has forgotten by the
+    time the child starts."""
+    tainted: bool = False
+    nav: str | None = None
 
 
 _envelopes: dict[str, TurnEnvelope] = {}
@@ -60,6 +84,8 @@ def register_turn(env: TurnEnvelope) -> None:
         # a child starts as tainted as the parent that briefed it: its task text
         # may be the parent's paraphrase of a web page
         _taint_op(env.op_id, _nav_tainted.get(env.parent_op))
+    if env.detached is not None and env.detached.tainted:
+        _taint_op(env.op_id, env.detached.nav)
     # attribute the guest's egress (which carries no op_id) to this turn's project
     from .. import egress
     egress.set_context(env.active_project, env.op_id, env.conversation_id)
@@ -68,12 +94,15 @@ def register_turn(env: TurnEnvelope) -> None:
 def release_turn(op_id: str) -> None:
     env = _envelopes.pop(op_id, None)
     parent = env.parent_op if env is not None else None
-    if parent and parent != op_id and op_id in _tainted and parent in _envelopes:
-        # a child that read untrusted content hands the taint up: its report is
-        # about to become a tool result in the parent's context. (A parent that
-        # already ended is skipped: nothing would ever clear the entry.)
-        mark_tainted(parent, _nav_tainted.get(op_id))
-        _from_children[parent] = _from_children.get(parent, 0) + 1
+    if env is not None and op_id in _tainted:
+        if env.detached is not None:
+            env.detached.tainted = True
+            env.detached.nav = env.detached.nav or _nav_tainted.get(op_id)
+        elif parent != op_id:
+            child_taint(parent, _nav_tainted.get(op_id))
+        _ended_tainted[op_id] = _nav_tainted.get(op_id)
+        while len(_ended_tainted) > 512:      # one nobody asked about
+            _ended_tainted.pop(next(iter(_ended_tainted)))
     _tainted.discard(op_id)          # forget the turn's taint history too
     _nav_tainted.pop(op_id, None)
     _taint_src.pop(op_id, None)
@@ -83,6 +112,28 @@ def release_turn(op_id: str) -> None:
     # guest's later traffic.
     from .. import egress
     egress.clear_context(op_id)
+
+
+# op_id -> what tainted it, for turns that ended tainted, until the driver of the
+# run asks (take_ended_taint): a report read back in a later turn is still derived
+# from what the run had read
+_ended_tainted: dict[str, str | None] = {}
+
+
+def take_ended_taint(op_id: str) -> tuple[bool, str | None]:
+    """(did this ended turn read untrusted content, screen or page if one did it)."""
+    if op_id in _ended_tainted:
+        return True, _ended_tainted.pop(op_id)
+    return False, None
+
+
+def child_taint(parent: str | None, nav: str | None = None) -> None:
+    """`parent` is about to read the report of a child that read untrusted
+    content. (A parent that already ended is skipped: nothing would ever clear
+    the entry.)"""
+    if parent and parent in _envelopes:
+        mark_tainted(parent, nav)
+        _from_children[parent] = _from_children.get(parent, 0) + 1
 
 
 def get_turn(op_id: str) -> TurnEnvelope | None:
@@ -150,7 +201,9 @@ def _untrack(op_id: str, task) -> None:
 def cancel_inflight(op_id: str) -> int:
     """Cancel what `op_id` has in flight and, through parent_op, what the ops it
     delegated to have in flight. Returns how many tasks were cancelled. A task
-    never cancels the task it is running in."""
+    never cancels the task it is running in. This also runs at every NORMAL turn
+    end (release_token), so a detached child is left alone here: it outlives the
+    turn on purpose, and a stop reaches it through cancel_conversations."""
     import asyncio
     me = None
     try:
@@ -167,7 +220,8 @@ def cancel_inflight(op_id: str) -> int:
             if not t.done() and t is not me:
                 t.cancel()
                 n += 1
-        stack.extend(e.op_id for e in list(_envelopes.values()) if e.parent_op == o)
+        stack.extend(e.op_id for e in list(_envelopes.values())
+                     if e.parent_op == o and e.detached is None)
     return n
 
 
@@ -175,12 +229,15 @@ def cancel_conversations(ids) -> int:
     """The stop endpoints' hook: cancel the in-flight work of the turns running
     for these conversation ids, or of every op when `ids` is None (the
     operator's stop-all). Independent of the turn's own teardown, which can be
-    slow (its finally awaits the workspace sweep) or wedged."""
+    slow (its finally awaits the workspace sweep) or wedged. The agents beneath
+    them end too, the ones running beside their parent included."""
+    from .. import subagents
+    kids = subagents.stop(ids)
     if ids is None:
         ops = set(_inflight) | set(_envelopes)
     else:
         ops = {e.op_id for e in list(_envelopes.values()) if e.conversation_id in ids}
-    return sum(cancel_inflight(o) for o in ops)
+    return kids + sum(cancel_inflight(o) for o in ops)
 
 
 def verify_token(op_id, token) -> bool:
@@ -306,6 +363,13 @@ _CHILD_TAINT_NOTE = (
     "From here on this turn is treated like one that read the web: anything you "
     "save to memory is quarantined until the operator approves it, and "
     "unverified text does not become a standing rule.]")
+
+
+# Calls that only wait for other agents: the caller holds no slot meanwhile, or
+# enough of them would leave none for the agents they wait for (agentslots.py).
+# A batch spawn that waits, and a question to the operator, do the same themselves.
+_WAITING_TOOLS = frozenset({"spawn_agent", "spawn_temp_agent", "agents_wait",
+                            "deploy_agents", "plan_status"})
 
 
 def _nav_source(name: str) -> str | None:
@@ -452,9 +516,11 @@ async def broker_dispatch(op_id: str, name: str, args: dict,
                 "taint": "trusted"}
     vars_ = (runtime.web_session, runtime.ephemeral, runtime.artifact_slug,
              runtime.event_chan, runtime.active_project, runtime.conversation_id,
-             runtime.agent_memory, runtime.work_key)
+             runtime.agent_memory, runtime.work_key, runtime.spawn_depth,
+             runtime.denied_tools)
     vals = (env.web_session, env.ephemeral, env.artifact_slug, env.event_chan,
-            env.active_project, env.conversation_id, env.memory_slug, env.work_key)
+            env.active_project, env.conversation_id, env.memory_slug, env.work_key,
+            env.spawn_depth, env.denied)
     tokens = [v.set(val) for v, val in zip(vars_, vals)]
     ok_id = (isinstance(call_id, str) and 0 < len(call_id) <= 128
              and call_id.isprintable())
@@ -498,7 +564,9 @@ async def broker_dispatch(op_id: str, name: str, args: dict,
                 "it in the Agents tab, or ask you again in a new message."),
                 "taint": "trusted"}
         kids_before = _from_children.get(op_id, 0)
-        result = await registry.dispatch(name, args)
+        async with (agentslots.parked(op_id) if name in _WAITING_TOOLS
+                    else contextlib.nullcontext()):
+            result = await registry.dispatch(name, args)
         result, img = imageresult.split(result)
         # tier-4 (post-dispatch): stamp taint into the ledger, and mark a
         # laundering promotion on the result the model sees.

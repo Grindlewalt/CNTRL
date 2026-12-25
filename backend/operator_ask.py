@@ -27,7 +27,8 @@ import dataclasses
 import time
 import uuid
 
-from . import bus, runtime
+from . import agentslots, bus, runtime
+from .agent import budget as budget_mod
 
 ASK_TIMEOUT_S = 60 * 60          # an unanswered ask gives up after an hour
 # An orchestrator whose plan run is live waits this long, then goes back to
@@ -240,7 +241,9 @@ async def ask(questions: list[dict], *, extra: dict | None = None,
     try:
         for c in _chans(chan, [cid, *ancestors]):
             bus.publish(c, event)
-        await asyncio.wait({fut}, timeout=wait)     # (wait_for would cancel fut)
+        # an agent waiting for the operator is not working: others may, meanwhile
+        async with agentslots.parked(budget_mod.active_op_id.get()):
+            await asyncio.wait({fut}, timeout=wait)     # (wait_for would cancel fut)
         if fut.done():
             return fut.result()
         if detachable and await _supervising_a_run(cid):

@@ -15,10 +15,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import agenttree, bus, narration
+from . import agentresults, agenttree, autonomy, bus, narration, subagents
 from . import sse as feeds
 from .agent.loop import db_tool_sink
+from .agent import budget as budget_mod
 from .agent.model import model
+from .vm import broker
+from .vm import turn as vm_turn
 from .vm.turn import run_agent_turn
 from .agent.tools.registry import load_registry, openai_tool_specs
 from .agents_api import _read
@@ -99,6 +102,12 @@ def agent_exclusions(agent: dict) -> set[str]:
              | set(agent.get("skills_exclude") or []))
     if names & set(toolsections.SECTIONS):
         names = toolsections.expand_names(names, load_registry())
+    # a definition from before the batch spawn says "no agents" (or "no temporary
+    # ones") with the names there were: it means every way of starting one
+    if names & {"spawn_agent", "spawn_temp_agent"}:
+        names.add("spawn_batch")
+        if {"spawn_agent", "spawn_temp_agent"} <= names:
+            names |= autonomy.SPAWN_TOOLS
     return names
 
 
@@ -110,9 +119,28 @@ def memory_slug(agent: dict) -> str | None:
     return agent.get("slug") if agent.get("own_memory") and agent.get("slug") else None
 
 
+def _denied(agent: dict) -> set[str]:
+    """What this run may not have by definition. A temporary agent (no slug) has a
+    role its spawner wrote, so what the spawner's own definition leaves out stays
+    out; a saved agent is the operator's, and has what the operator gave it."""
+    from . import runtime
+    own = agent_exclusions(agent)
+    return own if agent.get("slug") else own | runtime.denied_tools.get()
+
+
+def too_deep() -> str | None:
+    """Why the running turn may not spawn, or None. It was not offered the spawn
+    tools at the cap; this is for a guest that names one anyway."""
+    from . import runtime
+    if runtime.spawn_depth.get() < autonomy.MAX_SPAWN_DEPTH:
+        return None
+    return (f"error: too deep: agents nest {autonomy.MAX_SPAWN_DEPTH} levels, and you are "
+            "at the last one. Do the work yourself and report back.")
+
+
 def _agent_tools(agent: dict, autonomy_level: str | None = None) -> list[dict]:
-    from . import autonomy, runtime
-    own_exclude = agent_exclusions(agent)
+    from . import runtime
+    own_exclude = _denied(agent)
     excluded = set(own_exclude)
     # a subagent never launches teams or mints persistent infrastructure —
     # but the spawn tools themselves nest up to MAX_SPAWN_DEPTH (fork-bomb
@@ -120,9 +148,7 @@ def _agent_tools(agent: dict, autonomy_level: str | None = None) -> list[dict]:
     # exclusion still wins.
     excluded |= autonomy.NON_DELEGABLE
     if runtime.spawn_depth.get() < autonomy.MAX_SPAWN_DEPTH:
-        for t in ("spawn_agent", "spawn_temp_agent"):
-            if t not in own_exclude:
-                excluded.discard(t)
+        excluded -= autonomy.SPAWN_TOOLS - own_exclude
     entries = [e for e in load_registry() if e["name"] not in excluded]
     # a headless run is the unattended case — honour the project's autonomy dial
     entries = autonomy.filter_entries(entries, autonomy_level)
@@ -197,7 +223,8 @@ async def resolve_run_project(db, agent: dict, requested=_USE_DB) -> str | None:
 
 
 async def _agent_system_prompt(db, agent: dict, active=_USE_DB,
-                               extra_exclude: set[str] | None = None) -> str:
+                               extra_exclude: set[str] | None = None, *,
+                               shared: str | None = None) -> str:
     """The agent's prompt, then the shared project context minus excluded
     sections. The agent's context_exclude tokens (soul.md, user.md, env.md,
     all-projects.md, active-project, ...) are assemble_system_prompt's block
@@ -206,10 +233,20 @@ async def _agent_system_prompt(db, agent: dict, active=_USE_DB,
     `extra_exclude` is the CALLER's own trimming, unioned with the agent's: the
     chat path uses it for the voice local tier's slim sandwich. This is the one
     place the "agent prompt + trimmed context" shape is built, so an agent chat
-    thread and a one-shot run assemble their prompt identically."""
+    thread and a one-shot run assemble their prompt identically.
+
+    `shared` (a batch child; the text its siblings also get, "" for none) puts the
+    role LAST instead: context, how to work, the shared text, then who this one is.
+    A provider caches the prompt from its start, so fifty siblings pay for the
+    common part once, and with the role first they shared nothing."""
     exclude = set(agent.get("context_exclude") or []) | set(extra_exclude or ())
     base = (await assemble_system_prompt(db, exclude=exclude) if active is _USE_DB
             else await assemble_system_prompt(db, active=active, exclude=exclude))
+    if shared is not None:
+        parts = [base, DELEGATED_DRIVE]
+        if shared.strip():
+            parts.append(f"# What everyone on this job is told\n{shared.strip()}")
+        return "\n\n".join(parts + [f"# Your part\n{agent['prompt']}"])
     return f"{agent['prompt']}\n\n---\n\n{base}"
 
 
@@ -295,6 +332,13 @@ built (exact paths), HOW to use or implement it, and any follow-ups. Pure
 lookups skip the note. Your final reply goes to the agent that spawned you:
 outcome first, no process narration."""
 
+# ...and for one of many: its result is collected by the agent that started them
+# all, and fifty memory notes about one job are noise
+BATCH_REPORT_BACK = """# Temporary agent
+You are one of several agents working on parts of one job, and you exist only
+for yours. Do not touch the others' parts. Your final reply is all that is kept
+of you: outcome first, no process narration."""
+
 
 # what the loop returns as the answer when a turn runs out of rounds without one
 CAP_FINAL = "(stopped: hit the ReAct iteration limit"
@@ -311,7 +355,7 @@ def clamp_rounds(n, default: int) -> int:
 
 
 def _temp_agent_def(prompt: str, duplicate: bool, label: str = "",
-                    max_rounds: int | None = None) -> dict:
+                    max_rounds: int | None = None, *, batch: bool = False) -> dict:
     """An in-memory AGENT.md equivalent — same keys the _agent_* helpers read,
     never touches the roster on disk. `duplicate` mirrors the operator's ask:
     a full copy of CNTRL's context only when the task truly needs it.
@@ -321,7 +365,7 @@ def _temp_agent_def(prompt: str, duplicate: bool, label: str = "",
     benchmark run (convs 571-573) with no way for the caller to ask for more."""
     return {
         "name": (label or "").strip()[:40] or "temp agent",
-        "prompt": prompt.strip() + "\n\n" + TEMP_REPORT_BACK,
+        "prompt": prompt.strip() + "\n\n" + (BATCH_REPORT_BACK if batch else TEMP_REPORT_BACK),
         "description": "", "model": "", "base_url": "", "own_memory": False,
         "context_exclude": [] if duplicate else list(TEMP_LEAN_EXCLUDE),
         "tools_exclude": [], "skills_exclude": [],
@@ -356,13 +400,17 @@ def _internal_specs(names: tuple[str, ...]) -> list[dict]:
                               if e["name"] in wanted])
 
 
-async def _run_headless(agent: dict, task: str, active=_USE_DB, *,
-                        job_id: str | None = None, title: str | None = None,
-                        on_open=None, on_event=None,
-                        extra_tools: tuple[str, ...] = (),
-                        work_key: str | None = None) -> dict:
-    """Shared engine for named and temp headless runs. `active` pins the project context without disturbing the
-    operator's live session.
+# no work key given: the run works where its spawner does. A child of an agent that
+# has its own copy (worktrees.py) used to be sent to the project itself
+_INHERIT = object()
+
+# rounds a child gets to put a result right that did not match its schema
+REPAIR_ROUNDS = 4
+
+
+async def _run_headless(agent: dict, task: str, active=_USE_DB, **hooks) -> dict:
+    """Shared engine for named and temp headless runs. `active` pins the project
+    context without disturbing the operator's live session.
 
     Headless runs are subagents of something (a parent turn or a schedule), so
     they get the tight subagent iteration cap unless the agent's definition
@@ -370,66 +418,120 @@ async def _run_headless(agent: dict, task: str, active=_USE_DB, *,
     subagent read dozens of pages and snowball its context.
 
     The keyword hooks exist for a supervisor that runs MANY of these and needs
-    to watch them (plan.py): `on_open(cid)` is awaited as soon as the run's
-    conversation exists (so it can be addressed and monitored before the first
-    model call), `on_event(ev)` sees every loop event (activity for stall
-    detection, tool events for the live tree), `job_id`/`title` file the run
-    under a job, and `extra_tools` grants internal (`enabled: false`) tools."""
+    to watch them (plan.py, subagents.py): `on_open(cid)` is awaited as soon as
+    the run's conversation exists (so it can be addressed and monitored before
+    the first model call), `on_event(ev)` sees every loop event (activity for
+    stall detection, tool events for the live tree), `job_id`/`title` file the
+    run under a job, `extra_tools` grants internal (`enabled: false`) tools,
+    `work_key` is the copy it works in (default: its spawner's). A batch child
+    also has `opened` (its conversation, already open), `shared` (the text its
+    siblings get too), `detached` (it outlives the call that spawned it) and
+    `check` (final text -> what is wrong with it, for one repair turn).
+
+    The run is a task of its own, so that stopping just this run
+    (subagents.stop) ends it and returns to the caller, as a result that says
+    it was stopped, instead of cancelling the caller too."""
+    seen: dict = {"agent": agent["name"], "cid": None, "final": "", "cap": 0}
+    run = asyncio.create_task(_headless(agent, task, active, seen, **hooks))
+    try:
+        return await run
+    except asyncio.CancelledError:
+        me = asyncio.current_task()
+        if seen["cid"] is None or (me is not None and me.cancelling()):
+            raise                       # the caller is being stopped, and the run with it
+        return {"conversation_id": seen["cid"], "agent": seen["agent"],
+                "final": seen["final"], "stop": "stopped", "ended": "stopped",
+                "rounds": None, "cap": seen["cap"]}
+
+
+async def _headless(agent: dict, task: str, active, seen: dict, *,
+                    job_id: str | None = None, title: str | None = None,
+                    on_open=None, on_event=None, extra_tools: tuple[str, ...] = (),
+                    work_key=_INHERIT, opened: tuple | None = None,
+                    shared: str | None = None, detached=None, check=None) -> dict:
+    """The run itself (see _run_headless). A task of its own: the context
+    variables set here end with it."""
     from . import runtime
     db = await get_db()
+    conversation_id = None
     try:
         # take the RESOLVED slug back: _project_autonomy below binds `active`
         # as an SQL parameter, and the raw _USE_DB object() crashes aiosqlite
-        conversation_id, active = await _open_run(db, agent, task, active=active,
-                                                  job_id=job_id, title=title)
+        conversation_id, active = opened or await _open_run(
+            db, agent, task, active=active, job_id=job_id, title=title)
+        seen["cid"] = conversation_id
+        await subagents.run_started(db, conversation_id, asyncio.current_task())
         if on_open is not None:
             await on_open(conversation_id)
         # own fetch-ledger scope: the agent hasn't seen its parent's reads, so
         # it must be able to re-fetch them — and a scheduled run must never be
         # starved by yesterday's claims (the 06:45 news-agent post-mortem)
-        wtoken = runtime.web_session.set(f"run:{conversation_id}")
+        runtime.web_session.set(f"run:{conversation_id}")
         # pin the run's project for its tools (host loop path) + its own children
-        ptoken = runtime.active_project.set(active)
+        runtime.active_project.set(active)
         # nov2: an orchestrator item on a branch: files and the guest's workspace dir
         # follow the work key, everything else stays the project's
-        wktoken = runtime.work_key.set(work_key)
-        cidtoken = runtime.conversation_id.set(conversation_id)
-        system_prompt = await _agent_system_prompt(db, agent, active=active)
-        system_prompt = f"{system_prompt}\n\n{DELEGATED_DRIVE}"
+        if work_key is not _INHERIT:
+            runtime.work_key.set(work_key)
+        runtime.conversation_id.set(conversation_id)
+        system_prompt = await _agent_system_prompt(db, agent, active=active, shared=shared)
+        if shared is None:
+            system_prompt = f"{system_prompt}\n\n{DELEGATED_DRIVE}"
         tools = _agent_tools(agent, await _project_autonomy(db, active))
+        # ...and what a temporary agent of its own may not have either
+        runtime.denied_tools.set(frozenset(_denied(agent)))
         if extra_tools:
             tools = tools + _internal_specs(extra_tools)
         # the desk / browser playbooks ride their tool sections (the loop)
         mdl, burl = _agent_overrides(agent)
-        cap = agent.get("max_iterations") or settings.subagent_max_iterations
-        history = [{"role": "user", "content": task}]
-        final_content = ""
-        stop = None      # why the loop ended other than an answer (loop.py "stop")
-        rec = narration.Recorder(db, conversation_id)
-        try:
+        cap = seen["cap"] = agent.get("max_iterations") or settings.subagent_max_iterations
+        more = {} if detached is None else {"detached": detached}
+        if shared is not None:
+            # the parent reads this, not the operator: no second model call to
+            # restyle it by the operator's writing rules
+            more["rewrite_rules"] = False
+
+        async def turn(history: list[dict], rounds: int):
+            """One pass of the loop: (its answer, why it ended if not on that,
+            the narration recorder to link the answer to)."""
+            rec, final, stop = narration.Recorder(db, conversation_id), "", None
             async for event in run_agent_turn(conversation_id, system_prompt, history,
                                               tools=tools, model_name=mdl,
-                                              base_url=burl, max_iterations=cap,
+                                              base_url=burl, max_iterations=rounds,
                                               active_project=active,
                                               memory_slug=memory_slug(agent),
-                                              on_tool_call=db_tool_sink(db, conversation_id)):
+                                              on_tool_call=db_tool_sink(db, conversation_id),
+                                              **more):
                 await rec.feed(event)
                 if on_event is not None:
                     on_event(event)
                 if event["type"] == "final":
-                    final_content = event["content"]
-                    stop = event.get("stop")
-        finally:
-            runtime.conversation_id.reset(cidtoken)
-            runtime.work_key.reset(wktoken)
-            runtime.active_project.reset(ptoken)
-            runtime.web_session.reset(wtoken)
-        cur = await db.execute(
-            "INSERT INTO messages (conversation_id, role, content) "
-            "VALUES (?, 'assistant', ?)", (conversation_id, final_content))
-        await db.commit()
-        await rec.link(cur.lastrowid)
+                    final, stop = event["content"], event.get("stop")
+            return final, stop, rec
+
+        history = [{"role": "user", "content": task}]
+        # `stop`: why the loop ended other than an answer (loop.py "stop")
+        final_content, stop, rec = await turn(history, cap)
         rounds, ended = await turn_outcome(db, conversation_id, stop, final_content)
+        fix = check(final_content) if check is not None and ended != "budget" else None
+        if fix:
+            await rec.link(await _say(db, conversation_id, "assistant", final_content))
+            await _say(db, conversation_id, "user", fix)
+            history += [{"role": "assistant", "content": final_content},
+                        {"role": "user", "content": fix}]
+            again, _, rec = await turn(history, REPAIR_ROUNDS)
+            final_content = agentresults.with_block(final_content, again)
+        # its own agents may still be at work: this run is not over before they
+        # are, and what they found is part of what it hands back
+        late, late_taint = await subagents.join(conversation_id, on_event)
+        final_content += late
+        tainted, nav = broker.take_ended_taint(f"guest:{conversation_id}")
+        if late_taint and detached is not None:
+            detached.tainted, detached.nav = True, detached.nav or nav
+        elif late_taint:
+            broker.child_taint(budget_mod.active_op_id.get(), nav)
+        await rec.link(await _say(db, conversation_id, "assistant", final_content))
+        await subagents.run_ended(db, conversation_id, "done", tainted=tainted or late_taint)
         return {"conversation_id": conversation_id, "agent": agent["name"],
                 "final": final_content, "stop": stop,
                 # why the loop ended (final / cap / dead_end / budget), the
@@ -437,8 +539,49 @@ async def _run_headless(agent: dict, task: str, active=_USE_DB, *,
                 # names only a budget stop, so the loop's own turn_stats row
                 # is where a hit round cap is recorded
                 "ended": ended, "rounds": rounds, "cap": cap}
+    except asyncio.CancelledError:
+        # stopped: by the operator, with its parent, or by its own time limit.
+        # Said in the transcript, or it reads as a run that produced nothing
+        if conversation_id is not None:
+            subagents.stop_children(conversation_id)
+            seen["final"] = await _settle(db, conversation_id, "stopped",
+                                          subagents.stop_reason(conversation_id))
+        raise
+    except Exception as e:
+        # the error went to the caller and nowhere else: the run's own page only
+        # showed a task with no answer
+        if conversation_id is not None:
+            subagents.stop_children(conversation_id)
+            await _settle(db, conversation_id, "failed", str(e) or repr(e))
+        raise
     finally:
+        if conversation_id is not None:
+            subagents.run_gone(conversation_id)
         await db.close()
+
+
+async def _say(db, conversation_id: int, role: str, content: str) -> int:
+    cur = await db.execute(
+        "INSERT INTO messages (conversation_id, role, content) VALUES (?, ?, ?)",
+        (conversation_id, role, content))
+    await db.commit()
+    return cur.lastrowid
+
+
+async def _settle(db, conversation_id: int, status: str, why: str | None) -> str:
+    """Leave a run that did not finish with a reason on it, and return the last
+    thing it said. Best effort: it must not replace the error that ended the run."""
+    try:
+        await db.rollback()             # the connection was cut off mid-statement
+        words = await agentresults.last_words(db, conversation_id)
+        tainted, _ = broker.take_ended_taint(f"guest:{conversation_id}")
+        if status == "stopped":
+            await _say(db, conversation_id, "assistant",
+                       f"[Request interrupted: {why}]" if why else INTERRUPTED_MARKER)
+        await subagents.run_ended(db, conversation_id, status, why, tainted=tainted)
+        return words
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 async def turn_outcome(db, conversation_id: int, stop, final_content: str):
@@ -478,6 +621,8 @@ def stop_note(result: dict) -> tuple[str, str] | None:
                 "Fix what blocked it (see its transcript), or do the rest yourself.")
     if ended == "budget":
         return ("stopped by the token budget before finishing; partial work:", "")
+    if ended == "stopped":
+        return ("was stopped by the operator before it finished; what it had so far:", "")
     return None
 
 
@@ -503,6 +648,11 @@ async def compact_report(agent_name: str, task: str, report: str,
     cap = settings.agent_report_max_chars
     if len(report) <= cap:
         return report
+    where = (f"on conversation {conversation_id} in the Jobs view; read any part of it "
+             f"with agents(action=\"read\", id={conversation_id})")
+    # the end of a report is where its conclusion and open points are
+    text = report if len(report) <= 24_000 else (
+        report[:16_000] + "\n\n[... the middle is left out here ...]\n\n" + report[-8_000:])
     try:
         parts = []
         async for ev in model.complete([
@@ -511,7 +661,7 @@ async def compact_report(agent_name: str, task: str, report: str,
                 "keep every finding, decision, number and file path that the "
                 "requester needs; drop process narration. Tight markdown, no "
                 "preamble."},
-            {"role": "user", "content": f"Task: {task}\n\nReport:\n{report[:24_000]}"},
+            {"role": "user", "content": f"Task: {task}\n\nReport:\n{text}"},
         ], temperature=0.2):
             if ev["type"] == "message":
                 parts.append(ev["content"])
@@ -519,10 +669,10 @@ async def compact_report(agent_name: str, task: str, report: str,
         if not summary:
             raise ValueError("empty summary")
         return (f"{summary}\n\n(compacted from {len(report):,} chars — full "
-                f"report on conversation {conversation_id} in the Jobs view)")
+                f"report {where})")
     except Exception:  # noqa: BLE001 — degrade to truncation, never fail the run
         return (report[:cap] + f"\n...(truncated: {len(report):,} chars total — "
-                f"full report on conversation {conversation_id} in the Jobs view)")
+                f"full report {where})")
 
 
 @router.post("/{slug}/run")
@@ -574,10 +724,12 @@ async def _run_interactive(conversation_id: int, agent: dict, task: str,
     final_content, error = "", None
     try:
         db = await get_db()
+        await subagents.run_started(db, conversation_id)
         bus.publish(chan, {"type": "start", "conversation_id": conversation_id,
                            "agent": agent["name"], "agent_slug": agent.get("slug")})
         system_prompt = await _agent_system_prompt(db, agent, active=active)
         tools = _agent_tools(agent, await _project_autonomy(db, active))
+        runtime.denied_tools.set(frozenset(_denied(agent)))   # its own task: ends with it
         mdl, burl = _agent_overrides(agent)
         # max_iterations used to be honoured headless and ignored here, so one
         # definition ran two caps depending on who started it. An interactive
@@ -596,11 +748,13 @@ async def _run_interactive(conversation_id: int, agent: dict, task: str,
                 final_content = event["content"]
             else:
                 bus.publish(chan, event)
-        cur = await db.execute(
-            "INSERT INTO messages (conversation_id, role, content) "
-            "VALUES (?, 'assistant', ?)", (conversation_id, final_content))
-        await db.commit()
-        await rec.link(cur.lastrowid)
+        late, late_taint = await subagents.join(
+            conversation_id, lambda ev: bus.publish(chan, ev))
+        final_content += late
+        await rec.link(await _say(db, conversation_id, "assistant", final_content))
+        await subagents.run_ended(
+            db, conversation_id, "done",
+            tainted=broker.take_ended_taint(f"guest:{conversation_id}")[0] or late_taint)
         bus.publish(chan, {"type": "final", "content": final_content})
     except asyncio.CancelledError:
         # the operator hit stop. Same contract as chat.py's stop: leave the
@@ -609,6 +763,7 @@ async def _run_interactive(conversation_id: int, agent: dict, task: str,
         # settles, then re-raise so the task ends properly cancelled.
         error = "run cancelled"
         final_content = INTERRUPTED_MARKER
+        subagents.stop_children(conversation_id)
         if db is not None:
             try:
                 cur = await db.execute(
@@ -618,12 +773,16 @@ async def _run_interactive(conversation_id: int, agent: dict, task: str,
                 await db.commit()
                 if rec is not None:
                     await rec.link(cur.lastrowid)
+                await subagents.run_ended(db, conversation_id, "stopped")
             except Exception:  # noqa: BLE001 — the marker is best-effort
                 pass
         bus.publish(chan, {"type": "final", "content": INTERRUPTED_MARKER})
         raise
     except Exception as e:  # noqa: BLE001 — surface to the GUI, don't 500 mid-stream
         error = str(e) or repr(e)              # a timeout's str() is "" (ROBUST-09)
+        subagents.stop_children(conversation_id)
+        if db is not None:
+            await _settle(db, conversation_id, "failed", error)
         bus.publish(chan, {"type": "error", "message": error})
     finally:
         # the notice fires however the run ended — an agent that died after the
@@ -643,6 +802,7 @@ async def _run_interactive(conversation_id: int, agent: dict, task: str,
         # published first a re-attach landing between the two waited forever
         # on a channel whose terminal event had already gone out to nobody
         _active_runs.pop(conversation_id, None)
+        subagents.run_gone(conversation_id)
         bus.publish(chan, bus.JOB_END)
         if db is not None:
             await db.close()

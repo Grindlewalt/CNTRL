@@ -209,7 +209,7 @@ def test_subagent_tools_are_sectioned_and_non_delegable_stays_out(monkeypatch):
                         lambda e: e.get("requires_local") is not True)
     specs = agents_run._agent_tools({"name": "t"})
     names = {toolsections.spec_name(s) for s in specs}
-    assert not (names & (autonomy.NON_DELEGABLE - {"spawn_agent", "spawn_temp_agent"}))
+    assert not (names & (autonomy.NON_DELEGABLE - autonomy.SPAWN_TOOLS))
     v = View(specs, _hist("go"))
     assert len(v.wire()) <= toolsections.CORE_MAX
     # the agents section offers only what the subagent was granted

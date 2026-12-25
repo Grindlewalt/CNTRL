@@ -224,6 +224,8 @@ async def delete_conversation(conversation_id: int):
             raise HTTPException(
                 status_code=409,
                 detail="turn_in_progress: stop the running agent first")
+        from . import subagents
+        await subagents.gone(conversation_id)
         return await _delete_conversation(conversation_id)
     finally:
         _posting.discard(conversation_id)
@@ -1050,7 +1052,8 @@ async def _run_chat_turn(conversation_id: int, ephemeral: bool,
             artifact_slug=(f"chat-{conversation_id}" if atoken is not None else None),
             web_session=runtime.web_session.get(), ephemeral=ephemeral,
             event_chan=chan,
-            memory_slug=_memory_slug(agent_def) if agent_def else None)
+            memory_slug=_memory_slug(agent_def) if agent_def else None,
+            denied=frozenset(agent_exclusions(agent_def)) if agent_def else frozenset())
         source = guest_turn(conversation_id, system_prompt, history,
                             rules=standing_rules_tail(), tool_specs=tools,
                             read_only=list(read_only_names(entries)),
@@ -1812,7 +1815,8 @@ async def answer_ask(conversation_id: int, body: AskAnswer,
 def _stop(conversation_id: int) -> bool:
     task = _active_turns.get(conversation_id)
     if task is None or task.done():
-        return False
+        # it has answered, but agents it started may still be at work
+        return vm_broker.cancel_conversations({conversation_id}) > 0
     task.cancel()
     # what the turn delegated (spawn_agent, deploy_agents, research) runs in the
     # gateway, not in this task: cancel it now rather than when the turn's own

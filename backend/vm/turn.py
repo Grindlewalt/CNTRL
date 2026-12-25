@@ -24,7 +24,14 @@ leaf, an interactive run — can be tailed by conversation id (GET
 here takes operator messages (agentmsg's operator inbox): open for the turn's
 life, closed after its last drain, with anything that arrived too late for it
 returned on the `final` event as `undelivered`.
+
+Queueing: a turn starts when the server has a slot for it (agentslots.py). Until
+then it yields `queued` events ({"type": "queued", "reason": ...}): one at once and
+one every QUEUE_BEAT_S, so whoever watches sees why nothing happens, and a
+supervisor that counts silence as a stall (plan.py) does not.
 """
+QUEUE_BEAT_S = 15.0
+
 # Conversations with a turn in this function right now: the "is this node
 # running" answer for the agents tree and the node stream. Removed BEFORE the
 # channel's end marker is published, so a subscriber that saw the id here is
@@ -32,8 +39,30 @@ returned on the `final` event as `undelivered`.
 _live: set[int] = set()
 
 
+# ...and runs that are more than one turn in here: one that is still queued before
+# its first, waits for its own agents after its last, or asks for a repaired
+# result in between. Their driver (agents_run.py, subagents.py) holds them.
+_kept: dict[int, int] = {}
+
+
 def live_nodes() -> set[int]:
-    return set(_live)
+    return _live | set(_kept)
+
+
+def keep_live(conversation_id: int) -> None:
+    _kept[conversation_id] = _kept.get(conversation_id, 0) + 1
+
+
+def let_go(conversation_id: int) -> None:
+    """The run is over. In the order the turn itself uses: not live, then the
+    channel's end."""
+    from .. import bus
+    n = _kept.get(conversation_id, 0) - 1
+    if n > 0:
+        _kept[conversation_id] = n
+        return
+    _kept.pop(conversation_id, None)
+    bus.close_job(node_chan(conversation_id))
 
 
 def node_chan(conversation_id: int) -> str:
@@ -44,8 +73,9 @@ async def run_agent_turn(conversation_id, system_prompt, history, *, tools=None,
                          read_only=None, model_name=None, base_url=None,
                          self_check=True, max_iterations=None, on_tool_call=None,
                          active_project=None, rewrite_rules=True,
-                         inject_rules=True, memory_slug=None, inbox=True):
-    from .. import runtime
+                         inject_rules=True, memory_slug=None, inbox=True,
+                         detached=None):
+    from .. import agentslots, runtime
     from ..agent import budget as budget_mod
     from ..agent.tools.registry import openai_tool_specs, read_only_names
     from ..memory import standing_rules_tail
@@ -68,7 +98,11 @@ async def run_agent_turn(conversation_id, system_prompt, history, *, tools=None,
         memory_slug=memory_slug, work_key=runtime.work_key.get(),
         # the turn that delegated to this one: when this turn ends tainted, the
         # broker taints that one too (its report is read there). Host-side only.
-        parent_op=(budget_mod.active_op_id.get() if nested else None))
+        parent_op=(budget_mod.active_op_id.get() if nested else None),
+        # the nesting cap and the definition's exclusions reach the next
+        # generation only through here (a brokered call has no other context)
+        spawn_depth=runtime.spawn_depth.get(), denied=runtime.denied_tools.get(),
+        detached=detached)
 
     from .. import agentmsg, bus
     chan = node_chan(conversation_id)
@@ -78,7 +112,15 @@ async def run_agent_turn(conversation_id, system_prompt, history, *, tools=None,
         agentmsg.open_operator_inbox(conversation_id)
     pending: dict = {}
     final = None
+    # its slot counts against whoever spawned it, or against itself
+    ticket = agentslots.enter(op_id, envelope.parent_op or op_id)
     try:
+        wait = 0.0
+        while not await ticket.wait(wait):
+            ev = {"type": "queued", "reason": ticket.reason()}
+            bus.publish(chan, ev)
+            yield ev
+            wait = QUEUE_BEAT_S
         async for ev in guest_turn(
                 conversation_id, system_prompt, history,
                 rules=standing_rules_tail() if self_check else "",
@@ -119,6 +161,8 @@ async def run_agent_turn(conversation_id, system_prompt, history, *, tools=None,
             bus.publish(chan, {**final, "conversation_id": conversation_id})
             yield final
     finally:
+        agentslots.leave(op_id)
         agentmsg.forget_operator_inbox(conversation_id)
         _live.discard(conversation_id)
-        bus.close_job(chan)
+        if conversation_id not in _kept:        # else let_go says when it is over
+            bus.close_job(chan)

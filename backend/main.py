@@ -18,6 +18,7 @@ from . import (agents_api, agents_run, artifacts_api, auth, backup, browser_api,
 from . import procview_api   # WP4
 from . import pages_api
 from . import orchestrator   # settle_lost_heads at boot
+from . import subagents      # settle_lost at boot
 from . import storage_watch   # captured-context storage check
 from .agent.tools.registry import compile_registry
 from .auth import require_user
@@ -97,6 +98,7 @@ async def lifespan(app: FastAPI):
     await providers.migrate_legacy_override()   # the old nav switch slot -> default
     await schedules.ensure_default_schedules()
     await orchestrator.settle_lost_heads()      # heads a restart cut off
+    await subagents.settle_lost()               # ...and agents, with why; before the reap
     try:
         from . import worktrees
         await worktrees.reap()                  # nov2: copies of jobs that are over
