@@ -115,7 +115,8 @@ async def test_a_failed_headless_agent_shows_as_failed_with_the_reason(client, f
     with pytest.raises(RuntimeError):
         await agents_run.run_temp_agent_headless("You are x.", "map the api", active=None)
     j = await _job(client, "map the api")
-    assert (j["status"], j["done"], j["error"]) == ("failed", True, "model API 401: bad key")
+    assert j["done"] is True                    # it used to look like it was still running
+    assert (j["status"], j["error"]) == ("failed", "model API 401: bad key")
 
 
 async def test_a_failed_scheduled_run_shows_as_failed_with_the_reason(client, failing):
