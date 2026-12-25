@@ -32,7 +32,7 @@ from .agent.agent import Agent
 from .agent.loop import db_tool_sink
 from .autonomy import NON_DELEGABLE
 from .compaction import FAILED_TURN_PREFIX
-from .vm.guest_turn import GuestLoopError
+from .vm.guest_turn import BoxRestarted, GuestLoopError, GuestStreamError, WorkspaceError
 from .vm.turn import run_agent_turn
 from .agent.model import billed_to, complete_text
 from .config import settings
@@ -114,10 +114,14 @@ def transient(e: BaseException) -> bool:
     dropped model stream. A worker's loop runs in the guest, so its model error
     arrives as text (GuestLoopError) and is judged by that.
 
-    A lost guest (GuestStreamError) is not: the job's one copy of the workspace
-    was in it, so a second try would see an empty project and could write new
-    files over the real ones."""
-    if isinstance(e, httpx.TransportError):
+    So is a lost guest (GuestStreamError: it ran out of memory, its box died). The
+    box that comes back gets the project's files again before any turn works in it
+    (guest_turn._claim_push), so a second try never writes over real files from an
+    empty project. Files that did not go in or come back (WorkspaceError) are not: a
+    project too big for its box still is."""
+    if isinstance(e, WorkspaceError):
+        return False
+    if isinstance(e, (httpx.TransportError, GuestStreamError)):
         return True
     if not isinstance(e, (ModelError, GuestLoopError)):
         return False
@@ -414,8 +418,10 @@ async def _work(*, job_id: str, cid: int, kind: str, brief: str, project: str,
         why = reason_of(e)
         bus.publish(job_id, {"type": "node_status", "node_id": cid, "status": "running",
                              "retry": why})
-        task = (f"{brief}\n\n[An earlier attempt at this was cut off ({why}). What it wrote is "
-                "still in the workspace: look at what is already done, then finish the rest.]")
+        kept = ("What it wrote is still in the workspace" if not isinstance(e, GuestStreamError)
+                else "What it wrote is in the workspace, but the last minute of it may be missing")
+        task = (f"{brief}\n\n[An earlier attempt at this was cut off ({why}). {kept}: "
+                "look at what is already done, then finish the rest.]")
 
     async def attempt():
         # the place is given back between the tries: a rate limit is no reason
@@ -441,6 +447,10 @@ async def _work(*, job_id: str, cid: int, kind: str, brief: str, project: str,
                 rounds, ended = await agents_run.turn_outcome(db, cid, stop, final)
             finally:
                 await db.close()
+        # a part is done when its files are in the project: until then they exist only
+        # in the box, and a sibling's command can take that down
+        from . import runtime
+        await flush_workspace(runtime.work_key.get() or project, cid, lost_raises=True)
         return final or "", rounds, ended, cap
 
     bus.publish(job_id, {"type": "node_status", "node_id": cid, "status": "queued"})
@@ -673,7 +683,7 @@ async def job_workspace(project: str | None, *, top_level: bool):
 
 
 async def flush_workspace(project: str | None, cid: int | None = None, *,
-                          timeout: float = 60) -> bool:
+                          timeout: float = 60, lost_raises: bool = False) -> bool:
     """Pull the shared guest write buffer home NOW (PLANS-02). A plan's items
     write into the one guest copy, and the buffer only came home when the last
     holder of the workspace let go, i.e. when the orchestrator's own turn ended:
@@ -681,7 +691,9 @@ async def flush_workspace(project: str | None, cid: int | None = None, *,
     an empty project, and a guest crash or scrub lost every file. Idempotent (the
     guest's pull does not clear the buffer, applying it again is a no-op), and a
     no-op unless a guest workspace is held for the project. `cid` is the turn
-    the write flags should name (the item that just finished). Best-effort."""
+    the write flags should name (the item that just finished). Best-effort: a pull
+    that failed is tried again later. One that never can be, because the box has
+    restarted, raises BoxRestarted with `lost_raises`."""
     if not project:
         return False
     from . import runtime
@@ -692,6 +704,10 @@ async def flush_workspace(project: str | None, cid: int | None = None, *,
     try:
         await asyncio.wait_for(guest_turn.pull_writes(project), timeout=timeout)
         return True
+    except BoxRestarted:
+        if lost_raises:
+            raise
+        return False
     except Exception:  # noqa: BLE001 — the next flush, or the turn-end pack, retries
         return False
     finally:

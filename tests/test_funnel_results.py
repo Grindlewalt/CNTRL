@@ -22,7 +22,7 @@ from backend.agent.budget import BudgetExceeded
 from backend.agent.model import ModelError
 from backend.config import settings
 from backend.db import get_db, init_db
-from backend.vm.guest_turn import GuestLoopError, GuestStreamError
+from backend.vm.guest_turn import GuestLoopError, GuestStreamError, WorkspaceError
 
 PLAN = [{"kind": "subagent", "title": "audit the api", "goal": "List every route without auth",
          "context": "FastAPI, routers live in backend/", "files": ["backend/main.py"],
@@ -268,13 +268,15 @@ def test_what_counts_as_transient():
            GuestLoopError("ModelError: ModelError: anthropic API 529: overloaded"),
            GuestLoopError("ModelError: model stream ended before the reply was complete"),
            GuestLoopError("ModelError: ReadError: "),
-           GuestLoopError("ModelError: the model gateway closed the connection before the reply"))
+           GuestLoopError("ModelError: the model gateway closed the connection before the reply"),
+           # the box that comes back gets the project's files again before anyone
+           # works in it (test_lost_guest_retry)
+           GuestStreamError("guest closed the connection mid-turn"))
     no = (ModelError("x", status=400), ModelError("no key"), BudgetExceeded("spent"),
           GuestLoopError("ModelError: model API 400: 429 tokens over the limit"),
           GuestLoopError("KeyError: 'x'"), ValueError("rate limit"),
-          # the guest that held the job's one workspace copy is gone: a retry
-          # would work on an empty project and write over the real files
-          GuestStreamError("guest closed the connection mid-turn"))
+          # files that do not fit in the box will not fit the second time
+          WorkspaceError("could not be put in its box: the guest closed the connection"))
     assert [e for e in yes if not orchestrator.transient(e)] == []
     assert [e for e in no if orchestrator.transient(e)] == []
 
