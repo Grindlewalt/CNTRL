@@ -30,15 +30,17 @@ def _scope(c: dict) -> str:
 
 
 def _blocked_items(slug: str) -> int:
-    """Plan items that stopped to ask the operator. A runner-made block (a
-    dependency failed) is not a question, so it does not count."""
+    """Plan items that stopped to ask the operator, plus the plan itself when it waits
+    for a Resume. A runner-made block (a dependency failed) is not a question, so it
+    does not count."""
     try:
         p = plan.load(slug)
     except Exception:  # noqa: BLE001 — a corrupt plan file must not blank the sidebar
         return 0
     if not p:
         return 0
-    return sum(1 for it in p.get("items", [])
+    return (p.get("status") in ("paused", "interrupted")) + sum(
+        1 for it in p.get("items", [])
                if it.get("status") == "blocked"
                and not (it.get("last_error") or "").startswith(plan.DEP_BLOCK))
 

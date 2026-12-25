@@ -244,6 +244,9 @@ def _pr_note(plan: dict) -> str:
     m = plan.get("merge") or {}
     tests = plan_checks.line(m.get("check"))
     tests = f"\nTests on the merged branch: {tests}." if tests else ""
+    if (m.get("check") or {}).get("ok") is False:
+        tests += (" The request says so. An item added now starts from the merged branch and "
+                  "can fix it; its work goes into a new request that replaces this one.")
     if m.get("state") == "filed":
         return ("\n\nThe work is filed as one pull request for the operator "
                 f"(branch {m.get('branch')}, request {m.get('request_id')}). The project is "

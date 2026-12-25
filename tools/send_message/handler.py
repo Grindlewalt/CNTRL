@@ -6,8 +6,7 @@ from backend.db import get_db
 # one name for "every unfinished item of the plan I am in" (item:* is the
 # spelling a model reaches for after seeing item:<id> addresses)
 BROADCAST = ("items", "item:*")
-# a plan holds at most 24 items (orchestrator.MAX_NODES); a list may not outgrow it
-MAX_RECIPIENTS = 24
+MAX_RECIPIENTS = settings.plan_max_items      # everyone in one plan, and no more
 
 
 def _addresses(to) -> list[str]:

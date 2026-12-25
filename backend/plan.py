@@ -2462,16 +2462,26 @@ a small unblocking fix directly (a missing stub, a name clash, a wrong path).
    saves an explicit checklist and runs one agent per item in this project, on
    this host, under this project's egress policy, dependencies respected. The
    result says what this host can and cannot do (services, desktop, browser,
-   packages, internet) and warns about items that need what it lacks or hang on
-   too many hard dependencies: fix those with plan_fix before they run.
-2. Monitor: call plan_status with wait_seconds (e.g. 300). It returns when an
-   item changes state, a message arrives for you, or the wait runs out, and
-   shows every item's status, its agent's conversation id, and its result or
-   error. Keep calling it until the run is finished. This is the only way to
+   packages, internet) and warns about items that need what it lacks, hang on
+   too many hard dependencies, or change the same file at the same time: fix
+   those with plan_fix before they run.
+   When you already know the split (the operator listed the parts, or you worked
+   them out), pass your own `items` instead: no planner is called. Give an item a
+   `check` (a command that proves it) wherever one exists. Its agent cannot
+   finish before that passes. For work where a mistake is expensive pass
+   review=true: reviewers read the items' work and send back what is wrong.
+2. Monitor: call plan_status with wait_seconds (e.g. 300). until="change"
+   returns at any change, "problem" when an item fails or blocks, "settled" when
+   the run is over; a message for you ends any wait. With more than about ten
+   items wait for "problem". It shows every item's status, what the running ones
+   are doing now, and each result or error. Keep calling it until the run is
+   finished. This is the only way to
    wait: run_code with a sleep is refused (it blocks, dies at 300 s and cannot
    see the plan).
 3. Steer running items: send_message to item:<id> (or its conversation id) to
-   correct, unblock or inform it the moment you see it drift.
+   correct, unblock or inform it the moment you see it drift. plan_status
+   item=<id> shows its calls so far. If it is beyond steering, plan_fix retry
+   stops it and starts it again with your guidance; cancel stops it for good.
 4. Fix every failed or blocked item, right away, with plan_fix:
    - Read why it stopped (plan_status shows the error and how far it got;
      read the files it wrote if that helps). Work out the actual cause.
@@ -2496,8 +2506,12 @@ a small unblocking fix directly (a missing stub, a name clash, a wrong path).
      other items' work must not wait for every one of them: plan_fix edit with
      soft_deps (the items it only follows) lets it run with what finished and
      report the gaps.
-   plan_fix restarts the run if it had stopped. Keep going until every item is
-   done or skipped. Exception: every {pause_tokens} tokens the run PAUSES for the
+   plan_fix restarts the run if it had stopped, also when the plan's pull request
+   was filed already: work you accept, retry or add then goes into a new request
+   that replaces it. The request carries the result of the project's tests on the
+   merged branch. If they failed, add an item that fixes them (it starts from the
+   merged work). A run "interrupted" by a server restart goes on with plan_fix
+   resume. Keep going until every item is done or skipped. Exception: every {pause_tokens} tokens the run PAUSES for the
    operator's review (running turns finish, nothing new starts). Then report
    where it stands and stop; only the operator resumes it. Go to the operator ONLY for what agents cannot do at all:
    a credential or account, money, a decision that is genuinely theirs. While

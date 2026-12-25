@@ -175,6 +175,10 @@ class Plans:
 
 def _plan_needs(plans: Plans, add) -> None:
     for p in plans.all:
+        if p.get("root_id") and p.get("status") in ("paused", "interrupted"):
+            why = (p.get("paused_reason") or "token checkpoint" if p["status"] == "paused"
+                   else "the server restarted while it was running")
+            add(p["root_id"], 1, f"plan {p['status']}, Resume goes on with it: {why}")
         for it in p["items"]:
             if it["status"] not in ("blocked", "failed"):
                 continue
