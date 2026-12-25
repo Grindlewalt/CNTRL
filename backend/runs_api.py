@@ -12,10 +12,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import bus, orchestrator, research
-from .agent.tools.registry import load_registry, openai_tool_specs
+from . import agenttree, bus, orchestrator, research
 from .auth import require_user
-from .autonomy import NON_DELEGABLE
 from .db import get_db, owning_agent
 from .memory import get_active_project
 
@@ -28,18 +26,47 @@ jobs_router = APIRouter(prefix="/api", tags=["jobs"], dependencies=[Depends(requ
 
 JOB_KINDS = ("agent", "scheduled", "head")
 
+# What agenttree reads to say how a run ended. `ended`: a job's node sets a
+# rollup when it finishes; an agent or scheduled run never does, its mark is the
+# last message (its answer, or the row a failure or a stop leaves).
+_ENDING = (
+    "c.mode, c.agent_slug, c.rollup, "
+    "(c.rollup IS NOT NULL OR EXISTS (SELECT 1 FROM messages m "
+    "  WHERE m.conversation_id = c.id AND m.role = 'assistant')) AS ended, "
+    "(SELECT m.role FROM messages m WHERE m.conversation_id = c.id "
+    "  ORDER BY m.id DESC LIMIT 1) AS last_role, "
+    "(SELECT substr(m.content, 1, 600) FROM messages m WHERE m.conversation_id = c.id "
+    "  ORDER BY m.id DESC LIMIT 1) AS last_head ")
+
+
+async def _with_status(db, rows) -> list[dict]:
+    """The rows with `status` (running, needs_you, done, failed or stopped, as the
+    agents tree has it) and `error`, why a failed one failed. Nothing that raised
+    or was lost in a restart is left without an end, so a run with none is running."""
+    from .chat import _running_loops
+    plans = await agenttree.Plans.load(db)
+    needs = await agenttree.collect_needs(db, plans)
+    live = _running_loops()
+    out = []
+    for row in rows:
+        r = dict(row)
+        status = ("needs_you" if r["id"] in needs
+                  else "running" if not r["ended"] or r["id"] in live
+                  else agenttree._ended_status(r, plans))
+        error = agenttree.error_of(r, plans) if status == "failed" else None
+        for k in ("mode", "ended", "last_role", "last_head"):
+            r.pop(k)
+        out.append({**r, "status": status, "error": error})
+    return out
+
 
 @jobs_router.get("/jobs")
 async def list_jobs(kind: str | None = None):
     if kind is not None and kind not in JOB_KINDS:
         raise HTTPException(status_code=400,
                             detail=f"kind must be one of {', '.join(JOB_KINDS)}")
-    # done: research heads set a rollup when finished; agent/scheduled runs
-    # never set one — their completion mark is the final assistant message.
-    q = ("SELECT c.id, c.kind, c.summary, c.started_at, c.job_id, c.agent_slug, "
-         "p.slug AS project, "
-         "(c.rollup IS NOT NULL OR EXISTS (SELECT 1 FROM messages m "
-         "  WHERE m.conversation_id = c.id AND m.role = 'assistant')) AS done "
+    q = ("SELECT c.id, c.kind, c.summary, c.started_at, c.job_id, p.slug AS project, "
+         + _ENDING +
          "FROM conversations c LEFT JOIN projects p ON p.id = c.project_id "
          "WHERE c.kind IN ('agent', 'scheduled', 'head') ")
     params: tuple = ()
@@ -51,9 +78,15 @@ async def list_jobs(kind: str | None = None):
     try:
         async with db.execute(q, params) as cur:
             rows = await cur.fetchall()
+        ended = {r["id"]: bool(r["ended"]) for r in rows}
+        jobs = await _with_status(db, rows)
     finally:
         await db.close()
-    return {"jobs": [{**dict(r), "done": bool(r["done"])} for r in rows]}
+    # `done` is only "it is over", whichever way; `status` says which
+    for j in jobs:
+        j.pop("rollup")
+        j["done"] = ended[j["id"]]
+    return {"jobs": jobs}
 
 
 def sse(event: dict) -> str:
@@ -121,6 +154,8 @@ async def research_run(body: ResearchRun):
 
 class FunnelRun(BaseModel):
     brief: str
+    # as on ResearchRun: THIS project, not whatever is globally active
+    project: str | None = None
     confirm_peak: bool = False   # ignored; accepted so old clients don't 422
 
 
@@ -132,11 +167,7 @@ async def funnel_run(body: FunnelRun):
     be re-followed via /api/runs/{cid}/stream."""
     if not body.brief.strip():
         raise HTTPException(status_code=400, detail="brief is required")
-    db = await get_db()
-    try:
-        project = await get_active_project(db)
-    finally:
-        await db.close()
+    project = await _resolve_project(body.project)
     if not project:
         raise HTTPException(status_code=400,
                             detail="load a project first — the funnel writes its rollups into it")
@@ -144,15 +175,9 @@ async def funnel_run(body: FunnelRun):
     import uuid
     job_id = uuid.uuid4().hex
 
-    # workers are terminal: a leaf falling through with tools=None would get
-    # the FULL registry (spawn_agent, deploy_agents, create_agent...) — the
-    # deploy_agents handler strips NON_DELEGABLE, and so must this endpoint
-    leaf_tools = openai_tool_specs(
-        [e for e in load_registry() if e["name"] not in NON_DELEGABLE])
     queue = bus.subscribe(job_id)
-    task = asyncio.create_task(
-        orchestrator.run_job(job_id, body.brief, project,
-                             leaf_tools=leaf_tools))
+    # no leaf_tools: orchestrator.worker_tools decides what a worker may use
+    task = asyncio.create_task(orchestrator.run_job(job_id, body.brief, project))
 
     async def event_stream():
         try:
@@ -177,14 +202,15 @@ async def list_runs():
     db = await get_db()
     try:
         async with db.execute(
-            "SELECT c.id, c.summary, c.job_id, c.started_at, c.rollup, p.slug AS project_slug "
+            "SELECT c.id, c.summary, c.job_id, c.started_at, p.slug AS project_slug, "
+            + _ENDING +
             "FROM conversations c LEFT JOIN projects p ON p.id = c.project_id "
             "WHERE c.kind = 'head' ORDER BY c.started_at DESC LIMIT 100") as cur:
-            rows = await cur.fetchall()
+            rows = await _with_status(db, await cur.fetchall())
     finally:
         await db.close()
     # a head with no rollup yet is still running (watchable live)
-    return {"runs": [{**dict(r), "running": r["rollup"] is None} for r in rows]}
+    return {"runs": [{**r, "running": r["rollup"] is None} for r in rows]}
 
 
 def _depths(nodes) -> dict:
@@ -214,9 +240,9 @@ async def run_stream(cid: int):
             raise HTTPException(status_code=404, detail="no such run")
         job_id = head["job_id"]
         async with db.execute(
-            "SELECT id, kind, summary, rollup, parent_conversation_id "
-            "FROM conversations WHERE job_id = ? ORDER BY id", (job_id,)) as cur:
-            nodes = [dict(r) for r in await cur.fetchall()]
+            f"SELECT c.id, c.kind, c.summary, c.parent_conversation_id, {_ENDING}"
+            "FROM conversations c WHERE c.job_id = ? ORDER BY c.id", (job_id,)) as cur:
+            nodes = await _with_status(db, await cur.fetchall())
         # the agent this job works for (the head's launcher lineage), so a
         # client can filter job streams by agent the same way live events allow
         owner = await owning_agent(db, cid)
@@ -239,10 +265,13 @@ async def run_stream(cid: int):
                            "parent_id": parent if parent in in_job else None,
                            "kind": n["kind"], "title": title,
                            "depth": depths.get(n["id"], 0), "agent_slug": owner})
-                if n["rollup"] is not None:
+                if n["status"] == "failed":     # as it was said live
+                    yield sse({"type": "error", "node_id": n["id"], "message": n["error"]})
+                elif n["rollup"] is not None:
                     yield sse({"type": "node_done", "node_id": n["id"], "rollup": n["rollup"]})
             if done_at_start:
-                yield sse({"type": "job_final", "job_id": job_id, "root_id": cid})
+                yield sse({"type": "job_final", "job_id": job_id, "root_id": cid,
+                           "status": next(n["status"] for n in nodes if n["id"] == cid)})
                 return
             while True:  # follow live
                 try:
@@ -272,25 +301,20 @@ async def run_stream(cid: int):
 
 @router.get("/{cid}/tree")
 async def run_tree(cid: int, depth: str = "shallow"):
+    q = ("SELECT c.id, c.kind, c.summary, c.parent_conversation_id, c.job_id, " + _ENDING
+         + "FROM conversations c WHERE ")
     db = await get_db()
     try:
-        async with db.execute(
-            "SELECT id, kind, summary, rollup, parent_conversation_id, job_id "
-            "FROM conversations WHERE id = ?", (cid,)) as cur:
+        async with db.execute(q + "c.id = ?", (cid,)) as cur:
             node = await cur.fetchone()
         if node is None:
             raise HTTPException(status_code=404, detail="no such run node")
         if depth == "full":
-            async with db.execute(
-                "SELECT id, kind, summary, rollup, parent_conversation_id, job_id "
-                "FROM conversations WHERE job_id = ? ORDER BY id", (node["job_id"],)) as cur:
+            async with db.execute(q + "c.job_id = ? ORDER BY c.id", (node["job_id"],)) as cur:
                 rows = await cur.fetchall()
         else:
-            async with db.execute(
-                "SELECT id, kind, summary, rollup, parent_conversation_id, job_id "
-                "FROM conversations WHERE parent_conversation_id = ? ORDER BY id", (cid,)) as cur:
-                children = await cur.fetchall()
-            rows = [node, *children]
+            async with db.execute(q + "c.parent_conversation_id = ? ORDER BY c.id", (cid,)) as cur:
+                rows = [node, *await cur.fetchall()]
+        return {"nodes": await _with_status(db, rows)}
     finally:
         await db.close()
-    return {"nodes": [dict(r) for r in rows]}
