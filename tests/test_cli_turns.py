@@ -324,3 +324,29 @@ async def test_a_draft_taken_back_to_check_the_work_says_why():
         kinds = [k for k, _ in log(app)]
         assert kinds.count("Reply") == 1 and app.last_reply == "All done, and it runs."
         assert [t for t in [s for _, s in log(app)] if "checking its work" in t] == said   # it stays
+
+
+@pytest.mark.parametrize("kind", ["waiting", "queued"])
+async def test_a_turn_that_cannot_start_yet_says_what_it_waits_for(kind):
+    srv = FakeServer()
+    app = jav3.build_tui("http://h:1", "jvd_x", transport=srv.transport())
+    async with app.run_test(size=(80, 24)) as pilot:
+        await open_chat(pilot, app, srv)
+        assert await wait_for(lambda: app.cid == 4)
+        why = "waiting for a box: 3 of 3 are in use"
+        # the server says it a second time as thinking, for clients that do not know the event
+        srv.feed.put({"type": kind, "reason": why}, {"type": "think", "text": f"({why})\n"})
+        assert await wait_for(lambda: why in status(app))
+        await pilot.pause(0.2)
+        assert not app.query("ThinkView")
+        # it says so once however long it takes: that is no silence to warn about
+        app.turn.last_event -= jav3.QUIET_WARN_S + 5
+        first = status(app)
+        assert await wait_for(lambda: status(app)[0] != first[0])
+        assert why in status(app) and "nothing for" not in status(app)
+        srv.feed.put({"type": kind, "reason": None})
+        assert await wait_for(lambda: "working" in status(app) and why not in status(app))
+        srv.feed.put({"type": kind, "reason": why}, {"type": "token", "text": "Hello"})
+        assert await wait_for(lambda: any("Hello" in t for _, t in log(app)))
+        assert why not in status(app)                       # it started without saying "over"
+        await finish(srv, app)

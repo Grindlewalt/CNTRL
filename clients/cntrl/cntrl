@@ -7,7 +7,7 @@ commands for scripts and other agents.
     cntrl -c | -r ID            resume the latest chat | chat ID
     cntrl run "message"         run an agent, wait, print its answer (-d: only its id)
     cntrl ps | wait | show | send | stop | inbox     the runs, from a shell
-    cntrl login                 paste the line from Settings -> Add computer (chat only)
+    cntrl login                 paste the line from Settings > Access > Add computer (chat only)
     cntrl login --password      server address, username, password (full access)
                                (or /login inside the TUI: either of the two)
     cntrl server VERB           on the server's own machine: doctor, restart, logs, ...
@@ -2164,6 +2164,7 @@ class TurnState:
         self.thought = 0.0                # seconds spent thinking over finished thoughts
         self.last_event = time.monotonic()   # any event but a keepalive
         self.retry: tuple | None = None   # (what to say, wait in s, when): see asked_again
+        self.hold = ""                    # what the turn waits for before it starts: see held
         self.pulse: dict | None = None    # the server's /pulse answer, once asked
         self.pulse_at = 0.0               # when it was last asked
         self.pulse_off = False            # an older server (404): don't ask again
@@ -2188,9 +2189,27 @@ class TurnState:
         wait = ev.get("wait_s")
         self.retry = (text, wait if type(wait) is int else 0, time.monotonic())
 
+    def held(self, ev: dict) -> bool:
+        """A turn that cannot start yet says why, once: `waiting` (for a free box) and
+        `queued` (for its place among the working agents), reason null when that is over.
+        True when `ev` is one of these, or the same words again as a `think` (for clients
+        that do not know the event), and there is nothing more to show of it."""
+        t = ev.get("type")
+        if t in ("waiting", "queued"):
+            self.hold = " ".join(str(ev.get("reason") or "").split())
+            return True
+        if self.hold and t == "think" \
+                and " ".join(str(ev.get("text") or "").split()) == f"({self.hold})":
+            return True
+        self.hold = ""
+        return False
+
     def retry_line(self, room: int = 200) -> str | None:
-        """asked_again's words, the seconds in them counted down. In a narrow row the end
-        stays whole: it says what happens next ("asking again in 12 s")."""
+        """What the turn waits for: held's words, or asked_again's with the seconds in them
+        counted down. In a narrow row the end of these stays whole: it says what happens next
+        ("asking again in 12 s")."""
+        if self.hold:
+            return _short(self.hold, room)
         if self.retry is None:
             return None
         text, wait, at = self.retry
@@ -2206,7 +2225,7 @@ class TurnState:
         """(level, text) when the turn has said nothing for long: ("wait", "waiting for
         the model · 35s") from QUIET_WAIT_S, ("warn", "! nothing for 2m · ...") from
         QUIET_WARN_S. None while a tool runs (it shows its own time) or while busy."""
-        if self.running:
+        if self.running or self.hold:
             return None
         q = self.quiet_s()
         if q < QUIET_WAIT_S:
@@ -12063,8 +12082,8 @@ def build_tui(base: str, token: str, **kw):
                        f"(try {max(1, lk.tries)}{nxt}) · esc gives up")
                 parts = [(msg, f"[$error]{_esc(msg)}[/]", 0)]
                 armed = False
-            elif t.retry is not None and not self.stop_requested \
-                    and t.quiet_s() < QUIET_WARN_S:
+            elif not self.stop_requested and (t.hold or t.retry is not None
+                                              and t.quiet_s() < QUIET_WARN_S):
                 r = t.retry_line(max(30, self._status_width() - 4
                                      - len(self._status_right()[0][0])))
                 parts = [(f"x {r}", f"{spin}[$warning]{_esc(r)}[/]", 0)]
@@ -13082,6 +13101,8 @@ def build_tui(base: str, token: str, **kw):
             turn.pulse = None
             if t != "retry":
                 turn.retry = None
+            if turn.held(ev):
+                return False
             if t not in ("think", "retry"):
                 self._think_end(turn)
             if t == "start":
@@ -18750,7 +18771,7 @@ COMMANDS = {
               "or your own words; one per question."),
     "server": ("VERB", "On the server's own machine."),
     "login": ("[--password | --print-token]", "Log this computer in with the line from Settings "
-              "→ Add computer (chat only), or with --password for full access. The line is "
+              "> Access > Add computer (chat only), or with --password for full access. The line is "
               "asked for, or read from stdin."),
     "logout": ("", "Revoke this computer's token and forget it."),
     "whoami": ("", "Who the login in use is, and on which server."),
