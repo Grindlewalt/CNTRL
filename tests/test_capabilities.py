@@ -28,6 +28,7 @@ def _host(monkeypatch, *, boxes_on=True, prof=PROFILE, eff=OWN_DESKTOP, built=Tr
     """Substitute what the probe reads. `browsers`: [(name, paused)]; `grants`:
     {"read": bool, "act": bool}; `desks`: names of connected computers."""
     monkeypatch.setattr(settings, "vm_boxes_enabled", boxes_on)
+    monkeypatch.setattr(settings, "vm_egress", True)
 
     async def profile(slug):
         return dict(prof) if prof is not None else None

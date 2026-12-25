@@ -326,6 +326,8 @@ def price_for(model_id: str | None) -> tuple[bool, dict | None]:
     pid, mid = split_id(model_id)
     if pid:
         m = model_info(pid, mid)
+        if _price(m) is None and not needs_key(catalog()["providers"][pid]):
+            return True, {"in": 0.0, "out": 0.0, "cache": 0.0}     # a model you run yourself
         return (m is not None), _price(m)
     order = ["deepseek", *[p for p in catalog()["providers"] if p != "deepseek"]]
     for p in order:

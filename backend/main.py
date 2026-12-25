@@ -29,7 +29,7 @@ from .version import __version__
 from .memory import ensure_memory_seeds
 from .vm.egress_proxy import proxy as egress_proxy
 from .vm.gateway_server import gateway
-from .vm.lifecycle import reaper_loop, vm
+from .vm.lifecycle import docker_only_host, reaper_loop, vm
 
 
 def require_single_process(env=None) -> None:
@@ -115,7 +115,7 @@ async def lifespan(app: FastAPI):
     triage = asyncio.create_task(reviewer.sweeper_loop())  # auto queue triage
     storage = asyncio.create_task(storage_watch.watch_loop())  # captured-context retention + size notice
     await gateway.start()          # host vsock model gateway (no-op if no vsock)
-    if settings.vm_egress:
+    if settings.vm_egress and not docker_only_host():     # Docker boxes use a socket, no tap
         await vm.net_up()          # tap/nft/dnsmasq/pcap up BEFORE the proxy binds
     await egress_proxy.start()     # monitored-egress proxy (no-op unless vm_egress)
     await guest_shell.start_unix_server()   # co-working shell CLI front door
@@ -149,7 +149,7 @@ async def lifespan(app: FastAPI):
         if settings.vm_boxes_enabled:
             from .vm import boxes
             await boxes.stop_all()  # ...nor any other box
-        if settings.vm_egress:
+        if settings.vm_egress and not docker_only_host():
             await vm.net_down()
 
 

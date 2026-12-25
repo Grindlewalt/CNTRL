@@ -14,8 +14,8 @@ asks the same checks the tools themselves make, once, before the plan is written
              (whether a CNTRL tab is open is only known to browser_list_tabs, which
              is a call into the operator's browser: not made from here)
   desk       a computer (or the box's desktop) connected for computer use
-  internet   the profile's network: none / deny-by-default (new sites queue for
-             the operator) / allow-by-default
+  internet   the server's switch (vm_egress), then the profile's network: none /
+             deny-by-default (new sites queue for the operator) / allow-by-default
 
 It invents no policy: every verdict is the one the tool's own refusal comes from
 (vm/services.file_request, packages.file_request, screenshot's NEEDS_DESKTOP,
@@ -140,6 +140,9 @@ def _desk() -> dict:
 
 
 def _internet(prof: dict | None) -> dict:
+    if not settings.vm_egress:
+        return _no("agents have no network on this server (CNTRL_VM_EGRESS is off), and no site can "
+                   "be approved until the operator switches it on; web_search and web_read still work")
     if not prof:
         return {"ok": None, "note": "no security profile to read"}
     from . import profiles

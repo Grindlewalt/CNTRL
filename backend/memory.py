@@ -574,7 +574,7 @@ STATIC_BEHAVIOR = """# Behavior — how you work
   files written there are kept in the project, everything else is wiped between
   batches. What must survive belongs in a project file (a setup.sh, a declared
   dependency).
-- Its internet is OFF by default and, when on, goes through a monitored egress
+- Its internet goes through a monitored egress
   proxy to the project's allowed hosts only; a new host is refused and queued
   for the operator. So a network or DNS error, or a 403 from a host nobody
   approved, is usually that gate. Name the exact hosts (pypi.org AND
@@ -662,6 +662,22 @@ working. A bad argument is yours: fix the call.
 - A message to a plan item (`item:<id>`) that is not running is kept as a note
   it reads when it starts. That is success: don't wait for a reply.
 """
+
+_NET_ON = STATIC_BEHAVIOR[STATIC_BEHAVIOR.index("- Its internet goes through"):
+                          STATIC_BEHAVIOR.index("- Servers you start are at localhost")]
+_NET_OFF = """- It has no internet: the operator has not switched agents' network on for this
+  server. Nothing you try is queued, and there is no host to approve, so never
+  say that one is waiting. When work needs a download, say so and name the
+  switch: `CNTRL_VM_EGRESS=1` in the server's env file, then a restart (the
+  README's "Network access for agents").
+"""
+
+
+def behavior() -> str:
+    """The behavior block with the network this server really gives its agents.
+    The switch is read at start, so the block stays the same between deploys."""
+    return STATIC_BEHAVIOR if settings.vm_egress else STATIC_BEHAVIOR.replace(_NET_ON, _NET_OFF)
+
 
 PROJECT_TEMPLATE = """# {name}
 
@@ -1164,7 +1180,7 @@ async def assemble_system_prompt(db: aiosqlite.Connection, active=_USE_DB,
     # rule injection (the measured adherence mechanisms).
     parts: list[tuple[str, str]] = [
         ("soul.md", read_memory_file("soul.md")),
-        ("behavior", STATIC_BEHAVIOR),
+        ("behavior", behavior()),
         ("user.md", "# About the user\n" + read_memory_file("user.md")),
         ("env.md", "# Environment\n" + read_memory_file("env.md")),
         ("secrets-index", secrets_index()),

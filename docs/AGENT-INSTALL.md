@@ -190,8 +190,9 @@ Phase 0 already settled, and say why you left them out.
     - Network for agents: **ask about each new site** (default), allow new
       sites, or no network. This is the profile's rule for when egress is on.
       Egress itself stays off after the install (no network for any agent)
-      until the person sets `CNTRL_VM_EGRESS=1` and gives the host nftables,
-      dnsmasq, tcpdump and a passwordless sudo rule for
+      until the person adds `CNTRL_VM_EGRESS=1` to the env file and restarts
+      CNTRL. Where agents run in Docker that is all. With KVM the host also
+      needs nftables, dnsmasq, tcpdump and a passwordless sudo rule for
       `vm/net/net_up.sh`; the installer does none of that. Say so.
     - Where projects run: **the shared box** (default with KVM), each in its own
       VM, or each in its own container (the default where only Docker works).
@@ -425,7 +426,7 @@ End with a short report the person can keep:
 - **Upgrading later:** `cd <dir> && git pull --ff-only && bash scripts/install.sh --yes <same flags>`
 - **The terminal client on other computers (optional):** on any that can reach the
   server, `curl -fsSL http://<host>:<port>/cli/install.sh | sh`, then `cntrl`, which
-  asks for the line from Settings → Add computer (or from `cntrl server link`). It keeps itself current from this
+  asks for the line from Settings > Access > Add computer (or from `cntrl server link`). It keeps itself current from this
   server: after a server upgrade (the `git pull` above) it says "a newer cntrl is
   on the server: /update" within the hour, and `/update` in it (or `cntrl update`
   in a shell) swaps its own file, keeping `cntrl.bak-<date>` beside it, and offers

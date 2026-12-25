@@ -188,9 +188,12 @@ _PLACEMENT_WORDS = {"shared": "the shared box", "vm": "its own VM",
 def describe(p: dict) -> str:
     from .vm import boxes
     c = setup_choices(p)
+    # the profile's answer counts only once the server gives agents a network at all
+    net = _NETWORK_WORDS[c["network"]] if settings.vm_egress or c["network"] == "off" else (
+        f"off for every agent until CNTRL_VM_EGRESS=1 (then: {_NETWORK_WORDS[c['network']]})")
     # without KVM there is no shared box and no VM: every project has its own container
     where = "container" if boxes.docker_only() else c["placement"]
-    return (f"{p.get('name')}: network {_NETWORK_WORDS[c['network']]} · runs in "
+    return (f"{p.get('name')}: network {net} · runs in "
             f"{_PLACEMENT_WORDS[where]} · services "
             f"{'yes' if c['services'] else 'no'} · packages "
             f"{'yes' if c['packages'] else 'no'}")

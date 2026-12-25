@@ -527,7 +527,7 @@ def test_cli_setup_interactive_menu(tmp_env, monkeypatch, no_providers):
     assert "1) qwen3:8b  (default)" in out and "2) llama3:8b" in out
     assert asyncio.run(_count_users()) == 1
     # the rest is said in two lines, not asked
-    assert "default profile created: Default: network ask me about new sites" in out
+    assert "default profile created: Default: network off for every agent until CNTRL_VM_EGRESS=1" in out
     assert "setup --profile-only" in out
 
 

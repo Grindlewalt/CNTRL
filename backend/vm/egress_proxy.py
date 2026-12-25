@@ -612,8 +612,8 @@ class EgressProxy:
         self._box_servers: dict[str, asyncio.AbstractServer] = {}
 
     async def start(self) -> None:
-        if not settings.vm_egress:
-            return
+        if not settings.vm_egress or boxes.docker_only():
+            return                      # no shared box here: its address does not exist
         try:
             self._server = await asyncio.start_server(handle_conn, self.host, self.port)
         except OSError as e:
