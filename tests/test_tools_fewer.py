@@ -297,9 +297,10 @@ async def test_folded_calls_reach_the_registry_under_their_real_names(monkeypatc
         ("journal_update", {"entry": "e"}),
         ("spawn_temp_agent", {"task": "t", "prompt": "p"}),
         ("plan_fix", {"action": "skip", "item": "i1"}),
-        ("web_search", {"query": "old name"})]
+        ("web_search", {"query": "old name"}),
+        ("plan_status", {})]      # the harness: is the team it repaired still at work?
     # the tool events (the ledger, the UI) carry the real names too
-    assert [e["name"] for e in events if e["type"] == "tool"] == [n for n, _ in seen]
+    assert [e["name"] for e in events if e["type"] == "tool"] == [n for n, _ in seen[:-1]]
     # round one: the core, the meta-tool, and the plan run's two autoloaded sections
     assert len(model.seen[0]) <= toolsections.CORE_MAX + 2 and "media" not in model.seen[0]
     # calling a merged tool loaded its section for the next round
