@@ -43,9 +43,11 @@ def _resp(chunks, then=None):
 
 @pytest.fixture
 def wire(monkeypatch):
-    """Scripted responses, one per HTTP attempt; no backoff sleeps."""
+    """Scripted responses, one per HTTP attempt; no backoff sleeps, and no
+    waiting out a busy provider (tests/test_model_busy.py has that)."""
     monkeypatch.setattr(settings, "model_retries", 2)
     monkeypatch.setattr(settings, "model_retry_backoff_seconds", 0)
+    monkeypatch.setattr(settings, "model_busy_wait_seconds", 0)
     replies: list = []
     calls = {"n": 0}
 
