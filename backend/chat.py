@@ -725,35 +725,36 @@ async def _project_autonomy(db, slug: str) -> str | None:
     return row["autonomy"] if row else None
 
 
-# how far back a conversation's tool calls keep their sections loaded
+# how far back a conversation's tool calls keep their sections loaded, and how
+# many are replayed to find the order the sections are listed in
 PRELOAD_RECENT_CALLS = 200
+PRELOAD_REPLAY_CALLS = 5000
 
 
 async def _preload_sections(db, conversation_id: int, specs: list[dict],
-                            active: str | None) -> set[str]:
-    """Tool sections to show from a turn's first round: the ones this
-    conversation already used (so a loaded section stays loaded from turn to
-    turn, and the tool list, part of the cached prefix, stays put), and git
-    when the project pushes to the host's Gitea. Only ever narrows what the
+                            active: str | None) -> dict[str, int]:
+    """Tool sections to show from a turn's first round, {section: recency} in the
+    order to list them: the ones this conversation already used, as its last
+    turn left them (so the tool list, part of the cached prefix, stays put), and
+    git when the project pushes to the host's Gitea. Only ever narrows what the
     model must ask for; the granted set is unchanged."""
-    names: set[str] = set()
+    calls: list[tuple[str, dict]] = []
     async with db.execute(
-            "SELECT tool, args FROM tool_calls WHERE conversation_id = ? "
-            "ORDER BY id DESC LIMIT ?", (conversation_id, PRELOAD_RECENT_CALLS)) as cur:
+            "SELECT tool, CASE WHEN tool = ? THEN args END AS args FROM tool_calls "
+            "WHERE conversation_id = ? ORDER BY id DESC LIMIT ?",
+            (toolsections.META, conversation_id, PRELOAD_REPLAY_CALLS)) as cur:
         for row in await cur.fetchall():
-            names.add(row["tool"])
-            if row["tool"] == toolsections.META:       # tools(section=...) rows
-                try:
-                    sec = json.loads(row["args"] or "{}").get("section")
-                except (ValueError, AttributeError):
-                    sec = None
-                names.update(s.strip() for s in str(sec or "").split(",") if s.strip())
-    secs = toolsections.sections_for(names, specs)
+            try:                                       # tools(section=...) rows
+                args = json.loads(row["args"] or "{}")
+            except ValueError:
+                args = {}
+            calls.append((row["tool"], args if isinstance(args, dict) else {}))
+    first = ()
     if active:
         from . import gitea
         if gitea.enabled():
-            secs.add("git")
-    return secs
+            first = ("git",)
+    return toolsections.carried(specs, reversed(calls), first, PRELOAD_RECENT_CALLS)
 
 
 async def _auto_journal(db, conversation_id: int, user_msg: str, final: str,
@@ -1829,7 +1830,7 @@ async def _read_run(cid: int) -> dict | None:
         r = dict(row)
         plans = (await agenttree.Plans.load(db, r["project"]) if r["project"]
                  else agenttree.Plans())
-        item, plan = plans.items.get(cid), plans.heads.get(cid)
+        item = plans.items.get(cid)
         if cid in _active_turns or cid in agents_run._active_runs \
                 or agenttree.was_interrupted(r):
             # the answer (or the marker of a stop) is the last thing a turn writes:
@@ -1845,12 +1846,9 @@ async def _read_run(cid: int) -> dict | None:
         if live:
             needs = agenttree.parked_on(cid)
             status = "needs_you" if needs else "running"
-        elif plan is not None and plan["status"] == "paused":
-            needs = f"plan paused for your review: {plan.get('paused_reason') or 'resume it'}"
-            status = "needs_you"
         else:
             needs = (await agenttree.collect_needs(db, plans)).get(cid)
-            status = agenttree.ended_status(r, plans)
+            status = agenttree._ended_status(r, plans)
         answer = r["rollup"] if r["kind"] == "head" else None
         if status == "done" and answer is None:
             async with db.execute(
@@ -1902,8 +1900,8 @@ SELECT id FROM tree
 """
 
 
-async def _plan_heads(db) -> dict[int, dict]:
-    """head conversation -> {slug, job_id} of every plan run in flight. The runner
+async def _plan_heads(db) -> dict[int, str]:
+    """head conversation -> project of every plan run in flight. The runner
     is known by its project; its head is the newest plan head there (the file
     names it only once the run has its workspace)."""
     from . import plan as plan_mod
@@ -1912,52 +1910,34 @@ async def _plan_heads(db) -> dict[int, dict]:
         if t.done():
             continue
         async with db.execute(
-            "SELECT c.id, c.job_id FROM conversations c JOIN projects p ON p.id = c.project_id "
+            "SELECT c.id FROM conversations c JOIN projects p ON p.id = c.project_id "
             "WHERE p.slug = ? AND c.kind = 'head' AND c.summary LIKE '[head] Plan:%' "
             "ORDER BY c.id DESC LIMIT 1", (slug,)) as cur:
             row = await cur.fetchone()
         if row is not None:
-            out[row["id"]] = {"slug": slug, "job_id": row["job_id"]}
+            out[row["id"]] = slug
     return out
 
 
-def _taken_along(cids: set[int], job_ids=()) -> set[int]:
-    """The agents whose loops run inside a tool call of these conversations' turns
-    (or inside these plan jobs), at any depth: what ends with them."""
-    envs = vm_broker.live_turns()
-    ops = {e.op_id for e in envs if e.conversation_id in cids} | set(job_ids)
-    out: set[int] = set()
-    while more := [e for e in envs if e.parent_op in ops and e.op_id not in ops]:
-        ops |= {e.op_id for e in more}
-        out |= {e.conversation_id for e in more}
-    return out - set(_active_turns) - _interactive_runs()
-
-
-async def _mark_stopped(db, ids: set[int]) -> None:
-    """Leave the marker a stopped chat leaves in the transcript of agents that
-    have no handler of their own to write it: without it they read as failed."""
-    await db.execute(
-        "INSERT INTO messages (conversation_id, role, content) "
-        "SELECT c.id, 'assistant', ? FROM conversations c "
-        "WHERE c.id IN (SELECT value FROM json_each(?)) AND c.kind != 'head' "
-        "AND COALESCE((SELECT m.role FROM messages m WHERE m.conversation_id = c.id "
-        "              ORDER BY m.id DESC LIMIT 1), 'user') = 'user'",
-        (INTERRUPTED_MARKER, json.dumps(sorted(ids))))
-    await db.commit()
-
-
-def _stop_node(cid: int) -> bool:
-    """Stop a sub-agent. Its loop runs in the guest, inside its parent's tool call,
-    so there is no task here to cancel: giving its turn's token up cancels what it
-    has in flight and refuses its next call, which ends the loop. Its parent gets
-    an error for that call and carries on."""
+async def _stop_node(db, cid: int) -> bool:
+    """Stop an agent whose loop runs in the guest, inside its parent's tool call:
+    there is no task here to cancel. Giving its turn's token up cancels what it has
+    in flight and refuses its next call, which ends the loop; its parent gets an
+    error for that call and carries on. The loop dies of an error too, so the
+    marker a stopped chat leaves goes in first: it reads as stopped, not failed
+    (agents_run.record_failure keeps it)."""
     ops = [e.op_id for e in vm_broker.live_turns() if e.conversation_id == cid]
+    if ops:
+        await db.execute(
+            "INSERT INTO messages (conversation_id, role, content) VALUES (?, 'assistant', ?)",
+            (cid, INTERRUPTED_MARKER))
+        await db.commit()
     for op in ops:
         vm_broker.release_token(op)
     return bool(ops)
 
 
-async def _stop_item(cid: int, item: dict) -> bool:
+async def _stop_item(db, cid: int, item: dict) -> bool:
     """Stop a plan item and keep it stopped. The runner drops an item that is no
     longer running in the file; `failed` is the state it does not start again by
     itself, and what depends on it waits."""
@@ -1971,11 +1951,11 @@ async def _stop_item(cid: int, item: dict) -> bool:
             it["last_error"] = "stopped on request"
     except LookupError:
         return False
-    _stop_node(cid)              # now, not at the runner's next look at the file
+    await _stop_node(db, cid)    # now, not at the runner's next look at the file
     return True
 
 
-async def _stop_run(cid: int, heads: dict[int, dict]) -> bool:
+async def _stop_run(db, cid: int, heads: dict[int, str]) -> bool:
     """Stop one run whatever its kind, through what already stops that kind."""
     from . import agents_run
     from . import plan as plan_mod
@@ -1984,14 +1964,14 @@ async def _stop_run(cid: int, heads: dict[int, dict]) -> bool:
         operator_ask.cancel_conversation(cid)
         return True
     if cid in heads:
-        stopped = plan_mod.stop_run(heads[cid]["slug"])
+        stopped = plan_mod.stop_run(heads[cid])
     elif (await agents_run.stop_run(cid))["stopped"]:
         vm_broker.cancel_conversations({cid})
         stopped = True
     elif item := plan_mod.live_item(cid):
-        stopped = await _stop_item(cid, item)
+        stopped = await _stop_item(db, cid, item)
     else:
-        stopped = _stop_node(cid)
+        stopped = await _stop_node(db, cid)
     if stopped:
         operator_ask.cancel_tree({cid})
     return stopped
@@ -2017,23 +1997,15 @@ async def stop_run(conversation_id: int, body: StopRun | None = None,
     try:
         async with db.execute(_SUBTREE_SQL, (conversation_id,)) as cur:
             tree = {r["id"] for r in await cur.fetchall()}
-        heads = {h: p for h, p in (await _plan_heads(db)).items() if h in tree}
-        whole = bool(body and body.tree)
-        ends = set(heads) if whole else set(heads) & {conversation_id}
-        gone = _taken_along(tree if whole else {conversation_id},
-                            [heads[h]["job_id"] for h in ends])
-        marks_itself = conversation_id in _active_turns or conversation_id in _interactive_runs()
-        stopped = await _stop_run(conversation_id, heads)
-        if stopped and not marks_itself:
-            gone.add(conversation_id)
-        if whole:
+        heads = {h: slug for h, slug in (await _plan_heads(db)).items() if h in tree}
+        stopped = await _stop_run(db, conversation_id, heads)
+        still = set(heads) - {conversation_id}
+        if body and body.tree:
             rest = _bulk_stop(_live_within(tree - {conversation_id}, heads), False, tree=tree)
-            stopped = stopped or rest["count"] > 0
-        if stopped:
-            await _mark_stopped(db, gone)
+            stopped, still = stopped or rest["count"] > 0, ()
     finally:
         await db.close()
-    return {"stopped": stopped, "still_running": sorted(set(heads) - ends)}
+    return {"stopped": stopped, "still_running": sorted(still)}
 
 
 class LocalResult(BaseModel):
@@ -2126,11 +2098,6 @@ def stop_actor_turns(key: str) -> int:
     return sum(_stop(cid) for cid, who in list(_turn_actors.items()) if who == key)
 
 
-def _interactive_runs() -> set[int]:
-    from . import agents_run
-    return set(agents_run._active_runs)
-
-
 # Bulk stop (/stop-all and /stop-project in the cntrl TUI). A device token stops
 # only the chat turns it started itself, an agent token the runs it started and all
 # beneath them (it is the kill switch of a program that runs many); the operator's
@@ -2176,13 +2143,13 @@ def _stoppable(actor: dict, only: set[int] | None = None,
     return turns, runs, plans
 
 
-def _live_within(ids: set[int], heads: dict[int, dict]) -> tuple[list[int], list[int], list[str]]:
+def _live_within(ids: set[int], heads: dict[int, str]) -> tuple[list[int], list[int], list[str]]:
     """_stoppable's answer for a set of conversations: what of them is in flight."""
     from . import agents_run
     turns = sorted(cid for cid, t in list(_active_turns.items()) if cid in ids and not t.done())
     runs = sorted(cid for cid, t in list(agents_run._active_runs.items())
                   if cid in ids and not t.done() and cid not in turns)
-    return turns, runs, sorted(p["slug"] for h, p in heads.items() if h in ids)
+    return turns, runs, sorted(slug for h, slug in heads.items() if h in ids)
 
 
 async def stop_token_runs(device_id: int, only: set[int] | None = None,
@@ -2191,15 +2158,11 @@ async def stop_token_runs(device_id: int, only: set[int] | None = None,
     db = await get_db()
     try:
         ids = await own_runs(db, device_id)
-        ids = ids if only is None else ids & only
-        heads = {h: p for h, p in (await _plan_heads(db)).items() if h in ids}
-        gone = _taken_along(ids, [p["job_id"] for p in heads.values()])
-        out = _bulk_stop(_live_within(ids, heads), dry_run, tree=ids)
-        if not dry_run:
-            await _mark_stopped(db, gone)
-        return out
+        heads = await _plan_heads(db)
     finally:
         await db.close()
+    ids = ids if only is None else ids & only
+    return _bulk_stop(_live_within(ids, heads), dry_run, tree=ids)
 
 
 def _bulk_stop(targets, dry_run: bool, tree: set[int] | None = None,

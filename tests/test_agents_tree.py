@@ -242,7 +242,7 @@ async def test_status_of_running_stopped_failed_and_lost_nodes(client):
     assert nodes[running]["status"] == "running" and nodes[running]["ended_at"] is None
     assert nodes[stopped]["status"] == "stopped"
     assert nodes[died]["status"] == "failed"
-    assert nodes[lost]["status"] == "stopped"
+    assert nodes[lost]["status"] == "failed"           # stopped is only what somebody stopped
     assert nodes[broken]["status"] == "failed"
     assert nodes[local]["status"] == "needs_you"
     assert nodes[local]["needs"] == "waiting on your answer: local_shell rm -rf build"

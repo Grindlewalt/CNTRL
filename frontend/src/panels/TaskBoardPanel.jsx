@@ -78,8 +78,9 @@ export default function TaskBoardPanel({ slug, state, setState }) {
         ))}
         {recent.map((j) => (
           <li key={j.id} className="dim">
-            <span className="run-dot done" />
-            <span className="grow ellipsis" title={j.summary}>{j.summary || `#${j.id}`}</span>
+            <span className={`run-dot ${j.status === 'failed' ? 'error' : 'done'}`} />
+            <span className="grow ellipsis" title={j.error || j.summary}>{j.summary || `#${j.id}`}</span>
+            {j.status === 'failed' && <span className="run-failed">failed</span>}
             <span className="tag done">{j.kind}</span>
           </li>
         ))}

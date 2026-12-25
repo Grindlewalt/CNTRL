@@ -24,6 +24,7 @@ from .. import taintpaths
 from ..worktrees import project_of
 from .. import turnstats
 from ..config import settings
+from ..memory import with_today
 from . import boxes, broker, deathnote, workspace_xfer
 from . import persist as persist_mod
 
@@ -186,7 +187,9 @@ async def guest_turn(conversation_id, system_prompt, history, *, rules="",
         spec = {
             "conversation_id": conversation_id,
             "system_prompt": system_prompt,
-            "history": history,
+            # today's date rides the last message, like the rules (and is left out
+            # with them: the voice local tier answers such text)
+            "history": with_today(history) if inject_rules else history,
             "rules": rules,
             "tool_specs": tool_specs or [],
             "read_only": list(read_only or []),

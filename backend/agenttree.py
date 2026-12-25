@@ -16,7 +16,7 @@ Where "needs you" comes from — only waits that can be tied to a conversation:
 * a plan item that is blocked or failed (the project's .plan.json). The plan
   cannot finish until the operator retries, edits or skips it. An item that
   never got a conversation (blocked on a dependency before it spawned) is put
-  on the plan's head instead.
+  on the plan's head instead, and so is a plan paused for the operator's review.
 * a pending git commit/remote request (git_requests.conversation_id, recorded
   from the turn that filed it).
 * a host in the egress approval queue that a node was denied recently
@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from datetime import datetime, timezone
 
 from . import compaction
 from .db import get_db
@@ -60,13 +61,18 @@ NAMING = True
 _naming_tasks: set[asyncio.Task] = set()
 
 INTERRUPTED_PREFIX = "[Request interrupted"
-# the rollup a node is given when it was cut off (orchestrator.run_node on a
-# cancel, orchestrator.settle_lost_heads at boot): it ended, it did not answer
-CUT_OFF_ROLLUPS = ("stopped", "interrupted by a restart before it finished")
-# the error of a run that left no reason: an agent run that dies tells only the
-# stream it ran on
-NO_ANSWER = "it ended without an answer (it crashed, or the server restarted under it)"
+# One rule for every kind of run: `stopped` is a stop somebody asked for, a run
+# the server lost in a restart is `failed` with LOST as its reason. Both are what
+# a job's node keeps as its rollup when it ends without one of its own
+# (orchestrator.run_node on a cancel, orchestrator.settle_lost_heads at boot).
+STOPPED = "stopped"
+LOST = "interrupted by a restart before it finished"
+# the error of a run that left no reason
+NO_ANSWER = "it ended without an answer and left no reason"
 ERROR_CHARS = 600
+# when this process started, as the DB writes a time: a run last heard of before
+# it that has no end was lost with the process before
+BOOTED_AT = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
 # --- titles ---------------------------------------------------------------------
@@ -191,6 +197,9 @@ class Plans:
 
 def _plan_needs(plans: Plans, add) -> None:
     for p in plans.all:
+        if p.get("status") == "paused" and p.get("root_id"):
+            add(p["root_id"], 1, "plan paused for your review: "
+                                 + (p.get("paused_reason") or "resume it to go on"))
         for it in p["items"]:
             if it["status"] not in ("blocked", "failed"):
                 continue
@@ -355,13 +364,15 @@ def was_interrupted(r: dict) -> bool:
         (r.get("last_head") or "").startswith(INTERRUPTED_PREFIX)
 
 
-def ended_status(r: dict, plans: Plans) -> str:
-    """How a node that is not running ended. A chat turn that died leaves an
-    assistant row saying so (chat._persist_failure); an agent run leaves nothing,
-    so a transcript that ends on the task's message is a run that died too."""
+def _ended_status(r: dict, plans: Plans) -> str:
+    """How a node that is not running ended. A turn that died leaves an assistant
+    row saying so (chat._persist_failure, agents_run.record_failure); a
+    transcript that ends on the operator's/task's message was lost, or died
+    without a word."""
     p = plans.heads.get(r["id"])
-    if p is not None:
-        return p["status"] if p["status"] in ("done", "failed", "stopped") else "stopped"
+    if p is not None and p["status"] != "draft":     # draft: edited since it ran
+        return {"paused": "needs_you",
+                "running": "failed"}.get(p["status"], p["status"])   # nothing runs it: lost
     it = plans.items.get(r["id"])
     if it is not None and it["status"] in ("done", "skipped"):
         return "done"
@@ -371,19 +382,17 @@ def ended_status(r: dict, plans: Plans) -> str:
         return "failed" if it["status"] == "failed" else "needs_you"
     if r["id"] in plans.attempts:
         return "failed"          # an attempt the plan retried, or will
-    if it is not None and it["status"] == "todo" and r.get("last_role") != "assistant":
-        return "stopped"         # no outcome recorded: it stopped with its plan
     rollup = r.get("rollup")
     if rollup is not None:
-        if rollup in CUT_OFF_ROLLUPS:
+        if rollup == STOPPED:
             return "stopped"
-        return "failed" if rollup.startswith("error:") else "done"
+        return "failed" if rollup == LOST or rollup.startswith("error:") else "done"
     if r["kind"] == "head":
-        return "stopped"         # no rollup and no budget: the job was lost
+        return "failed"          # no rollup and no budget: the job was lost
     if r.get("last_role") == "assistant":
         return "failed" if compaction.is_failed_turn(r.get("last_head")) else "done"
     if r["kind"] == "chat" and not r.get("last_role"):
-        return "stopped"         # opened and left (a voice room nobody spoke in)
+        return "done"            # opened and left (a voice room nobody spoke in)
     return "failed"
 
 
@@ -399,6 +408,8 @@ def error_of(r: dict, plans: Plans) -> str:
         text = ((plans.items.get(r["id"]) or {}).get("last_error")
                 or (plans.attempts.get(r["id"]) or {}).get("error")
                 or (r.get("rollup") or "").removeprefix("error:"))
+    if not text and (r.get("last_at") or r.get("started_at") or BOOTED_AT) < BOOTED_AT:
+        text = LOST
     return _cut(" ".join(text.split()), ERROR_CHARS) or NO_ANSWER
 
 
@@ -456,7 +467,7 @@ def decorate(rows: list[dict], live: set[int], needs: dict[int, str],
         running = r["id"] in live
         r["needs"] = needs.get(r["id"])
         r["status"] = ("needs_you" if r["needs"] else "running" if running
-                       else ended_status(r, plans))
+                       else _ended_status(r, plans))
         r["ended_at"] = None if running else max(
             [e for e in (r.get("last_at"), r.get("started_at")) if e] + ends, default=None)
         return r["ended_at"]

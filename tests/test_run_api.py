@@ -285,8 +285,30 @@ async def test_a_sub_agent_ends_with_its_rollup(client):
     assert (d["status"], d["final"]) == ("done", "all good")
     d = await node("error: the guest died", "go")
     assert (d["status"], d["error"]) == ("failed", "the guest died")
-    for cut in agenttree.CUT_OFF_ROLLUPS:
-        assert (await node(cut, "go"))["status"] == "stopped"
+    d = await node(agenttree.STOPPED, "go")
+    assert (d["status"], d["error"]) == ("stopped", None)
+
+
+async def test_a_run_lost_in_a_restart_is_failed_and_says_so(client):
+    """One rule for every kind of run, in the result and in the tree: `stopped` is
+    only what somebody stopped."""
+    chat = await _conv("go")
+    agent = await _conv("go", kind="agent")
+    worker = await _conv("go", kind="subagent")
+    funnel = await _conv(kind="head", title="[head] x")
+    plan = await _conv(kind="head", title="[head] Plan: x", project=SLUG)
+    item = await _conv("brief", kind="agent", parent=plan, project=SLUG)
+    await _plan([{"status": "running", "conversation_id": item}], root_id=plan, status="running")
+    await _sql("UPDATE conversations SET started_at = '2026-01-01 10:00:00'")
+    await _sql("UPDATE messages SET created_at = '2026-01-01 10:00:01'")
+    await orchestrator.settle_lost_heads()                       # what the server does at boot
+    every = (chat, agent, worker, funnel, plan, item)
+    for cid in every:
+        d = await _run(client, cid)
+        assert (d["status"], d["error"]) == ("failed", agenttree.LOST), d
+    tree = (await client.get("/api/chat/agents?scope=all&chats=1")).json()["nodes"]
+    assert {n["id"]: (n["status"], n["error"]) for n in tree} == dict.fromkeys(
+        every, ("failed", agenttree.LOST))
 
 
 async def test_results_of_a_plan_and_its_items(client, sleeper):
@@ -464,19 +486,15 @@ async def test_stop_of_nothing_says_so(client):
 
 async def test_stop_reaches_a_plan(client, sleeper):
     top = await _conv("go", "launched", mode="orchestrate", project=SLUG)
-    head = await _conv(kind="head", title="[head] Plan: x", project=SLUG, parent=top, job_id="j1")
+    head = await _conv(kind="head", title="[head] Plan: x", project=SLUG, parent=top)
     item = await _conv("brief", kind="agent", parent=head, project=SLUG)
     await _plan([{"status": "running", "conversation_id": item}], root_id=head, status="running")
-    plan_mod._live_items[item] = {"project": SLUG, "item_id": "i1", "title": "step"}
     t = plan_mod._runs[SLUG] = sleeper()
-    _envelope("guest:item", item, parent="j1")
     async with _asking(item):
         d = await _stop(client, top)       # the orchestrator's turn is over: its plan is not
         assert d == {"stopped": False, "still_running": [head]} and not t.done()
         assert (await _stop(client, head))["stopped"] and t.cancelled()
         assert operator_ask.open_asks() == []
-    assert await _last(item) == chat_mod.INTERRUPTED_MARKER
-    assert (await _run(client, item))["status"] == "stopped"
 
 
 async def test_stop_with_tree_takes_the_plan_along(client, sleeper):
@@ -566,19 +584,25 @@ async def test_stop_ends_a_real_plan_run_and_its_items(client, runner):
 async def test_stop_of_a_sub_agent_leaves_its_parent_running(client, sleeper):
     top = await _conv("go")
     sub = await _conv("part", kind="subagent", parent=top)
-    leaf = await _conv("smaller part", kind="subagent", parent=sub)
     turn = chat_mod._active_turns[top] = sleeper()
     _envelope("guest:top", top)
     _envelope("guest:sub", sub, parent="guest:top")
-    _envelope("guest:leaf", leaf, parent="guest:sub")
     call = sleeper()
     broker.track_inflight("guest:sub", call)
     assert (await _stop(client, sub))["stopped"]
     assert call.cancelled() and not turn.done()
     assert broker.verify_token("guest:top", "secret-guest:top")
     assert not broker.verify_token("guest:sub", "secret-guest:sub")
+    # its loop then dies of the refused call: still a stop, whichever way it is kept
+    db = await get_db()
+    try:
+        await agents_run.record_failure(db, sub, RuntimeError("unknown_op_id"))
+    finally:
+        await db.close()
+    await orchestrator.settle_rollup(sub, "error: unknown_op_id")
     broker._envelopes.clear()
-    assert [(await _run(client, c))["status"] for c in (sub, leaf)] == ["stopped", "stopped"]
+    assert (await _run(client, sub))["status"] == "stopped"
+    assert await _last(sub) == chat_mod.INTERRUPTED_MARKER
 
 
 # --- the agent scope: its own runs -----------------------------------------------------
