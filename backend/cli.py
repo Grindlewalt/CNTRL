@@ -497,9 +497,10 @@ def _provider_step(a, tty: bool, scripted: bool,
     print(f"   ok, {len(found)} models")
     if model and found and model not in found:
         print(f"   note: the server does not list '{model}'; it is used as you typed it")
-    elif not model and not entry["needs_key"]:
+    elif not model and (found or not entry["needs_key"]):
+        # the recommended one if it is really there, else the first that is
         model = setup_api.offered_models(named, found)["recommended"] or ""
-        if not model:
+        if not model and not entry["needs_key"]:
             sys.exit(f"setup: {setup_api.no_models_message(named)} (nothing was created)")
     return named, key, base, model
 

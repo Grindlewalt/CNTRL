@@ -851,6 +851,16 @@ def test_cli_scripted_ollama_takes_its_first_model_or_stops(tmp_env, monkeypatch
     assert providers.default_model() == "ollama/llama3:8b"
 
 
+def test_cli_scripted_cloud_default_is_a_model_it_really_has(tmp_env, monkeypatch):
+    from backend import providers
+    _tester(monkeypatch, ["deepseek-v4-pro"])
+    code, out = _run_cli(monkeypatch, [
+        "setup", "--username", "op", "--password-stdin", "--provider", "deepseek",
+        "--api-key-stdin"], "password123\nsk-cli-999999\n")
+    assert code == 0, out
+    assert providers.default_model() == "deepseek/deepseek-v4-pro"
+
+
 def test_cli_refused_key_is_asked_again(tmp_env, monkeypatch):
     from backend import providers
     calls = _tester(monkeypatch, "Key rejected (401)", ["deepseek-v4-pro"])
