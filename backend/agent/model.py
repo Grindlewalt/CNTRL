@@ -16,7 +16,8 @@ from .adapters import ModelError, retrying
 
 
 def _is_deepseek_endpoint(url: str) -> bool:
-    """DeepSeek's quirks (DSML recovery) apply to calls going to its host."""
+    """DeepSeek's quirks (DSML recovery, reasoning sent back) apply to calls going
+    to its host."""
     return _endpoint(url)[1] == _endpoint(settings.deepseek_base_url)[1]
 
 
@@ -171,12 +172,24 @@ async def record_model_call(conversation_id: int | None, model_name: str,
         await db.close()
 
 
-def _openai_messages(messages: list[dict]) -> list[dict]:
+def _openai_messages(messages: list[dict], deepseek: bool = False) -> list[dict]:
     """Drop the opaque per-provider replay state (adapters.py) — an
-    OpenAI-compatible endpoint may reject unknown message fields."""
+    OpenAI-compatible endpoint may reject unknown message fields. DeepSeek's own is
+    its reasoning_content, which it wants back with every reply of a turn that uses
+    tools (api-docs.deepseek.com/guides/thinking_mode); without it the model starts
+    each round having forgotten why it made the last call. Only the loop's messages
+    of the running turn carry it: stored history has no replay state, so it never
+    crosses turns."""
     if not any("provider_blocks" in m for m in messages):
         return messages
-    return [{k: v for k, v in m.items() if k != "provider_blocks"} for m in messages]
+    out = []
+    for m in messages:
+        blocks = m.get("provider_blocks") or {}
+        m = {k: v for k, v in m.items() if k != "provider_blocks"}
+        if deepseek and blocks.get("kind") == "deepseek":
+            m["reasoning_content"] = blocks["reasoning_content"]
+        out.append(m)
+    return out
 
 
 class ModelClient:
@@ -215,7 +228,7 @@ class ModelClient:
 
         payload: dict = {
             "model": name,
-            "messages": _openai_messages(messages),
+            "messages": _openai_messages(messages, _is_deepseek_endpoint(base)),
             "max_tokens": settings.model_max_tokens,
             "temperature": settings.model_temperature if temperature is None else temperature,
             "stream": True,
@@ -242,10 +255,11 @@ class ModelClient:
             payload[key_name] = max_tokens
         _merge_extra(payload, extra)
 
-        # Transient failures (connect errors, 5xx) retry with backoff — but only
-        # while nothing has streamed to the caller yet (adapters.retrying).
+        # a failed attempt is asked again, a provider that refuses calls for a while
+        # is waited out (adapters.retrying)
         raw: dict | None = None
-        async for ev in retrying(lambda: self._stream_once(base, key, payload)):
+        async for ev in retrying(lambda: self._stream_once(base, key, payload),
+                                 _who(base, name)):
             if ev["type"] in ("token", "think", "retry"):
                 yield ev
             else:
@@ -266,12 +280,16 @@ class ModelClient:
                # not take it for a finished answer (or run its last tool call)
                **({"finish_reason": "length"} if raw.get("finish_reason") == "length"
                   else {}),
+               **({"provider_blocks": {"kind": "deepseek",
+                                       "reasoning_content": raw["reasoning"]}}
+                  if raw.get("reasoning") and _is_deepseek_endpoint(base) else {}),
                "usage": raw["usage"]}
 
     async def _stream_once(self, base: str, key: str, payload: dict) -> AsyncIterator[dict]:
         """One streaming HTTP attempt: token events, then a single raw
         {"type": "raw", "content", "tool_calls", "usage"} accumulation."""
         content_parts: list[str] = []
+        reasoning: list[str] = []
         tool_calls: dict[int, dict] = {}
         usage: dict | None = None
         finish: str | None = None   # the last finish_reason the stream carried
@@ -290,8 +308,7 @@ class ModelClient:
             ) as resp:
                 if resp.status_code != 200:
                     body = (await resp.aread()).decode(errors="replace")
-                    raise ModelError(f"model API {resp.status_code}: {body[:500]}",
-                                     status=resp.status_code)
+                    raise adapters.http_error(resp, body, "model")
                 async for line in resp.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -324,6 +341,7 @@ class ModelClient:
                     delta = choices[0].get("delta") or {}
                     rtxt = delta.get("reasoning_content") or delta.get("reasoning")
                     if rtxt and isinstance(rtxt, str):
+                        reasoning.append(rtxt)
                         yield {"type": "think", "text": rtxt}
                     if delta.get("content"):
                         content_parts.append(delta["content"])
@@ -354,17 +372,28 @@ class ModelClient:
             raise ModelError("model stream ended before the reply was complete "
                              "(no [DONE] and no finish_reason)", retryable=True)
         yield {"type": "raw", "content": "".join(content_parts),
+               "reasoning": "".join(reasoning),
                "tool_calls": [tool_calls[i] for i in sorted(tool_calls)],
                "finish_reason": finish, "usage": usage}
 
 
 def _stream_error(err) -> ModelError:
     """An `error` object that arrived inside a 200 stream. An int code is its
-    HTTP status (5xx is retried, 4xx is not); anything else is not retried."""
+    HTTP status (5xx is retried, a 429 is waited out, any other 4xx is not
+    retried); anything else is not retried."""
     msg = err.get("message") if isinstance(err, dict) else None
     code = err.get("code") if isinstance(err, dict) else None
     status = code if isinstance(code, int) and not isinstance(code, bool) else None
+    if code == "rate_limit_exceeded":
+        status = 429
     return ModelError(f"model API stream error: {msg or err}", status=status)
+
+
+def _who(base: str, name: str) -> str:
+    """provider/model of a call, for the pause its refusals share and the event that
+    names it; an endpoint no provider owns goes by its host."""
+    p = providers.provider_for_base(base)
+    return f"{p['id'] if p else _endpoint(base)[1]}/{name}"
 
 
 def _shape_for_provider(payload: dict, base: str, name: str) -> None:
@@ -527,16 +556,21 @@ class ModelGateway:
         final: dict | None = None
         streamed = 0          # chars of this attempt's reply the provider has sent us
         abandoned = False     # the caller stopped reading (or was cancelled) mid-call
+        refused = False       # waiting for a provider that refused the call: it costs nothing
         try:
             async for ev in stream:
                 if ev["type"] in ("token", "think"):
                     streamed += len(ev["text"])
+                    refused = False
                     yield ev
                 elif ev["type"] == "retry":
                     # the dropped attempt was billed for its prompt and what it
-                    # sent, and the retry will be billed again
-                    await account(_estimate_usage(messages, tools, streamed))
+                    # sent, and the retry will be billed again; an attempt that
+                    # sent nothing was refused, and was not billed
+                    if streamed:
+                        await account(_estimate_usage(messages, tools, streamed))
                     streamed = 0
+                    refused = ev.get("kind") == "busy"
                     yield ev
                 else:
                     final = ev
@@ -563,7 +597,7 @@ class ModelGateway:
             # retried away ends it. Its usage never arrived, so it is estimated
             # from what was sent and received; a call that failed before the
             # first token was refused or never started, and costs nothing.
-            if final is None and (streamed or abandoned):
+            if final is None and (streamed or (abandoned and not refused)):
                 await account(_estimate_usage(messages, tools, streamed))
 
         assert final is not None
