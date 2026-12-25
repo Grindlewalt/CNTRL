@@ -475,6 +475,7 @@ async def test_a_chat_that_has_answered_gets_the_results_at_its_next_message(cha
     bus.unsubscribe(agents_run.NOTICE_CHAN, told)
     chat.start()                                            # the operator's next message
     assert sorted(results(await chat.inbox())) == ids
+    assert not subagents._crews
     assert (await chat.agents("wait")).startswith("Nothing to wait for")
 
 
@@ -669,3 +670,20 @@ async def test_deleting_the_chat_ends_its_agents(chat, monkeypatch):
         chat.start()
     left = await _rows("SELECT id, parent_conversation_id AS p FROM conversations")
     assert [(r["id"], r["p"]) for r in left] == [(i, None) for i in ids]
+
+
+async def test_a_result_that_came_too_late_for_the_answer_is_announced(chat, monkeypatch):
+    """It arrived while the chat was writing its last words: nobody reads the inbox
+    after that, and nobody was told."""
+    Guest(monkeypatch, lambda g: _ok)
+    told = bus.subscribe(agents_run.NOTICE_CHAN)
+    try:
+        (cid,) = _ids(await chat.agents("batch", tasks=["a"]))
+        await _until(lambda: subagents._kids[cid].mail)
+        await asyncio.sleep(0.1)
+        assert told.empty()                                 # the turn may still read it
+        chat.end()
+        assert (await asyncio.wait_for(told.get(), 5))["conversation_id"] == chat.cid
+    finally:
+        bus.unsubscribe(agents_run.NOTICE_CHAN, told)
+        chat.start()

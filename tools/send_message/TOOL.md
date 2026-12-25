@@ -12,7 +12,7 @@ parameters:
       type: array
       items:
         type: string
-      description: Who gets it. One address as a plain string, or a list to send the same message to several. An address is an agent slug (e.g. "builder"), a conversation id (e.g. "42") or a plan item (e.g. "item:i3"). "items" stands for every item of your plan that is running or has not started. Pass "?" to list the turns running right now (a message sent with "?" is not sent but kept, so call again with the address and an empty message).
+      description: Who gets it. One address as a plain string, or a list to send the same message to several. An address is an agent slug (e.g. "builder"), a conversation id (e.g. "42"; the ids batch returns are these) or a plan item (e.g. "item:i3"). "items" stands for every item of your plan that is running or has not started. Pass "?" to list the turns running right now (a message sent with "?" is not sent but kept, so call again with the address and an empty message).
     message:
       type: string
       description: What to say. Self-contained — the recipient has NOT seen your conversation.

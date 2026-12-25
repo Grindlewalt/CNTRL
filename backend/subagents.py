@@ -524,17 +524,21 @@ async def _crew(kids: list[Child], here: str | None, ready: asyncio.Event) -> No
                 await _finish(k, None, f"it could not be started: {type(e).__name__}: {e}")
     finally:
         ready.set()
-    _tell_operator(kids)
     _forget_old()
+    await _tell_operator(kids)
 
 
-def _tell_operator(kids: list[Child]) -> None:
-    """The chat that started them has answered already: whoever walked away is told
-    once, for the batch, on the channel that announces any finished run."""
+async def _tell_operator(kids: list[Child]) -> None:
+    """The chat that started them has answered without their results: whoever walked
+    away is told once, for the batch, on the channel that announces any finished
+    run. A turn still going on may read them yet, so its end comes first."""
     parent = kids[0].parent
-    if any(e.conversation_id == parent for e in broker.live_turns()) or _runs.get(parent):
-        return
-    if all(k.collected for k in kids):
+    while any(e.conversation_id == parent for e in broker.live_turns()):
+        if all(k.collected for k in kids):
+            return
+        await asyncio.sleep(NEWS_S)
+    await _read_in_mail(kids)
+    if parent in _runs or all(k.collected for k in kids):
         return
     from . import agents_run
     bad = [k for k in kids if k.state in ("failed", "stopped")]
