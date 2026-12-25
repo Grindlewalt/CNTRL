@@ -361,3 +361,78 @@ async def test_a_login_lost_mid_turn_does_not_pull_the_connection_from_under_it(
         await pilot.press("enter")                               # now it can
         assert await opened(app)
         assert "expired" in says(app) and app.editor.text == "and then this"
+
+
+# -- https that answers once --------------------------------------------------------------------
+
+class Blocked(Srv):
+    """http only redirects to https; the redirect is seen `lets` times. After that someone on
+    the way answers for the server over http, and https does not get through."""
+
+    def __init__(self, lets: int) -> None:
+        super().__init__()
+        self.lets, self.seen = lets, []
+
+    def handle(self, request):
+        self.seen.append((request.method, str(request.url)))
+        if request.url.scheme == "https":
+            if self.lets <= 0:
+                raise httpx.ConnectError("blocked")
+            return super().handle(request)
+        if request.url.path == "/api/health" and self.lets > 0:
+            self.lets -= 1
+            return httpx.Response(308, headers={"location": f"https://{request.url.host}/"})
+        return super().handle(request)
+
+    @property
+    def http_posts(self) -> list:
+        return [u for m, u in self.seen if m == "POST" and u.startswith("http://")]
+
+
+@pytest.fixture
+def blocked(monkeypatch):
+    def go(lets: int):
+        srv, real = Blocked(lets), httpx.Client
+        monkeypatch.setattr(jav3.httpx, "Client",
+                            lambda **k: real(transport=httpx.MockTransport(srv.handle), **k))
+        return srv
+    return go
+
+
+async def test_a_password_never_goes_to_http_once_https_was_found(blocked):
+    """The address was looked up twice: https the first time (so nothing was asked), and
+    plain http when https was blocked before the second."""
+    srv = blocked(1)
+    app = jav3.build_tui("", None, transport=srv.transport())
+    async with app.run_test(size=(80, 24)) as pilot:
+        assert await opened(app)
+        await pilot.press(*"box.example.com", "enter", *"op", "enter", *"pw", "enter")
+        assert await wait_for(lambda: any(m == "POST" for m, _ in srv.seen))
+        assert await wait_for(lambda: top(app) == "Login" and "could not reach" in says(app))
+        assert srv.http_posts == [] and srv.logins == []
+        assert app.logged_in is False and jav3.load_credentials() is None
+
+
+def test_an_https_address_never_becomes_http(blocked):
+    srv = blocked(0)
+    with pytest.raises(jav3.CliError):
+        jav3.login_with_password("https://box.example.com", "op", "pw")
+    assert srv.http_posts == [] and all(u.startswith("https://") for _, u in srv.seen)
+
+
+def test_cntrl_login_password_looks_the_address_up_once(blocked, capsys):
+    """On the command line the address that was checked is the one the password goes to."""
+    srv = blocked(1)
+    args = jav3.parse_args(["login", "--password"])
+    answers = iter(["box.example.com", "op"])
+    with pytest.raises(jav3.CliError):
+        jav3.cmd_login_password(args, ask=lambda p: next(answers), secret=lambda p: "pw")
+    assert srv.http_posts == []
+    assert sum(u.endswith("/api/health") for _, u in srv.seen) == 1
+
+
+def test_a_login_line_looks_the_address_up_once_too(blocked):
+    srv = blocked(1)
+    with pytest.raises(jav3.CliError):
+        jav3.login_with_line("address=box.example.com code=K7", None)
+    assert srv.http_posts == []

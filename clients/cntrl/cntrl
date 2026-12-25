@@ -15709,8 +15709,12 @@ def build_tui(base: str, token: str, **kw):
                 if got[0] == "password":
                     _, addr, user, password = got
                     # where this address really goes, found out with a request that carries
-                    # nothing secret: the password never crosses an open network unasked
+                    # nothing secret: the password never crosses an open network unasked.
+                    # https is kept for the login itself, which would look again: whoever
+                    # blocks it in between must not get the password over http
                     target = await asyncio.to_thread(lambda: upgrade_to_https(base_url(addr)))
+                    if target.startswith("https://"):
+                        addr = target
                     if plain_http(target) == "open" and not await self.push_screen_wait(Confirm(
                             f"{target.split('://', 1)[1]} is plain http. Send your password anyway?",
                             "It and the session it is traded for cross the network "
