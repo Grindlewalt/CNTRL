@@ -752,7 +752,8 @@ async def test_model_picker_lists_keyed_providers_and_toggles(cfg):
         assert await _until(pilot, lambda: ("PUT", "/api/providers/deepseek/models/"
                                             "deepseek-pro", {"enabled": True}) in seen)
         await _until(pilot, lambda: app.top.rows[3][2] == "")
-        await pilot.press("d")                                 # make it the default
+        # make it the default: a ctrl key, a letter in a picker only filters
+        await pilot.press("ctrl+s")
         assert await _until(pilot, lambda: ("PUT", "/api/providers/deepseek/models/"
                                             "deepseek-pro", {"default": True}) in seen)
         await _until(pilot, lambda: app.top.rows[3][2] == "default")

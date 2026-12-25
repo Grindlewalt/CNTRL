@@ -2627,6 +2627,17 @@ def not_in_terminal(name: str) -> str:
             + (" (/details opens and closes the tool rows here)" if name == "tools" else ""))
 
 
+def did_you_mean(word: str, names) -> str:
+    """`, did you mean X?` for the name closest to a mistyped one, or "" when none is."""
+    import difflib
+    by: dict[str, str] = {}
+    for n in names:
+        if n:
+            by.setdefault(n.lower(), n)
+    hit = difflib.get_close_matches(word.lower(), by, 1, 0.6)
+    return f", did you mean {by[hit[0]]}?" if hit else ""
+
+
 def help_view(keys: list[tuple[str, str]], cmds: list[tuple[str, str, str]]):
     """/help as (a Rich renderable, its plain text). The keys come first, they are
     what a new user needs; each command is two lines, its usage with the leader key
@@ -3934,8 +3945,10 @@ def build_tui(base: str, token: str, **kw):
         still move, backspace edits (and on an empty filter goes back to the
         list). With `custom`, enter on text that matches nothing returns the
         text itself. Rows are (value, label, meta); a None value is a heading.
-        `actions` maps a key, live in list mode only, to (label, async
-        fn(value) -> new rows or None) — space toggling a model, say. `hidden`
+        `actions` maps a key to (label, async fn(value) -> new rows or None):
+        ctrl+<key>, live while filtering too, or space, live on the list. Never a
+        plain letter: a letter only ever filters ("deepseek" typed in /model used
+        to make the row under the bar the server's default at its `d`). `hidden`
         is a set of values that stay off the list until a filter is typed (a
         line at the end says how many); `wide` lets the dialog use up to 90% of
         the terminal for rows that carry a lot of meta."""
@@ -3950,6 +3963,9 @@ def build_tui(base: str, token: str, **kw):
             self.title_text, self.rows, self.current = title, rows, current
             self.custom, self.hint = custom, hint
             self.actions = actions or {}
+            for k in self.actions:
+                if k != "space" and not k.startswith("ctrl+"):
+                    raise ValueError(f"a picker action needs a ctrl key, not {k!r}")
             self.hidden, self.wide = set(hidden), wide
             self.typing = False
 
@@ -3988,9 +4004,11 @@ def build_tui(base: str, token: str, **kw):
         def _show_hint(self) -> None:
             keys = ["↑↓ move", "enter pick"]
             keys.append("backspace back to the list" if self.typing else "type to filter")
-            if not self.typing:
-                keys += [f"{'␣' if k == 'space' else k} {label}"
-                         for k, (label, _) in self.actions.items()]
+            live = {}                       # label -> key: an action with two keys shows one
+            for k, (label, _) in self.actions.items():
+                if not (self.typing and k == "space"):
+                    live.setdefault(label, k)
+            keys += [f"{k} {label}" for label, k in live.items()]
             text = "  ".join(keys) + (f"\n{self.hint}" if self.hint else "")
             self.hint_text = text
             self.query_one("#dialog-hint", Static).update(f"[$text-muted]{_esc(text)}[/]")
@@ -4091,6 +4109,11 @@ def build_tui(base: str, token: str, **kw):
                     {"up": ol.action_cursor_up, "down": ol.action_cursor_down,
                      "pageup": ol.action_page_up, "pagedown": ol.action_page_down}[key]()
                 return
+            if key in self.actions and not (self.typing and key == "space"):
+                event.stop()
+                event.prevent_default()
+                self.run_worker(self._run_action(key), group="picker-action")
+                return
             if self.typing:
                 f = self.query_one("#filter", Input)
                 if key == "backspace" and not f.value:
@@ -4104,11 +4127,6 @@ def build_tui(base: str, token: str, **kw):
                     event.stop()
                     event.prevent_default()
                     f.insert_text_at_cursor(event.character)
-                return
-            if key in self.actions:
-                event.stop()
-                event.prevent_default()
-                self.run_worker(self._run_action(key), group="picker-action")
                 return
             ch = event.character
             if event.is_printable and ch and not ch.isspace():
@@ -13037,7 +13055,9 @@ def build_tui(base: str, token: str, **kw):
             name, _, arg = line[1:].partition(" ")
             cmd = self.commands.get(name.lower())
             if cmd is None:
-                await self.note(f"unknown command /{name} — /help lists them", "error")
+                near = did_you_mean(f"/{name}", [f"/{n}" for n in self.commands])
+                await self.note(f"unknown command /{name}{near or ''} — /help lists them",
+                                "error")
                 return
             if self.busy and not cmd.busy_ok:
                 self.notify(f"/{name} waits for the turn to finish — esc interrupts it",
@@ -13121,13 +13141,9 @@ def build_tui(base: str, token: str, **kw):
             if text.startswith("/") and "\n" not in text:
                 if " " not in text:
                     self.arg_deliberate = False
-                    q = text[1:].lower()
-                    for name, cmd in self.unique_commands():
-                        if name.startswith(q):
-                            items.append(("cmd", name, f"[b]/{name}[/] "
-                                          f"[$text-muted]{_esc(cmd.usage)}  {_esc(cmd.help)}[/]"))
-                    # an exact name first: /stop-a must not complete to /stop-all
-                    items.sort(key=lambda it: it[1] != q)
+                    for name, cmd in self.matching_commands(text[1:].lower()):
+                        items.append(("cmd", name, f"[b]/{name}[/] "
+                                      f"[$text-muted]{_esc(cmd.usage)}  {_esc(cmd.help)}[/]"))
                 else:
                     head, _, arg = text.partition(" ")
                     for value, meta in self.arg_options(head[1:].lower()):
@@ -13147,7 +13163,7 @@ def build_tui(base: str, token: str, **kw):
                             items.append(("path", path, _esc(path)))
             self.popup_items = [(k, v) for k, v, _ in items[:40]]
             if not items or (len(items) == 1 and items[0][0] == "cmd"
-                             and items[0][1] == text[1:]
+                             and items[0][1] == text[1:].lower()
                              and not self.commands[items[0][1]].takes_arg):
                 pop.display = False
                 return
@@ -13157,6 +13173,17 @@ def build_tui(base: str, token: str, **kw):
             pop.highlighted = 0
             pop.styles.max_height = self._popup_rows()
             pop.display = True
+
+        def matching_commands(self, typed: str) -> list[tuple[str, Command]]:
+            """The commands a typed name can become, by any of their names: each under its
+            own name when that fits, else under the alias that does. A name typed in full
+            comes first, an alias too: enter must run what was typed (/mode + enter used
+            to open the model picker, /agent + enter the agents page)."""
+            hits: dict[int, tuple[str, Command]] = {}
+            for name, cmd in self.commands.items():         # a command's own name comes first
+                if name == typed or (name.startswith(typed) and id(cmd) not in hits):
+                    hits[id(cmd)] = (name, cmd)
+            return sorted(hits.values(), key=lambda it: it[0] != typed)
 
         def _popup_rows(self) -> int:
             """The menu's height: 12 rows at most, and never more than the tile has above
@@ -13658,8 +13685,8 @@ def build_tui(base: str, token: str, **kw):
                                   "then restart into it", busy_ok=True),
                 "restart": Command(self.c_restart, "start cntrl again: tabs, chats and drafts "
                                    "come back, turns keep running", busy_ok=True),
-                "pages": Command(self.c_pages, "the pages you have published: enter copies a "
-                                 "link, u unpublishes"),
+                "pages": Command(self.c_pages, "the pages you have published: copy a link, "
+                                 "unpublish one"),
                 "exit": Command(self.c_exit, "quit (a running turn keeps going)",
                                 busy_ok=True, leader="q"),
             }
@@ -13953,20 +13980,35 @@ def build_tui(base: str, token: str, **kw):
                                            if self.cid else ""))
             self.refresh_chrome()
 
-        async def c_agent(self, arg: str) -> None:
+        async def c_agent(self, arg: str, also=()) -> None:
             if not arg:
                 rows = [(v, meta or v, "") for v, meta in self.arg_options("persona")]
                 arg = await self.pick("Agent presets", rows, self.agent or "none", custom=True,
                                       hint="a new chat starts as the agent you pick") or ""
                 if not arg:
                     return
-            self.agent = None if arg == "none" else arg
+            self.agent = None if arg == "none" else await self._known_agent(arg, also)
             await self.c_new()
             self.notify(f"new chat as {self.agent or 'CNTRL'}")
 
+        async def _known_agent(self, name: str, also=()) -> str:
+            """The slug of the agent `name` means: as typed, or by its display name. A name
+            that matches nothing used to start a chat as an agent that does not exist.
+            `also` are the other words the command took, for the suggestion."""
+            self.options = await self.api("GET", "/api/chat/options")
+            known = {a["slug"]: a.get("name") or "" for a in self.options.get("agents") or []}
+            low = name.lower()
+            hit = name if name in known else next(
+                (sl for sl, nm in known.items() if low in (sl.lower(), nm.lower())), None)
+            if hit is None:
+                raise CliError(f"no agent named {name!r}"
+                               + did_you_mean(name, [*also, *known, *known.values()])
+                               + " — /agent lists them")
+            return hit
+
         async def c_project(self, arg: str) -> None:
             if not arg:
-                actions = {"l": ("load as active", self._load_project)} \
+                actions = {"ctrl+l": ("load as active", self._load_project)} \
                     if self.full_access else None
                 arg = await self.pick("Projects", await self._project_rows(),
                                       self.project or self.project_mode, custom=True,
@@ -14263,7 +14305,8 @@ def build_tui(base: str, token: str, **kw):
             await self.say("\n".join(lines))
 
         async def c_pages(self, arg: str) -> None:
-            """/pages: the live pages. enter copies the link, u unpublishes (after a confirm)."""
+            """/pages: the live pages. enter copies the link, ctrl+r unpublishes (after a
+            confirm)."""
             self._need_full("/pages")
             try:
                 items = (await self.api("GET", "/api/pages") or {}).get("items") or []
@@ -14293,8 +14336,8 @@ def build_tui(base: str, token: str, **kw):
                 return rows()
 
             pid = await self.pick("Published pages", rows(), wide=True,
-                                  actions={"u": ("unpublish", unpublish)},
-                                  hint="enter copies the link, u unpublishes")
+                                  actions={"ctrl+r": ("unpublish", unpublish)},
+                                  hint="enter copies the link")
             p = by_id.get(pid or "")
             if p and p.get("url"):
                 how = copy_to_clipboard(p["url"], osc52=self.copy_to_clipboard)
@@ -14634,7 +14677,8 @@ def build_tui(base: str, token: str, **kw):
 
         async def _pick_model_full(self) -> None:
             """Every model of every provider that has a key, grouped by provider;
-            space switches one on/off on the server, d makes it the default."""
+            space (ctrl+y while filtering) switches one on/off on the server, ctrl+s
+            makes it the default."""
             usable = [p for p in await self._providers()
                       if (p.get("key_set") or not p.get("needs_key"))
                       and not p.get("needs_base_url")]
@@ -14693,7 +14737,8 @@ def build_tui(base: str, token: str, **kw):
                       or "deprecated" in f"{m.get('label')} {m['id']}".lower()} - {cur}
             v = await self.pick("Models", first, cur,
                                 actions={"space": ("on/off", toggle),
-                                         "d": ("make default", make_default)},
+                                         "ctrl+y": ("on/off", toggle),
+                                         "ctrl+s": ("make default", make_default)},
                                 hint="enter pins the model to this chat", hidden=hidden)
             if not v:
                 return
@@ -15386,7 +15431,7 @@ def build_tui(base: str, token: str, **kw):
                       and args[0] != "active")
             if legacy:
                 # the old spelling: /agents <slug> starts a chat as that agent preset
-                await self.c_agent(arg)
+                await self.c_agent(arg, also=("active", *AGENTS_VIEW_BLURB))
                 return
             if panel:
                 if name == "sessions":
@@ -15424,6 +15469,7 @@ def build_tui(base: str, token: str, **kw):
         setattr(Jav3App, _field, _desc)
     # for the next steps (drawers, the panels' pages) and for tests
     Jav3App.Page, Jav3App.PageHost, Jav3App.ChatPage = Page, PageHost, ChatPage
+    Jav3App.Picker = Picker
     Jav3App.Panel, Jav3App.PanelArea = Panel, PanelArea
     Jav3App.Drawer, Jav3App.DrawerRow = Drawer, DrawerRow
     return Jav3App(base, token, **kw)

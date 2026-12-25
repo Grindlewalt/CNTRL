@@ -1,6 +1,9 @@
 """Slash commands in the terminal client (clients/cntrl/cntrl): Enter on a bare
 /command runs it (its bare form opens the picker) instead of turning into a
 second, different command; /project checks the name (TUI-02, TUI-03)."""
+import json
+
+import httpx
 import pytest
 
 from cli_fake import FakeServer, load_client, top, wait_for
@@ -163,3 +166,129 @@ async def test_with_full_access_an_unknown_name_offers_to_create_it():
         await pilot.press("y")
         assert await wait_for(lambda: app.project == "brandnew")
         assert srv.created == [{"name": "brandnew"}]
+
+
+# --- the popup runs what was typed: an exact alias wins over a longer name -------------------
+
+@pytest.mark.parametrize("typed, title", [
+    ("/mode", "Permissions"), ("/agent", "Agent presets"), ("/perms", "Permissions"),
+    ("/model", "Models"), ("/theme", "Themes")])
+async def test_enter_on_an_exact_alias_runs_that_command(typed, title):
+    srv, app = await boot(projects=["alpha"])
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.3)
+        await type_line(pilot, typed)
+        await pilot.press("enter")
+        assert await wait_for(lambda: top(app) in ("Picker", "ThemePicker"))
+        assert app.screen.title_text == title
+        await pilot.press("escape")
+
+
+# --- a picker's letters only ever filter -----------------------------------------------------
+
+class Providers(FakeServer):
+    """Full access, one keyed provider with two models; records every write."""
+
+    def __init__(self) -> None:
+        super().__init__(projects=["alpha", "lab"], full=True)
+        self.writes: list[tuple] = []
+        self.provider = {"id": "deepseek", "label": "DeepSeek", "enabled": True, "key_set": True,
+                         "needs_key": True, "needs_base_url": False,
+                         "models": [{"id": "deepseek-flash", "label": "Flash", "enabled": True,
+                                     "default": True},
+                                    {"id": "deepseek-pro", "label": "Pro", "enabled": False,
+                                     "default": False}]}
+
+    def handle(self, request):
+        path, method = request.url.path, request.method
+        if method != "GET" and path.startswith(("/api/providers", "/api/projects")):
+            body = json.loads(request.content) if request.content else None
+            self.writes.append((method, path, body))
+            return httpx.Response(200, json={"ok": True, "model": body or {}})
+        if path == "/api/providers":
+            return httpx.Response(200, json={"providers": [self.provider]})
+        if path == "/api/providers/deepseek":
+            return httpx.Response(200, json=self.provider)
+        return super().handle(request)
+
+
+async def _providers_app():
+    srv = Providers()
+    return srv, jav3.build_tui("http://h:1", jav3.SESSION_PREFIX + "jwt",
+                               transport=srv.transport())
+
+
+@pytest.mark.parametrize("line, typed", [("/models", "deepseek"), ("/project", "lab")])
+async def test_typing_a_name_in_a_picker_changes_nothing_on_the_server(line, typed):
+    srv, app = await _providers_app()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.4)
+        app.dispatch(line)
+        assert await wait_for(lambda: top(app) == "Picker")
+        await pilot.press(*typed)
+        assert await wait_for(lambda: app.screen.query_one("#filter").value == typed)
+        await pilot.pause(0.2)
+        assert srv.writes == []
+        await pilot.press("escape")
+
+
+async def test_a_pickers_actions_are_ctrl_keys_named_in_its_hint_and_work_while_filtering():
+    srv, app = await _providers_app()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.4)
+        app.dispatch("/models")
+        assert await wait_for(lambda: top(app) == "Picker")
+        hint = lambda: str(app.screen.query_one("#dialog-hint").render())  # noqa: E731
+        assert "ctrl+s make default" in hint() and "on/off" in hint()
+        await pilot.press(*"pro")
+        assert await wait_for(lambda: app.screen.typing)
+        assert "ctrl+s make default" in hint() and "space on/off" not in hint()
+        await pilot.press("ctrl+s")
+        assert await wait_for(lambda: srv.writes == [
+            ("PUT", "/api/providers/deepseek/models/deepseek-pro", {"default": True})])
+        assert top(app) == "Picker"                    # the action leaves the list open
+        await pilot.press("escape")
+        app.dispatch("/project")
+        assert await wait_for(lambda: top(app) == "Picker" and app.screen.title_text == "Projects")
+        assert "ctrl+l load as active" in hint()
+        await pilot.press("end", "ctrl+l")
+        assert await wait_for(lambda: ("POST", "/api/projects/lab/load", None) in srv.writes)
+
+
+def test_no_picker_may_bind_a_plain_letter():
+    pytest.importorskip("textual")
+    app = jav3.build_tui("http://h:1", "jvd_x")
+    picker = app.Picker
+    picker("x", [], actions={"space": ("on/off", None), "ctrl+s": ("save", None)})
+    for key in ("d", "l", "u", "D", "1"):
+        with pytest.raises(ValueError):
+            picker("x", [], actions={key: ("do it", None)})
+
+
+# --- /agents <name>: only an agent that exists -----------------------------------------------
+
+class Agents(FakeServer):
+    def handle(self, request):
+        r = super().handle(request)
+        if request.url.path == "/api/chat/options":
+            d = json.loads(r.content)
+            d["agents"] = [{"slug": "coder", "name": "Coder"}, {"slug": "weather", "name": "Weather scout"}]
+            return httpx.Response(200, json=d)
+        return r
+
+
+async def test_a_mistyped_agent_name_starts_nothing_and_names_the_nearest():
+    srv = Agents()
+    app = jav3.build_tui("http://h:1", "jvd_x", transport=srv.transport())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.3)
+        for line, near in (("/agents codr", "coder"), ("/agents finishd", "finished"),
+                           ("/agent wether", "weather")):
+            app.dispatch(line)
+            assert await wait_for(lambda: any(near in n and line.split()[1] in n
+                                              for n in notes(app))), (line, notes(app))
+            assert app.agent is None
+        app.dispatch("/agents Coder")                          # its display name, any case
+        assert await wait_for(lambda: app.agent == "coder")
+        app.dispatch("/agent none")
+        assert await wait_for(lambda: app.agent is None)

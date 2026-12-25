@@ -54,7 +54,9 @@ def _srv(routes=None, seen=None):
             return httpx.Response(200, json={"username": "operator"})
         if path == "/api/chat/options":
             return httpx.Response(200, json={"default": "deepseek/deepseek-flash",
-                                             "models": [], "projects": [], "agents": []})
+                                             "models": [], "projects": [],
+                                             "agents": [{"slug": "frontend",
+                                                         "name": "Frontend"}]})
         if path == "/api/conversations":
             return httpx.Response(200, json={"conversations": []})
         if path in ("/api/agents/notices/stream", "/api/events"):
@@ -764,7 +766,7 @@ async def test_y_and_n_on_an_alert_say_why_nothing_happens_TUIB20():
         assert _top(app) == "SecurityPage"
 
 
-async def test_a_pending_host_shows_y_and_n_in_the_footer_TUIB20():
+async def test_a_pending_host_shows_its_answers_in_the_footer_TUIB20():
     pytest.importorskip("textual")
     app = jav3.build_tui("http://h:1", SESSION, transport=_everything())
     async with app.run_test(size=(150, 45)) as pilot:
@@ -772,7 +774,8 @@ async def test_a_pending_host_shows_y_and_n_in_the_footer_TUIB20():
         assert await _until(pilot, lambda: len(_rows(scr)) >= 2)
         scr.select_key(next(e["key"] for e in scr.entries["queue"] if e["type"] == "egress"))
         foot = str(scr.query_one("#sec-foot").render())
-        assert "approve" in foot and "deny" in foot
+        # what each key does with a host: onto the profile's list, one hour, no
+        assert "y always allow" in foot and "h allow 1 h" in foot and "n reject" in foot
 
 
 async def test_the_logs_filter_is_a_list_you_can_type_into_TUIB19():

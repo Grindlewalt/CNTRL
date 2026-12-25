@@ -168,7 +168,7 @@ async def test_picker_hint_stays_visible_on_24_rows():
             return None
         app.run_worker(app.pick("Models", model_rows(), None, hint="enter pins the model",
                                 actions={"space": ("on/off", noop),
-                                         "d": ("make default", noop)}))
+                                         "ctrl+s": ("make default", noop)}))
         assert await wait_for(lambda: top(app) == "Picker")
         await pilot.pause(0.2)
         dlg, hint = app.screen.query_one("#dialog"), app.screen.query_one("#dialog-hint")

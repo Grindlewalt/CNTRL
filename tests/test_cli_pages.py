@@ -34,7 +34,9 @@ def _srv(seen=None, convs=None):
             return httpx.Response(200, json={"username": "operator"})
         if path == "/api/chat/options":
             return httpx.Response(200, json={"default": "deepseek/deepseek-flash",
-                                             "models": [], "projects": [], "agents": []})
+                                             "models": [], "projects": [],
+                                             "agents": [{"slug": "frontend",
+                                                         "name": "Frontend"}]})
         if path == "/api/conversations":
             return httpx.Response(200, json={"conversations": []})
         if path.startswith("/api/conversations/") and path.endswith("/messages"):
